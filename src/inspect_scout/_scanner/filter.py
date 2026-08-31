@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Literal, get_args
 
 from .._transcript.types import EventType, MessageType
 
@@ -110,26 +110,9 @@ def validate_events_filter(
         return
     # "all" is deliberately absent: it selects every event as a bare filter, but
     # inside a list it is matched against event types, where nothing carries it.
-    allowed: set[str] = {
-        "model",
-        "tool",
-        "sample_init",
-        "sample_limit",
-        "sandbox",
-        "state",
-        "store",
-        "approval",
-        "sentinel",
-        "compaction",
-        "branch",
-        "input",
-        "score",
-        "error",
-        "logger",
-        "info",
-        "span_begin",
-        "span_end",
-    }
+    # Derived from EventType rather than duplicated: the two lists drifted apart
+    # once already, leaving the literal narrower than what this accepted.
+    allowed: set[str] = set(get_args(EventType))
     if not filter:
         raise ValueError(f"{param}=[] is not allowed; provide at least one filter")
     bad = [x for x in filter if x not in allowed]

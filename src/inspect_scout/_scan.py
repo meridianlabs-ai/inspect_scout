@@ -717,8 +717,10 @@ async def _scan_async_inner(
                             skipped[name].append(transcript_id)
                     total_scans += 1
             for name, transcript_ids in skipped.items():
-                async for value in recorder.recorded_values(name, transcript_ids):
-                    metrics_accum[name].add_result(value)
+                async for value, value_type in recorder.recorded_values(
+                    name, transcript_ids
+                ):
+                    metrics_accum[name].add_result(value, value_type)
 
             # override total scans if there is a worklist
             if scan.worklist is not None:
@@ -885,7 +887,9 @@ async def _scan_async_inner(
                     if scanner in metrics_accum:
                         for result in results:
                             if result.result is not None:
-                                metrics_accum[scanner].add_result(result.result.value)
+                                metrics_accum[scanner].add_result(
+                                    result.result.value, result.result.type
+                                )
                         return metrics_accum[scanner].compute_metrics_throttled()
                     else:
                         return None

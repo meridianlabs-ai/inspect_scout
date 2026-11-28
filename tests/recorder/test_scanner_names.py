@@ -19,7 +19,11 @@ from inspect_scout._recorder.buffer import (
 )
 from inspect_scout._recorder.file import FileRecorder
 from inspect_scout._scanner.result import ResultReport
-from inspect_scout._scanresults import scan_results_df_async
+from inspect_scout._scanresults import (
+    scan_results_arrow_async,
+    scan_results_db_async,
+    scan_results_df_async,
+)
 from inspect_scout._scanspec import ScannerSpec, ScanSpec, ScanTranscripts
 from inspect_scout._transcript.types import TranscriptInfo
 from pydantic import ValidationError
@@ -119,11 +123,25 @@ async def _init_scan(tmp_path: Path, scanner: str, location: str | None = None) 
 
 async def _scan_with_row(location: str, scanner: str) -> str:
     """Create a scan at `location` with one buffered result; return its location."""
+    return await _scan_with_rows(location, [scanner])
+
+
+async def _scan_with_rows(location: str, scanners: list[str]) -> str:
+    """Create a scan with one buffered result per scanner; return its location."""
     recorder = FileRecorder()
     await recorder.init(
-        ScanSpec(scan_name="test", scanners={scanner: ScannerSpec(name=scanner)}),
+        ScanSpec(
+            scan_name="test",
+            scanners={scanner: ScannerSpec(name=scanner) for scanner in scanners},
+        ),
         location,
     )
+    for scanner in scanners:
+        await _record_row(recorder, scanner)
+    return recorder.scan_dir.as_posix()
+
+
+async def _record_row(recorder: FileRecorder, scanner: str) -> None:
     await recorder.record(
         TranscriptInfo(
             transcript_id="t",
@@ -146,7 +164,6 @@ async def _scan_with_row(location: str, scanner: str) -> str:
         ],
         None,
     )
-    return recorder.scan_dir.as_posix()
 
 
 async def _result_count(location: str, scanner: str) -> int:
@@ -387,3 +404,22 @@ async def test_sync_does_not_chmod_through_a_directory_swapped_in_after_create(
     monkeypatch.undo()
 
     assert victim.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("scheme", ["", "file://"])
+@pytest.mark.asyncio
+async def test_result_readers_list_scanners_in_subdirectories(
+    tmp_path: Path, scout_buffer_dir: Path, scheme: str
+) -> None:
+    """A `pkg/s` name's results, synced to `pkg/s.parquet`, are listed by name."""
+    names = ["other/pkg/s", "pkg/s", "s"]
+    location = await _scan_with_rows(scheme + str(tmp_path / "scans"), names)
+    await FileRecorder.sync(location, complete=True)
+
+    df = await scan_results_df_async(location)
+    assert {name: len(df.scanners[name]) for name in df.scanners} == {
+        name: 1 for name in names
+    }
+    assert (await scan_results_arrow_async(location)).scanners == names
+    with await scan_results_db_async(location) as db:
+        assert sorted(db.scanner_tables) == names

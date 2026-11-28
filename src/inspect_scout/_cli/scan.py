@@ -19,6 +19,7 @@ from inspect_ai.model import (
     CachePolicy,
     GenerateConfig,
     ModelRoles,
+    ResponseSchema,
 )
 from typing_extensions import Unpack
 
@@ -505,6 +506,7 @@ def scan_command(
     reasoning_tokens: int | None,
     reasoning_summary: Literal["concise", "detailed", "auto"] | None,
     reasoning_history: Literal["none", "all", "last", "auto"] | None,
+    response_schema: str | None,
     dry_run: bool,
     **common: Unpack[CommonOptions],
 ) -> None:
@@ -690,6 +692,14 @@ def scan_command(
             "reasoning_history",
             reasoning_history,
             scanjob_model_config.reasoning_history,
+        ),
+        response_schema=resolve_scan_option(
+            ctx,
+            "response_schema",
+            ResponseSchema.model_validate_json(response_schema)
+            if response_schema is not None
+            else None,
+            scanjob_model_config.response_schema,
         ),
     )
 

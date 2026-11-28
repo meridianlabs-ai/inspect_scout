@@ -106,6 +106,7 @@ async def create_scan(scanjob: ScanJob) -> ScanContext:
         tags=scanjob.tags,
         metadata=scanjob.metadata,
         model=model_to_model_config(model) if model is not None else None,
+        generate_config=scanjob.generate_config,
         model_roles=model_roles_to_model_roles_config(scanjob.model_roles),
         revision=revision,
         packages=packages,

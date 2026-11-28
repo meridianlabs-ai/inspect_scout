@@ -2,6 +2,7 @@ from datetime import datetime
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Type
 
+from inspect_ai.model import GenerateConfig
 from inspect_ai.model._model_config import ModelConfig
 from pydantic import (
     BaseModel,
@@ -11,6 +12,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from shortuuid import uuid
 from typing_extensions import Literal, NotRequired, Required, TypedDict
 
@@ -186,6 +188,9 @@ class ScanSpec(BaseModel):
 
     model: ModelConfig | None = Field(default=None)
     """Model used for eval."""
+
+    generate_config: SkipJsonSchema[GenerateConfig | None] = Field(default=None)
+    """Effective scan-level generate config for model calls (not in the schema)."""
 
     model_roles: dict[str, ModelConfig | list[ModelConfig]] | None = Field(default=None)
     """Model roles."""

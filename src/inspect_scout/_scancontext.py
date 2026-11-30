@@ -15,11 +15,9 @@ from inspect_ai._util.registry import (
     registry_package_name,
     registry_params,
 )
-from inspect_ai.model._model import ModelName
 from inspect_ai.model._model_config import (
-    ModelConfig,
-    model_args_for_log,
     model_roles_to_model_roles_config,
+    model_to_model_config,
 )
 
 from inspect_scout._transcript.factory import transcripts_from_snapshot
@@ -107,14 +105,7 @@ async def create_scan(scanjob: ScanJob) -> ScanContext:
         validation=validation_sets_to_specs(scanjob.validation),
         tags=scanjob.tags,
         metadata=scanjob.metadata,
-        model=ModelConfig(
-            model=str(ModelName(model)),
-            config=model.config,
-            base_url=model.api.base_url,
-            args=model_args_for_log(scanjob.model_args or {}),
-        )
-        if model is not None
-        else None,
+        model=model_to_model_config(model) if model is not None else None,
         model_roles=model_roles_to_model_roles_config(scanjob.model_roles),
         revision=revision,
         packages=packages,

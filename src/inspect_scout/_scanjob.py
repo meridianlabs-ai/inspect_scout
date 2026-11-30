@@ -180,6 +180,10 @@ class ScanJob:
                 transcripts = transcripts.where(filter)
             kwargs["transcripts"] = transcripts
 
+        # keep Worklist objects (model_dump made them dicts)
+        if config.worklist is not None:
+            kwargs["worklist"] = config.worklist
+
         # realize validation
         if config.validation is not None:
             kwargs["validation"] = _validation_from_config(config.validation)

@@ -423,3 +423,28 @@ async def test_result_readers_list_scanners_in_subdirectories(
     assert (await scan_results_arrow_async(location)).scanners == names
     with await scan_results_db_async(location) as db:
         assert sorted(db.scanner_tables) == names
+
+
+@pytest.mark.parametrize("scheme", ["", "file://"])
+@pytest.mark.asyncio
+async def test_result_readers_skip_symlinked_results(
+    tmp_path: Path, scout_buffer_dir: Path, scheme: str
+) -> None:
+    """A `.parquet` symlink in a scan dir is not listed as a scanner."""
+    names = ["link", "pkg/link", "s"]
+    location = await _scan_with_rows(scheme + str(tmp_path / "scans"), names)
+    await FileRecorder.sync(location, complete=True)
+
+    scan_dir = Path(UPath(location).path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for name in ["link", "pkg/link"]:
+        link = scan_dir / f"{name}.parquet"
+        target = outside / f"{name.replace('/', '_')}.parquet"
+        link.rename(target)
+        link.symlink_to(target)
+
+    assert list((await scan_results_df_async(location)).scanners) == ["s"]
+    assert (await scan_results_arrow_async(location)).scanners == ["s"]
+    with await scan_results_db_async(location) as db:
+        assert list(db.scanner_tables) == ["s"]

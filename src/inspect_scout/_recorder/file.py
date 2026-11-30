@@ -1046,14 +1046,21 @@ async def _list_results(
 
     Each scanner's results are at `<scan dir>/<name>.parquet`. A project
     scanner name such as `pkg/scanner` puts them in a subdirectory, so the name
-    is the file's path under the scan directory without `.parquet`.
+    is the file's path under the scan directory without `.parquet`. Only
+    regular files are listed: a local listing reports a symlink as type
+    `other`, so a symlink is not read as a scanner's results.
     """
-    uris = [u async for u in fs.iter_files(scan_location, "*.parquet", recursive=True)]
     native = filesystem(scan_location).fs
     base = native._strip_protocol(scan_location).rstrip("/") + "/"
     results: list[tuple[str, str]] = []
-    for uri in uris:
-        path: str = native._strip_protocol(uri)
+    async for info in fs.iter_files(
+        scan_location, "*.parquet", recursive=True, detail=True
+    ):
+        if info.type != "file":
+            continue
+        path: str = native._strip_protocol(info.name)
+        # the same URI as a listing without `detail` (only S3 keeps its scheme)
+        uri = info.name if scan_location.startswith("s3://") else path
         name = path[len(base) :] if path.startswith(base) else UPath(uri).name
         results.append((name.removesuffix(".parquet"), uri))
     return sorted(results)

@@ -189,6 +189,7 @@ async def test_majority_is_strict(values: list[JsonValue], expected: JsonValue) 
         pytest.param(["A", "B"], "A", id="tie_to_first"),
         pytest.param([None, None, "A"], "A", id="none_does_not_vote"),
         pytest.param([True, False, True], True, id="boolean"),
+        pytest.param([["A", "B"], ["C"], ["B", "A"]], ["A", "B"], id="label_order"),
         pytest.param([None, None], None, id="no_values"),
     ],
 )
@@ -228,8 +229,11 @@ async def test_intersection(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("reducer", [ResultReducer.mean, ResultReducer.median])
-async def test_mean_median_without_numbers_is_none(
+@pytest.mark.parametrize(
+    "reducer",
+    [ResultReducer.mean, ResultReducer.median, ResultReducer.max, ResultReducer.min],
+)
+async def test_numeric_reducers_without_numbers_are_none(
     reducer: Callable[[list[Result]], Awaitable[Result]],
 ) -> None:
     r = await reducer(

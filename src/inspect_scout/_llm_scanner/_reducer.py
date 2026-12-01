@@ -93,6 +93,11 @@ def _numeric(
     return _Reduced(value=computed, answer=str(computed))
 
 
+def _ballot(value: JsonValue) -> str:
+    """What a value votes for: a list of labels is the same vote in any order."""
+    return str(sorted(map(str, value)) if isinstance(value, list) else value)
+
+
 def _vote(results: list[Result], *, strict: bool) -> _Reduced:
     """Pick the most common value, ties to the first.
 
@@ -102,7 +107,7 @@ def _vote(results: list[Result], *, strict: bool) -> _Reduced:
         results: Results to count.
         strict: Require more than half of all results, ``None`` ones included.
     """
-    counts = Counter(str(r.value) for r in results if r.value is not None)
+    counts = Counter(_ballot(r.value) for r in results if r.value is not None)
     top = builtins.max(counts.values(), default=0)
     if top == 0 or (strict and top * 2 <= len(results)):
         return _NOTHING
@@ -110,7 +115,7 @@ def _vote(results: list[Result], *, strict: bool) -> _Reduced:
     winner = next(
         i
         for i, r in enumerate(results)
-        if r.value is not None and counts[str(r.value)] == top
+        if r.value is not None and counts[_ballot(r.value)] == top
     )
     return _Reduced(
         value=results[winner].value, answer=results[winner].answer, winner=winner
@@ -187,19 +192,13 @@ class ResultReducer:
 
     @staticmethod
     async def max(results: list[Result]) -> Result:
-        """Maximum of numeric values."""
-        reduced = _numeric(results, builtins.max)
-        if reduced.value is None:
-            return results[-1]
-        return _build_result(results, reduced)
+        """Maximum of numeric values (``None`` if there are none)."""
+        return _build_result(results, _numeric(results, builtins.max))
 
     @staticmethod
     async def min(results: list[Result]) -> Result:
-        """Minimum of numeric values."""
-        reduced = _numeric(results, builtins.min)
-        if reduced.value is None:
-            return results[-1]
-        return _build_result(results, reduced)
+        """Minimum of numeric values (``None`` if there are none)."""
+        return _build_result(results, _numeric(results, builtins.min))
 
     @staticmethod
     async def any(results: list[Result]) -> Result:

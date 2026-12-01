@@ -16,12 +16,7 @@ WORKFLOWS = pathlib.Path(__file__).parents[1] / ".github" / "workflows"
 PINNED = re.compile(r"[^@\s]+@[0-9a-f]{40}")
 
 # References allowed to stay unpinned, each with the reason.
-ALLOWED_UNPINNED = {
-    # Shared agent stubs. meridianlabs-ai/agents has callers track its main,
-    # so a merged change reaches every Meridian repo on its next run.
-    "meridianlabs-ai/agents/.github/workflows/claude.yml@main",
-    "meridianlabs-ai/agents/.github/workflows/claude-review.yml@main",
-}
+ALLOWED_UNPINNED: set[str] = set()
 
 
 def workflow_uses(workflow: dict[str, Any]) -> Iterator[str]:

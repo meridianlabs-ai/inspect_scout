@@ -65,7 +65,7 @@ scan(
 )
 ```
 
-If the role is bound to a list of models the panel has one member per model, and if it is bound to a single model the panel has that one model. If the scan does not bind the role at all, the panel uses the scan's model.
+If the role is bound to a list of models the panel has one member per model, and if it is bound to a single model the panel has that one model. If the scan does not bind the role at all, the panel uses the scan's model. Give the role to `multi_scanner()`, not to the scanner: a role on the `llm_scanner()` itself uses only the first model of a list.
 
 ::: {.callout-note}
 A model given by name, to the panel or to a role, is not affected by the scan's `model_base_url` or `model_args`, which apply to the scan's own model only. Pass `Model` instances (from `get_model()`) when those matter.
@@ -85,12 +85,12 @@ The `reducer` decides how the members' results become one. Pass the name of a bu
 
 : {tbl-colwidths=\[30,30,40\]}
 
-`"majority"` is the value given by more than half of all members, and no value otherwise. `"mode"` is the most common value, with ties going to the member listed first. The others behave like the `ResultReducer` methods of the same name (see [Result Reduction](scanner_tools.qmd#context-chunking)).
+`"majority"` is the value given by more than half of all members, and no value otherwise. `"mode"` is the most common value, with ties going to the member listed first. The others behave like the `ResultReducer` methods of the same name (see [Result Reduction](scanner_tools.qmd#result-reduction)).
 
-A member with no value never wins but still counts as a member. With `"majority"`, two models that disagree therefore produce no value, as do two models where one gives no value. Use an odd number of members, or `"mode"` if you want a value whenever any member gave one.
+A member with no value never wins. With `"majority"` it still counts as a member, so two models that disagree produce no value, as do two models where one gives no value. The other reducers leave such members out. Use an odd number of members, or `"mode"` if you want a value whenever any member gave one.
 
 ::: {.callout-note}
-A member has no value when it fails (see [Failures](#failures)) or when its label answer could not be parsed. A boolean or numeric answer that could not be parsed is recorded as `False`, as it is by `llm_scanner()`, and so counts as a vote.
+A member has no value when it fails (see [Failures](#failures)) or when its label answer could not be parsed. A boolean or numeric answer that could not be parsed is recorded as `False`, as it is by `llm_scanner()`. It counts as a vote for `"majority"`, `"mode"` and `"any"`, and is left out by the numeric reducers.
 :::
 
 To consolidate in some other way, pass a function that takes the members' results and returns one:
@@ -151,7 +151,7 @@ Contained failures appear only in `metadata["panel"]`, not among the scan's erro
 
 Members run concurrently, except that a model's repetitions start after its first run, so that they can reuse the provider's prompt cache. Connection limits apply per model, so a panel of three models can make up to three times `max_connections` requests at once.
 
-Response caching is off by default. When you enable it, for the scan (`scout scan --cache`) or on the scanner (`llm_scanner(cache=True)`), each repetition is cached separately, so repetitions stay independent answers when a scan is run again. The first repetition shares its cache entry with the scanner run on its own, so adding `epochs` to a scan you have already run only pays for the new repetitions.
+Response caching is off by default. When you enable it, for the scan (`scout scan --cache`) or on the scanner (`llm_scanner(cache=True)`), each repetition is cached separately, so repetitions stay independent answers when a scan is run again (as do the runs of a model that is listed more than once). The first repetition shares its cache entry with the scanner run on its own, so adding `epochs` to a scan you have already run only pays for the new repetitions.
 
 ## Custom Logic
 
@@ -170,7 +170,7 @@ A scanner that adds logic of its own around `llm_scanner()` is refused, because 
 ``` python
 from inspect_scout import Result
 
-@scanner(messages="all")
+@scanner(messages=["assistant"])
 def confusion_on_failures() -> Scanner[Transcript]:
     panel = multi_scanner(confusion(), model=MODELS)
 

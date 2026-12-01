@@ -1,3 +1,4 @@
+import weakref
 from logging import getLogger
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, cast, overload
 
@@ -112,6 +113,20 @@ async def _scan_segments_bounded(
 
     # Reduction is order-sensitive, so undo the completion-order interleaving.
     return [(span_id, r) for _, span_id, r in sorted(indexed, key=lambda t: t[0])]
+
+
+# The arguments each `llm_scanner` scan function was built with, so that
+# `multi_scanner` can build variations of it. Keyed by identity rather than
+# stored on the function: `functools.wraps` copies `__dict__`, so an attribute
+# would leak onto a wrapper that adds its own logic, which a rebuild would drop.
+_LLM_SCANNER_ARGS: "weakref.WeakKeyDictionary[Callable[..., Any], dict[str, Any]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def llm_scanner_args(scanner: Callable[..., Any]) -> dict[str, Any] | None:
+    """The arguments `scanner` was built with, or None if `llm_scanner` did not build it."""
+    return _LLM_SCANNER_ARGS.get(scanner)
 
 
 def _must_materialize(handle: TranscriptHandle, full_transcript_needed: bool) -> bool:
@@ -312,6 +327,9 @@ def llm_scanner(
         A ``Scanner`` function that analyzes Transcript instances and returns
         ``Result`` (single segment) or ``list[Result]`` (multiple segments).
     """
+    # Must stay first: locals() is exactly the arguments here, un-normalized.
+    args = dict(locals())
+
     check_nonce(nonce)
     preprocessor = as_messages_preprocessor(preprocessor)
 
@@ -556,6 +574,8 @@ def llm_scanner(
     # Vouch either way: a callable template or a timeline request needs the
     # whole transcript, and "unsafe" must be a recorded verdict, not silence.
     mark_streaming_support(scan, not full_transcript_needed)
+
+    _LLM_SCANNER_ARGS[scan] = args
 
     return scan
 

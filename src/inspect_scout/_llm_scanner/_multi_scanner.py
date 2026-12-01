@@ -1,6 +1,7 @@
 """Run one `llm_scanner` as a panel of several models and repetitions."""
 
 import traceback
+from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
 from typing import Any, Literal, NamedTuple, cast
@@ -163,25 +164,31 @@ def multi_scanner(
         else:
             bound = model_roles().get(model_role)
             panel_models = bound if isinstance(bound, list) else [bound]
-        groups = [
-            [
-                _Member(
-                    scan=llm_scanner(
-                        **{
-                            **args,
-                            "model": m,
-                            "cache": _epoch_cache(
-                                args["cache"], m, args["model_role"], e
-                            ),
-                        }
-                    ),
-                    model=m,
-                    epoch=e,
-                )
-                for e in range(epochs)
-            ]
-            for m in panel_models
-        ]
+        # A model listed more than once would share cache entries with itself,
+        # so its later appearances are numbered on from the earlier ones.
+        listed: Counter[str] = Counter()
+        groups: list[list[_Member]] = []
+        for m in panel_models:
+            first = epochs * listed[str(m)]
+            listed[str(m)] += 1
+            groups.append(
+                [
+                    _Member(
+                        scan=llm_scanner(
+                            **{
+                                **args,
+                                "model": m,
+                                "cache": _repetition_cache(
+                                    args["cache"], m, args["model_role"], first + e
+                                ),
+                            }
+                        ),
+                        model=m,
+                        epoch=e,
+                    )
+                    for e in range(epochs)
+                ]
+            )
 
         async def run(member: _Member) -> Result | Exception:
             try:
@@ -271,7 +278,6 @@ def multi_scanner(
         timeline=cast("list[EventType] | Literal['all'] | None", content.timeline),
         metadata=content.metadata,
     )(factory)
-    # The parameters are recorded in the scan spec.
     return decorated(
         model=None if model is None else [str(m) for m in models],
         model_role=model_role,
@@ -330,30 +336,33 @@ def _answer_kind(answer: AnswerSpec) -> str:
     return "structured"
 
 
-def _epoch_cache(
+def _repetition_cache(
     cache: bool | CachePolicy | None,
     model: str | Model | None,
     model_role: str | None,
-    epoch: int,
+    repetition: int,
 ) -> bool | CachePolicy | None:
-    """Give each repetition after the first its own cache entries.
+    """Give each repetition of a model after the first its own cache entries.
 
     The first keeps the scanner's own cache key, so a panel reuses what the
     scanner cached on its own and what a smaller `epochs` cached.
     """
-    if epoch == 0:
+    if repetition == 0:
         return cache
     if cache is None:
         # The scanner leaves caching to the scan's or the model's configuration.
         cache = active_generate_config().cache
-        # A model given by name has no configuration of its own to look at.
-        if cache is None and not isinstance(model, str):
+        # A model given by name has no configuration of its own to look at,
+        # unless the scanner's role replaces it.
+        if cache is None and (model_role is not None or not isinstance(model, str)):
             cache = get_model(model, role=model_role).config.cache
     if not cache:
         return cache
     policy = CachePolicy() if cache is True else cache
     return policy.model_copy(
-        update={"scopes": {**policy.scopes, "multi_scanner_epoch": str(epoch)}}
+        update={
+            "scopes": {**policy.scopes, "multi_scanner_repetition": str(repetition)}
+        }
     )
 
 

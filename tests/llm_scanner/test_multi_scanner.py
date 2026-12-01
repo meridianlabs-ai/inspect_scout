@@ -20,6 +20,8 @@ from inspect_ai.model import (
     get_model,
 )
 from inspect_scout import (
+    AnswerMultiLabel,
+    AnswerSpec,
     AnswerStructured,
     RefusalError,
     Result,
@@ -185,23 +187,41 @@ async def test_epochs_are_cached_separately(
             "cached-2",
         ]
 
+    # A model listed twice does not share entries with itself.
+    twice = _judge("twice", "yes")
+    assert sorted(
+        await explanations(multi_scanner(cached, model=[twice, twice], epochs=2))
+    ) == ["twice-0", "twice-1", "twice-2", "twice-3"]
 
-@pytest.mark.parametrize("cache_set_on", ["scan", "panel_model", "scan_model"])
+
+@pytest.mark.parametrize(
+    "cache_set_on", ["scan", "panel_model", "scan_model", "role_model"]
+)
 def test_epochs_are_cached_separately_when_the_scanner_does_not_set_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache_set_on: str
 ) -> None:
     monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path / "cache"))
     cache = GenerateConfig(cache=True)
     judge = _judge("ambient", "yes")
-    if cache_set_on != "scan":
+    member = _boolean()
+    panel_model: Model | None = judge
+    scan_args: dict[str, Any] = {"model": "mockllm/model"}
+    if cache_set_on == "scan":
+        scan_args["model_config"] = cache
+    else:
         judge.config = cache
-    judges_the_scan = cache_set_on == "scan_model"
+    if cache_set_on == "scan_model":
+        panel_model, scan_args["model"] = None, judge
+    if cache_set_on == "role_model":
+        # The role replaces the model the scanner names.
+        member = llm_scanner(
+            question="Is it?", answer="boolean", model="mockllm/x", model_role="j"
+        )
+        panel_model, scan_args["model_roles"] = None, {"j": judge}
 
     @scanner(name="ambient_panel", messages="all")
     def ambient_panel() -> Scanner[Transcript]:
-        return multi_scanner(
-            _boolean(), model=None if judges_the_scan else judge, epochs=3
-        )
+        return multi_scanner(member, model=panel_model, epochs=3)
 
     with temp_active_scans_store():
         status = scan(
@@ -211,8 +231,7 @@ def test_epochs_are_cached_separately_when_the_scanner_does_not_set_cache(
             limit=1,
             max_processes=1,
             display="none",
-            model=judge if judges_the_scan else "mockllm/model",
-            model_config=cache if cache_set_on == "scan" else None,
+            **scan_args,
         )
     row = scan_results_df(status.location).scanners["ambient_panel"].iloc[0]
     members = json.loads(row["metadata"])["panel"]["members"]
@@ -391,6 +410,14 @@ def _wraps_scan() -> Scanner[Transcript]:
             id="member_has_model",
         ),
         pytest.param(
+            lambda: multi_scanner(
+                llm_scanner(question="q", answer="boolean", model_role="a"), model="b"
+            ),
+            ValueError,
+            "sets its own model",
+            id="member_has_model_role",
+        ),
+        pytest.param(
             lambda: multi_scanner(llm_scanner(question="q", answer="string")),
             ValueError,
             "no default reducer",
@@ -445,6 +472,21 @@ def test_refused_at_construction(
 ) -> None:
     with pytest.raises(error, match=match):
         build()
+
+
+@pytest.mark.parametrize(
+    ("answer", "reducer"),
+    [
+        ("boolean", "majority"),
+        ("numeric", "median"),
+        (["A", "B"], "majority"),
+        (AnswerMultiLabel(labels=["A", "B"]), "union"),
+    ],
+)
+def test_default_reducer_and_name(answer: AnswerSpec, reducer: str) -> None:
+    panel = multi_scanner(llm_scanner(question="q", answer=answer), name="judges")
+    assert registry_params(panel)["reducer"] == reducer
+    assert registry_log_name(panel) == "inspect_scout/judges"
 
 
 def test_reducer_function_and_value_to_float_lift_refusals() -> None:

@@ -394,7 +394,7 @@ The default reducer is selected based on the answer type:
 | `"boolean"` | `ResultReducer.any` |
 | `"numeric"` | `ResultReducer.mean` |
 | `"string"` | `ResultReducer.llm()` |
-| labels | `ResultReducer.majority` |
+| labels | `ResultReducer.mode` |
 | `AnswerMultiLabel` | `ResultReducer.union` |
 | `AnswerStructured` | `ResultReducer.last` |
 | `list[AnswerStructured]` | `ResultReducer.union` |

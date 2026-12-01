@@ -305,7 +305,10 @@ async def scan_async(
     elif isinstance(scanners, ScanJobConfig):
         scanjob = ScanJob.from_config(scanners)
     else:
-        scanjob = ScanJob(scanners=scanners, worklist=await _resolve_worklist(worklist))
+        scanjob = ScanJob(scanners=scanners)
+
+    if worklist is not None:
+        scanjob._worklist = await _resolve_worklist(worklist)
 
     # Apply project defaults and merging (handles transcripts, results, model,
     # worklist union, scanners union, validation union, tags union, metadata union,

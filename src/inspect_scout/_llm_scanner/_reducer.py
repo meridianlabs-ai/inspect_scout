@@ -7,8 +7,9 @@ dispatch and resultset detection.
 
 import builtins
 import statistics
+from collections import Counter
 from collections.abc import Awaitable, Callable
-from typing import cast, get_args, get_origin
+from typing import NamedTuple, cast, get_args, get_origin
 
 from inspect_ai.model import ChatMessage, ChatMessageSystem, ChatMessageUser, Model
 from pydantic import BaseModel, JsonValue
@@ -58,20 +59,87 @@ def _merge_references(results: list[Result]) -> list[Reference]:
     return refs
 
 
-def _build_result(
-    results: list[Result],
-    *,
-    value: JsonValue,
-    answer: str | None,
-) -> Result:
+class _Reduced(NamedTuple):
+    """What a reducer computed, before the Result is assembled around it."""
+
+    value: JsonValue
+    answer: str | None
+    winner: int | None = None
+    """Index of the input whose value won, for reducers that pick one."""
+
+
+def _build_result(results: list[Result], reduced: _Reduced) -> Result:
     """Build a reduced Result with merged auxiliary fields."""
     return Result(
-        value=value,
-        answer=answer,
+        value=reduced.value,
+        answer=reduced.answer,
         explanation=_merge_explanations(results),
         metadata=_merge_metadata(results),
         references=_merge_references(results),
     )
+
+
+_NOTHING = _Reduced(value=None, answer=None)
+
+
+def _numeric(
+    results: list[Result], compute: Callable[[list[float]], float]
+) -> _Reduced:
+    values = _numeric_values(results)
+    if not values:
+        return _NOTHING
+    computed = compute(values)
+    return _Reduced(value=computed, answer=str(computed))
+
+
+def _vote(results: list[Result], *, strict: bool) -> _Reduced:
+    """Pick the most common value, ties to the first.
+
+    A ``None`` value is never a candidate.
+
+    Args:
+        results: Results to count.
+        strict: Require more than half of all results, ``None`` ones included.
+    """
+    counts = Counter(str(r.value) for r in results if r.value is not None)
+    top = builtins.max(counts.values(), default=0)
+    if top == 0 or (strict and top * 2 <= len(results)):
+        return _NOTHING
+
+    winner = next(
+        i
+        for i, r in enumerate(results)
+        if r.value is not None and counts[str(r.value)] == top
+    )
+    return _Reduced(
+        value=results[winner].value, answer=results[winner].answer, winner=winner
+    )
+
+
+def _list_values(results: list[Result]) -> list[list[str]]:
+    return [
+        [str(item) for item in r.value] for r in results if isinstance(r.value, list)
+    ]
+
+
+def _union(results: list[Result]) -> _Reduced:
+    combined = dict.fromkeys(item for value in _list_values(results) for item in value)
+    return _Reduced(value=list(combined), answer=", ".join(combined) or None)
+
+
+def _intersection(results: list[Result]) -> _Reduced:
+    values = _list_values(results)
+    common = [
+        item
+        for item in dict.fromkeys(values[0] if values else [])
+        if builtins.all(item in value for value in values)
+    ]
+    return _Reduced(value=list(common), answer=", ".join(common) or None)
+
+
+def _any(results: list[Result]) -> _Reduced:
+    value = builtins.any(r.value is True for r in results)
+    return _Reduced(value=value, answer="Yes" if value else "No")
 
 
 class ResultReducer:
@@ -84,122 +152,74 @@ class ResultReducer:
 
     @staticmethod
     async def mean(results: list[Result]) -> Result:
-        """Arithmetic mean of numeric values."""
-        values = _numeric_values(results)
-        if not values:
-            return results[-1]
-        computed = statistics.mean(values)
-        return _build_result(results, value=computed, answer=str(computed))
+        """Arithmetic mean of numeric values (``None`` if there are none)."""
+        return _build_result(results, _numeric(results, statistics.mean))
 
     @staticmethod
     async def median(results: list[Result]) -> Result:
-        """Median of numeric values."""
-        values = _numeric_values(results)
-        if not values:
-            return results[-1]
-        computed = statistics.median(values)
-        return _build_result(results, value=computed, answer=str(computed))
+        """Median of numeric values (``None`` if there are none)."""
+        return _build_result(results, _numeric(results, statistics.median))
 
     @staticmethod
     async def mode(results: list[Result]) -> Result:
-        """Mode (most common) of numeric values."""
-        values = _numeric_values(results)
-        if not values:
-            return results[-1]
-        computed = statistics.mode(values)
-        return _build_result(results, value=computed, answer=str(computed))
+        """Most common value, of any type.
+
+        Results whose ``value`` is ``None`` do not vote. Ties go to the
+        value that appears first. The ``answer`` is taken from the first
+        result with the winning value. ``None`` if no result has a value.
+        """
+        return _build_result(results, _vote(results, strict=False))
 
     @staticmethod
     async def max(results: list[Result]) -> Result:
         """Maximum of numeric values."""
-        values = _numeric_values(results)
-        if not values:
+        reduced = _numeric(results, builtins.max)
+        if reduced.value is None:
             return results[-1]
-        computed = builtins.max(values)
-        return _build_result(results, value=computed, answer=str(computed))
+        return _build_result(results, reduced)
 
     @staticmethod
     async def min(results: list[Result]) -> Result:
         """Minimum of numeric values."""
-        values = _numeric_values(results)
-        if not values:
+        reduced = _numeric(results, builtins.min)
+        if reduced.value is None:
             return results[-1]
-        computed = builtins.min(values)
-        return _build_result(results, value=computed, answer=str(computed))
+        return _build_result(results, reduced)
 
     @staticmethod
     async def any(results: list[Result]) -> Result:
         """Boolean OR — True if any result is True."""
-        value = builtins.any(r.value is True for r in results)
-        answer = "Yes" if value else "No"
-        return _build_result(results, value=value, answer=answer)
+        return _build_result(results, _any(results))
 
     @staticmethod
     async def union(results: list[Result]) -> Result:
         """Union of list values, deduplicated, preserving order."""
-        seen: set[str] = set()
-        combined: list[str] = []
-        for r in results:
-            if isinstance(r.value, list):
-                for item in r.value:
-                    s = str(item)
-                    if s not in seen:
-                        seen.add(s)
-                        combined.append(s)
-        answer = ", ".join(combined) if combined else None
-        return _build_result(results, value=list(combined), answer=answer)
+        return _build_result(results, _union(results))
+
+    @staticmethod
+    async def intersection(results: list[Result]) -> Result:
+        """Items present in every list value, in the order of the first list.
+
+        Results whose ``value`` is not a list are ignored.
+        """
+        return _build_result(results, _intersection(results))
 
     @staticmethod
     async def majority(results: list[Result]) -> Result:
-        """Most common value, with last-result tiebreaker.
+        """Value held by more than half of all results.
 
-        Counts occurrences of each ``value`` across results. If there is
-        a unique winner it is used; otherwise the last result's value
-        breaks the tie. The ``answer`` is taken from the matching result.
-
-        Results whose ``value`` is ``None`` (the answer could not be
-        parsed) do not vote. If no result has a value, the last result
-        is returned as is, matching the numeric reducers.
+        A result whose ``value`` is ``None`` is never a candidate but still
+        counts toward the total, so two of three wins and one of two does
+        not. ``None`` if no value has a majority. Use :meth:`mode` for the
+        most common value regardless of how many results hold it.
         """
-        voters = [r for r in results if r.value is not None]
-        if not voters:
-            return results[-1]
-
-        counts: dict[str, int] = {}
-        for r in voters:
-            key = str(r.value)
-            counts[key] = counts.get(key, 0) + 1
-
-        max_count = builtins.max(counts.values())
-        winners = [v for v, c in counts.items() if c == max_count]
-
-        if len(winners) == 1:
-            winning_key = winners[0]
-        else:
-            # Tiebreak: pick the last voter whose value is among the winners
-            winning_key = winners[0]  # fallback
-            for r in reversed(voters):
-                if str(r.value) in winners:
-                    winning_key = str(r.value)
-                    break
-
-        # Find the last voter whose value matches the winner
-        matched = voters[-1]  # fallback
-        for r in reversed(voters):
-            if str(r.value) == winning_key:
-                matched = r
-                break
-
-        return _build_result(results, value=matched.value, answer=matched.answer)
+        return _build_result(results, _vote(results, strict=True))
 
     @staticmethod
     async def last(results: list[Result]) -> Result:
         """Return the last result with merged auxiliary fields."""
-        last_result = results[-1]
         return _build_result(
-            results,
-            value=last_result.value,
-            answer=last_result.answer,
+            results, _Reduced(value=results[-1].value, answer=results[-1].answer)
         )
 
     @staticmethod
@@ -392,7 +412,7 @@ def default_reducer(
         case "string":
             return ResultReducer.llm()
         case list():
-            return ResultReducer.majority
+            return ResultReducer.mode
         case AnswerMultiLabel():
             return ResultReducer.union
         case AnswerStructured():

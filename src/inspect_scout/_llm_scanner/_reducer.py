@@ -9,6 +9,7 @@ import builtins
 import statistics
 from collections import Counter
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import NamedTuple, cast, get_args, get_origin
 
 from inspect_ai.model import ChatMessage, ChatMessageSystem, ChatMessageUser, Model
@@ -28,12 +29,12 @@ def _numeric_values(results: list[Result]) -> list[float]:
     return values
 
 
-def _merge_explanations(results: list[Result]) -> str | None:
-    """Concatenate non-None explanations with segment markers."""
+def _merge_explanations(results: list[Result], heading: str = "Segment") -> str | None:
+    """Concatenate non-None explanations under numbered headings."""
     parts: list[str] = []
     for i, r in enumerate(results):
         if r.explanation is not None:
-            parts.append(f"[Segment {i + 1}]\n{r.explanation}")
+            parts.append(f"[{heading} {i + 1}]\n{r.explanation}")
     return "\n\n".join(parts) if parts else None
 
 
@@ -140,6 +141,20 @@ def _intersection(results: list[Result]) -> _Reduced:
 def _any(results: list[Result]) -> _Reduced:
     value = builtins.any(r.value is True for r in results)
     return _Reduced(value=value, answer="Yes" if value else "No")
+
+
+PANEL_REDUCERS: dict[str, Callable[[list[Result]], _Reduced]] = {
+    "majority": partial(_vote, strict=True),
+    "mode": partial(_vote, strict=False),
+    "mean": partial(_numeric, compute=statistics.mean),
+    "median": partial(_numeric, compute=statistics.median),
+    "max": partial(_numeric, compute=builtins.max),
+    "min": partial(_numeric, compute=builtins.min),
+    "union": _union,
+    "intersection": _intersection,
+    "any": _any,
+}
+"""The reducers `multi_scanner` accepts by name."""
 
 
 class ResultReducer:

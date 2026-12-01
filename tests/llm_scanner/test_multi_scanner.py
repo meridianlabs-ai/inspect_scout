@@ -14,6 +14,7 @@ from inspect_ai.event import ModelEvent, Timeline, TimelineEvent, TimelineSpan
 from inspect_ai.model import (
     ChatMessageAssistant,
     ChatMessageUser,
+    GenerateConfig,
     Model,
     ModelOutput,
     get_model,
@@ -183,6 +184,43 @@ async def test_epochs_are_cached_separately(
             "cached-1",
             "cached-2",
         ]
+
+
+@pytest.mark.parametrize("cache_set_on", ["scan", "panel_model", "scan_model"])
+def test_epochs_are_cached_separately_when_the_scanner_does_not_set_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache_set_on: str
+) -> None:
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path / "cache"))
+    cache = GenerateConfig(cache=True)
+    judge = _judge("ambient", "yes")
+    if cache_set_on != "scan":
+        judge.config = cache
+    judges_the_scan = cache_set_on == "scan_model"
+
+    @scanner(name="ambient_panel", messages="all")
+    def ambient_panel() -> Scanner[Transcript]:
+        return multi_scanner(
+            _boolean(), model=None if judges_the_scan else judge, epochs=3
+        )
+
+    with temp_active_scans_store():
+        status = scan(
+            scanners=[ambient_panel()],
+            transcripts=transcripts_from(LOGS_DIR),
+            scans=str(tmp_path / "scans"),
+            limit=1,
+            max_processes=1,
+            display="none",
+            model=judge if judges_the_scan else "mockllm/model",
+            model_config=cache if cache_set_on == "scan" else None,
+        )
+    row = scan_results_df(status.location).scanners["ambient_panel"].iloc[0]
+    members = json.loads(row["metadata"])["panel"]["members"]
+    assert [m["result"]["explanation"] for m in members] == [
+        "ambient-0",
+        "ambient-1",
+        "ambient-2",
+    ]
 
 
 @pytest.mark.asyncio

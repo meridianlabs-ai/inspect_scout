@@ -8,6 +8,7 @@ from typing import Any, Literal, NamedTuple, cast
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model import CachePolicy, Model, get_model
+from inspect_ai.model._generate_config import active_generate_config
 from inspect_ai.model._model import model_roles
 
 from .._scanner.loader import Loader
@@ -153,31 +154,34 @@ def multi_scanner(
         or is_resultset_answer(args["answer"]),
     )
 
-    def build(models: Sequence[str | Model | None]) -> list[list[_Member]]:
-        """The members of each model, one per epoch."""
-        return [
+    async def scan(transcript: Transcript) -> Result:
+        # Members are built here because a role's models, and whether the scan
+        # itself turns caching on, are only known while a scan is running.
+        panel_models: Sequence[str | Model | None]
+        if model_role is None:
+            panel_models = models
+        else:
+            bound = model_roles().get(model_role)
+            panel_models = bound if isinstance(bound, list) else [bound]
+        groups = [
             [
                 _Member(
                     scan=llm_scanner(
-                        **{**args, "model": m, "cache": _epoch_cache(args["cache"], e)}
+                        **{
+                            **args,
+                            "model": m,
+                            "cache": _epoch_cache(
+                                args["cache"], m, args["model_role"], e
+                            ),
+                        }
                     ),
                     model=m,
                     epoch=e,
                 )
                 for e in range(epochs)
             ]
-            for m in models
+            for m in panel_models
         ]
-
-    static_groups = build(models) if model_role is None else None
-
-    async def scan(transcript: Transcript) -> Result:
-        if static_groups is not None:
-            groups = static_groups
-        else:
-            # A role's models are those of the scan that is running.
-            bound = model_roles().get(model_role or "")
-            groups = build(bound if isinstance(bound, list) else [bound])
 
         async def run(member: _Member) -> Result | Exception:
             try:
@@ -327,14 +331,25 @@ def _answer_kind(answer: AnswerSpec) -> str:
 
 
 def _epoch_cache(
-    cache: bool | CachePolicy | None, epoch: int
+    cache: bool | CachePolicy | None,
+    model: str | Model | None,
+    model_role: str | None,
+    epoch: int,
 ) -> bool | CachePolicy | None:
     """Give each repetition after the first its own cache entries.
 
     The first keeps the scanner's own cache key, so a panel reuses what the
     scanner cached on its own and what a smaller `epochs` cached.
     """
-    if epoch == 0 or not cache:
+    if epoch == 0:
+        return cache
+    if cache is None:
+        # The scanner leaves caching to the scan's or the model's configuration.
+        cache = active_generate_config().cache
+        # A model given by name has no configuration of its own to look at.
+        if cache is None and not isinstance(model, str):
+            cache = get_model(model, role=model_role).config.cache
+    if not cache:
         return cache
     policy = CachePolicy() if cache is True else cache
     return policy.model_copy(

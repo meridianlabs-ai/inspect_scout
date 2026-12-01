@@ -604,10 +604,7 @@ class FileRecorder(ScanRecorder):
 
         # enumerate the scanners
         async with AsyncFilesystem() as fs:
-            parquet_uris = sorted(
-                [u async for u in fs.iter_files(scan_location, "*.parquet")]
-            )
-        scanners = [UPath(u).stem for u in parquet_uris]
+            scanners = [name for name, _ in await _list_results(fs, scan_location)]
 
         return _ScanResultsArrowFiles(
             status=status.complete,
@@ -636,10 +633,9 @@ class FileRecorder(ScanRecorder):
             scanner_names = [scanner]
         else:
             async with AsyncFilesystem() as fs:
-                parquet_uris = sorted(
-                    [u async for u in fs.iter_files(scan_location, "*.parquet")]
-                )
-            scanner_names = [UPath(u).stem for u in parquet_uris]
+                scanner_names = [
+                    name for name, _ in await _list_results(fs, scan_location)
+                ]
 
         # Create lazy mapping with a loader that reads DataFrames on demand
         scanners = LazyScannerMapping(
@@ -708,15 +704,12 @@ class FileRecorder(ScanRecorder):
         try:
             # Match filesystem entries to scanners declared by the parsed spec.
             async with AsyncFilesystem() as fs:
-                parquet_uris = sorted(
-                    [u async for u in fs.iter_files(scan_location, "*.parquet")]
-                )
+                results = await _list_results(fs, scan_location)
             declared_scanners = set(status.spec.scanners)
             parquet_by_scanner: dict[str, str] = {}
             unexpected_count = 0
-            for parquet_uri in parquet_uris:
+            for scanner_name, parquet_uri in results:
                 parquet_file = UPath(parquet_uri)
-                scanner_name = parquet_file.stem
                 if scanner_name not in declared_scanners:
                     unexpected_count += 1
                     continue
@@ -1044,6 +1037,33 @@ async def _compact_with_prior(
     finally:
         if owned_prior is not None:
             _unlink_quietly(owned_prior)
+
+
+async def _list_results(
+    fs: AsyncFilesystem, scan_location: str
+) -> list[tuple[str, str]]:
+    """List a scan's results files as sorted `(scanner name, uri)` pairs.
+
+    Each scanner's results are at `<scan dir>/<name>.parquet`. A project
+    scanner name such as `pkg/scanner` puts them in a subdirectory, so the name
+    is the file's path under the scan directory without `.parquet`. Only
+    regular files are listed: a local listing reports a symlink as type
+    `other`, so a symlink is not read as a scanner's results.
+    """
+    native = filesystem(scan_location).fs
+    base = native._strip_protocol(scan_location).rstrip("/") + "/"
+    results: list[tuple[str, str]] = []
+    async for info in fs.iter_files(
+        scan_location, "*.parquet", recursive=True, detail=True
+    ):
+        if info.type != "file":
+            continue
+        path: str = native._strip_protocol(info.name)
+        # the same URI as a listing without `detail` (only S3 keeps its scheme)
+        uri = info.name if scan_location.startswith("s3://") else path
+        name = path[len(base) :] if path.startswith(base) else UPath(uri).name
+        results.append((name.removesuffix(".parquet"), uri))
+    return sorted(results)
 
 
 def _scanner_parquet_file(scan_dir: UPath, scanner: str) -> str:

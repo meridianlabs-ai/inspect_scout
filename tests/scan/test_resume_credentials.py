@@ -404,3 +404,17 @@ def test_resume_command_refuses_credential_options_before_resume(
     result = resume_command(interrupted, before=("-M", f"auth_token={ARG}"))
     assert result.exit_code == 2
     assert "after `resume`" in result.output
+
+
+def test_scan_command_rejects_unknown_option_without_its_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `scout scan` has no --extra-headers: given before `resume`, it must not
+    # be taken as the scan file, whose error would show the value
+    interrupted = Scan(tmp_path, monkeypatch)
+    result = resume_command(
+        interrupted, before=(f"--extra-headers={{Authorization: {HEADER}}}",)
+    )
+    assert result.exit_code == 2
+    assert "No such option" in result.output and "--extra-headers" in result.output
+    assert HEADER not in result.output and HEADER not in str(result.exception)

@@ -29,6 +29,40 @@ from .invalidationTopics import notify_topics
 from .types import ViewConfig
 
 
+def resolve_data_dirs(view_config: ViewConfig) -> tuple[str | None, str]:
+    """Return the (transcripts, scans) locations the viewer shows."""
+    project = read_project()
+    transcripts_path = view_config.transcripts_cli or project.transcripts
+    scans_path = view_config.scans_cli or project.scans or DEFAULT_SCANS_DIR
+    return transcripts_path, scans_path
+
+
+def build_app_config(view_config: ViewConfig) -> AppConfig:
+    """Build the application configuration served at /app-config."""
+    project = read_project()
+    transcripts_path, scans_path = resolve_data_dirs(view_config)
+    return AppConfig(
+        **project.model_dump(
+            exclude={"transcripts", "scans", "results", "trust_content"}
+        ),
+        home_dir=UPath(PathlibPath.home()).resolve().as_uri(),
+        project_dir=UPath(PathlibPath.cwd()).resolve().as_uri(),
+        transcripts=AppDir(
+            dir=UPath(transcripts_path).resolve().as_uri(),
+            source="cli" if view_config.transcripts_cli else "project",
+        )
+        if transcripts_path is not None
+        else None,
+        scans=AppDir(
+            dir=UPath(scans_path).resolve().as_uri(),
+            source="cli" if view_config.scans_cli else "project",
+        ),
+        trust_content=lowest_trust_content(
+            view_config.trust_content_cli, project.trust_content
+        ),
+    )
+
+
 def create_config_router(
     view_config: ViewConfig | None = None,
 ) -> APIRouter:
@@ -53,29 +87,7 @@ def create_config_router(
     def config(request: Request) -> AppConfig:
         """Return application configuration."""
         EvalLogTranscriptsView.clear_cache()
-        project = read_project()
-        transcripts_path = view_config.transcripts_cli or project.transcripts
-        scans_path = view_config.scans_cli or project.scans or DEFAULT_SCANS_DIR
-        return AppConfig(
-            **project.model_dump(
-                exclude={"transcripts", "scans", "results", "trust_content"}
-            ),
-            home_dir=UPath(PathlibPath.home()).resolve().as_uri(),
-            project_dir=UPath(PathlibPath.cwd()).resolve().as_uri(),
-            transcripts=AppDir(
-                dir=UPath(transcripts_path).resolve().as_uri(),
-                source="cli" if view_config.transcripts_cli else "project",
-            )
-            if transcripts_path is not None
-            else None,
-            scans=AppDir(
-                dir=UPath(scans_path).resolve().as_uri(),
-                source="cli" if view_config.scans_cli else "project",
-            ),
-            trust_content=lowest_trust_content(
-                view_config.trust_content_cli, project.trust_content
-            ),
-        )
+        return build_app_config(view_config)
 
     @router.get(
         "/project/config",

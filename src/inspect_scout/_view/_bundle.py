@@ -20,9 +20,10 @@ from inspect_ai._util.json import to_json_safe
 from upath import UPath
 
 from .._display._display import display
-from .._project._project import read_project, read_project_config_with_etag
-from .._util.constants import DEFAULT_SCANS_DIR
-from ._api_v2_types import AppConfig, AppDir, ScannersResponse
+from .._project._project import read_project_config_with_etag
+from ._api_v2_config import build_app_config, resolve_data_dirs
+from ._api_v2_scanners import build_scanners_response
+from ._api_v2_scans import encode_scan_row_json, strip_transcripts_data
 from .server import _resolve_dist_directory
 from .types import ViewConfig
 
@@ -40,6 +41,10 @@ SCOUT_CONTEXT_PLACEHOLDER = "</head>"
 # Heavy per-row columns served via details/<uuid>.json.zst rather than the
 # scanner dataframe (the viewer always excludes them from grid fetches).
 DATAFRAME_EXCLUDE_COLUMNS = ["input", "scan_events"]
+
+# Columns in each details/<uuid>.json.zst file (the columns the viewer asks
+# the live /scans/{dir}/{scan}/{scanner}/{uuid} endpoint for).
+DETAIL_COLUMNS = ["input", "input_type", "input_data", "scan_events"]
 
 
 async def bundle_view(
@@ -66,10 +71,7 @@ async def bundle_view(
     """
     output_dir = PathlibPath(output_dir).resolve()
 
-    # Resolve target directories from the view config (mirrors view server).
-    project = config.project or read_project()
-    transcripts_path = config.transcripts_cli or project.transcripts
-    scans_path = config.scans_cli or project.scans or DEFAULT_SCANS_DIR
+    transcripts_path, scans_path = resolve_data_dirs(config)
 
     _prepare_output_dir(
         output_dir,
@@ -88,11 +90,9 @@ async def bundle_view(
     _inject_bundle_context(output_dir / "index.html")
 
     # 2. Bake trivial endpoints.
-    _write_json(
-        api_dir / "config.json",
-        _build_app_config(config, transcripts_path, scans_path),
-    )
-    _write_json(api_dir / "scanners.json", _build_scanners_response())
+    app_config = build_app_config(config)
+    _write_json(api_dir / "config.json", app_config)
+    _write_json(api_dir / "scanners.json", build_scanners_response())
     _write_project_config(api_dir / "project-config.json")
 
     # 3. Bake catalogs + items.
@@ -106,7 +106,7 @@ async def bundle_view(
         else None
     )
     scans_manifest = await _bundle_scans(
-        scans_dir=scans_path,
+        scans_dir=app_config.scans.dir,
         api_dir=api_dir,
         shard_size=shard_size,
         max_details=max_details,
@@ -367,73 +367,6 @@ def _inject_bundle_context(index_path: PathlibPath) -> None:
 # ---- trivial endpoints -----------------------------------------------------
 
 
-def _build_app_config(
-    view_config: ViewConfig,
-    transcripts_path: str | None,
-    scans_path: str,
-) -> AppConfig:
-    """Build the AppConfig payload that the live /app-config endpoint returns."""
-    project = view_config.project or read_project()
-    return AppConfig(
-        **project.model_dump(exclude={"transcripts", "scans", "results"}),
-        home_dir=UPath(PathlibPath.home()).resolve().as_uri(),
-        project_dir=UPath(PathlibPath.cwd()).resolve().as_uri(),
-        transcripts=AppDir(
-            dir=UPath(transcripts_path).resolve().as_uri(),
-            source="cli" if view_config.transcripts_cli else "project",
-        )
-        if transcripts_path is not None
-        else None,
-        scans=AppDir(
-            dir=UPath(scans_path).resolve().as_uri(),
-            source="cli" if view_config.scans_cli else "project",
-        ),
-    )
-
-
-def _build_scanners_response() -> ScannersResponse:
-    """Build the scanners listing the live /scanners endpoint returns.
-
-    Uses the same registry-based enumeration as the API handler.
-    """
-    import inspect
-    from typing import Callable, cast
-
-    from inspect_ai._util.registry import registry_find, registry_info
-    from inspect_ai.util import json_schema
-
-    from ._api_v2_types import ScannerInfo, ScannerParam
-
-    def param_schema(p: inspect.Parameter) -> dict[str, Any]:
-        if p.annotation == inspect.Parameter.empty:
-            return {"type": "any"}
-        return json_schema(p.annotation).model_dump(exclude_none=True)
-
-    scanner_objs = registry_find(lambda info: info.type == "scanner")
-    items = [
-        ScannerInfo(
-            name=registry_info(s).name,
-            version=registry_info(s).metadata.get("scanner_version", 0),
-            description=s.__doc__.split("\n")[0] if s.__doc__ else None,
-            params=[
-                ScannerParam(
-                    name=p.name,
-                    schema=param_schema(p),
-                    required=p.default == inspect.Parameter.empty,
-                    default=(
-                        p.default if p.default != inspect.Parameter.empty else None
-                    ),
-                )
-                for p in inspect.signature(
-                    cast(Callable[..., Any], s)
-                ).parameters.values()
-            ],
-        )
-        for s in scanner_objs
-    ]
-    return ScannersResponse(items=items)
-
-
 def _write_project_config(path: PathlibPath) -> None:
     """Bake the ProjectConfig; the static viewer supplies a frozen etag."""
     config, _etag = read_project_config_with_etag()
@@ -547,44 +480,36 @@ async def _bundle_scans(
 ) -> dict[str, Any]:
     """Bake the scans catalog + per-scan status/dataframes/details.
 
+    ``scans_dir`` is the resolved URI the viewer reads from ``config.json``;
+    item directories are keyed by each scan's path relative to it.
+
     Returns the CatalogManifest section for the bundle manifest.
     """
     from .._query import Query
     from .._scanjobs import scan_jobs_view
 
-    def catalog(rows: list[dict[str, Any]]) -> dict[str, Any]:
-        return _write_catalog(
-            rows,
-            api_dir=api_dir,
-            section="scans",
-            dir_uri=scans_dir,
-            id_column="scan_id",
-            order_column="timestamp",
-            order_direction="DESC",
-            shard_size=shard_size,
-        )
-
-    try:
-        async with await scan_jobs_view(scans_dir) as view:
-            rows = [row async for row in view.select(Query())]
-    except Exception:
-        # Scans dir missing or unreadable — emit an empty catalog.
-        return catalog([])
+    async with await scan_jobs_view(scans_dir) as view:
+        rows = [row async for row in view.select(Query())]
 
     scans_base = UPath(scans_dir)
     for row in rows:
-        scan_path_abs = UPath(row.location)
-        try:
-            scan_rel = str(scan_path_abs.relative_to(scans_base))
-        except ValueError:
-            scan_rel = scan_path_abs.name
+        scan_rel = UPath(row.location).relative_to(scans_base).as_posix()
         await _write_scan_item(
             location=row.location,
             item_dir=api_dir / "scans" / "items" / _base64url(scan_rel),
             max_details=max_details,
         )
 
-    return catalog([_jsonable(row.model_dump()) for row in rows])
+    return _write_catalog(
+        [_jsonable(row.model_dump()) for row in rows],
+        api_dir=api_dir,
+        section="scans",
+        dir_uri=scans_dir,
+        id_column="scan_id",
+        order_column="timestamp",
+        order_direction="DESC",
+        shard_size=shard_size,
+    )
 
 
 async def _write_scan_item(
@@ -596,95 +521,66 @@ async def _write_scan_item(
 
     item_dir.mkdir(parents=True, exist_ok=True)
 
-    # status.json — mirror the live GET /scans/{dir}/{scan} JSON shape.
     status = await scan_results_df_async(location, rows="transcripts")
-    if status.spec.transcripts:
-        status.spec.transcripts = status.spec.transcripts.model_copy(
-            update={"data": None}
-        )
-    _write_json(item_dir / "status.json", status)
+    _write_json(item_dir / "status.json", strip_transcripts_data(status))
 
     arrow = await scan_results_arrow_async(location)
     for scanner in arrow.scanners:
-        _write_scanner_dataframe(
-            arrow, scanner, item_dir / "scanners" / f"{scanner}.arrow"
-        )
-        _write_scanner_details(
-            arrow,
-            scanner,
-            item_dir / "details" / scanner,
-            max_details=max_details,
-        )
+        _write_scanner(arrow, scanner, item_dir, max_details)
 
 
-def _write_scanner_dataframe(
+def _write_scanner(
     arrow: "ScanResultsArrow",
     scanner: str,
-    out_path: PathlibPath,
-) -> None:
-    """Serialize a scanner's Arrow record batches to an IPC stream file.
-
-    Mirrors the live /scans/{dir}/{scan}/{scanner} endpoint (LZ4 compression),
-    excluding the heavy per-row columns the viewer never fetches in grids —
-    those are served from details/<uuid>.json.zst instead.
-    """
-    import io
-
-    import pyarrow.ipc as pa_ipc
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    buf = io.BytesIO()
-    with arrow.reader(scanner, exclude_columns=DATAFRAME_EXCLUDE_COLUMNS) as reader:
-        with pa_ipc.new_stream(
-            buf,
-            reader.schema,
-            options=pa_ipc.IpcWriteOptions(compression="lz4"),
-        ) as writer:
-            for batch in reader:
-                writer.write_batch(batch)
-    out_path.write_bytes(buf.getvalue())
-
-
-def _write_scanner_details(
-    arrow: "ScanResultsArrow",
-    scanner: str,
-    out_dir: PathlibPath,
+    item_dir: PathlibPath,
     max_details: int | None,
 ) -> None:
-    """Bake per-row detail blobs containing the columns the UI fetches."""
-    from .._transcript.eval_log import JSON_COLUMNS
+    """Write a scanner's dataframe and per-row detail files in one read.
 
-    detail_columns = ["input", "input_type", "input_data", "scan_events"]
-    json_cols = frozenset(JSON_COLUMNS) | {"scan_events", "input_data"}
-
-    with arrow.reader(scanner) as reader:
-        written = 0
-        for batch in reader:
-            uuids = batch.column("uuid").to_pylist()
-            for uuid in uuids:
-                if max_details is not None and written >= max_details:
-                    return
-                fields = arrow.get_fields(scanner, "uuid", uuid, detail_columns)
-                _write_bytes_zst(
-                    out_dir / f"{uuid}.json.zst",
-                    _detail_blob(fields, json_cols),
-                )
-                written += 1
-
-
-def _detail_blob(fields: dict[str, Any], json_cols: frozenset[str]) -> bytes:
-    """Encode a detail blob, preserving pre-serialized JSON columns verbatim.
-
-    Matches the live endpoint's encoding: columns in JSON_COLUMNS are already
-    JSON strings in parquet — embedded raw to avoid double-encoding.
+    The dataframe mirrors the live /scans/{dir}/{scan}/{scanner} endpoint
+    (Arrow IPC, LZ4) without the heavy columns the viewer never fetches in
+    grids. Those are served from ``details/<scanner>/<uuid>.json.zst``, as
+    the live /scans/{dir}/{scan}/{scanner}/{uuid} endpoint would return them.
+    Scans written before result rows had a ``uuid`` get no detail files, as
+    the live endpoint can't look their rows up either.
     """
-    parts: list[str] = []
-    for col, value in fields.items():
-        if value is None:
-            serialized = "null"
-        elif col in json_cols and isinstance(value, str) and value:
-            serialized = value
-        else:
-            serialized = json.dumps(value)
-        parts.append(json.dumps(col) + ":" + serialized)
-    return ("{" + ",".join(parts) + "}").encode()
+    import pyarrow.ipc as pa_ipc
+
+    frame_path = item_dir / "scanners" / f"{scanner}.arrow"
+    details_dir = item_dir / "details" / scanner
+    frame_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with arrow.reader(scanner, exclude_columns=[]) as reader:
+        names = reader.schema.names
+        heavy = [c for c in DATAFRAME_EXCLUDE_COLUMNS if c in names]
+        frame_schema = reader.schema
+        for column in heavy:
+            frame_schema = frame_schema.remove(frame_schema.get_field_index(column))
+        has_uuid = "uuid" in names
+        present_details = [c for c in DETAIL_COLUMNS if c in names]
+        written = 0
+
+        with (
+            frame_path.open("wb") as sink,
+            pa_ipc.new_stream(
+                sink,
+                frame_schema,
+                options=pa_ipc.IpcWriteOptions(compression="lz4"),
+            ) as writer,
+        ):
+            for batch in reader:
+                writer.write_batch(batch.drop_columns(heavy))
+                if not has_uuid:
+                    continue
+                for row in batch.select(["uuid", *present_details]).to_pylist():
+                    uuid = row.pop("uuid")
+                    if uuid is None or (
+                        max_details is not None and written >= max_details
+                    ):
+                        continue
+                    detail = {column: row.get(column) for column in DETAIL_COLUMNS}
+                    _write_bytes_zst(
+                        details_dir / f"{uuid}.json.zst",
+                        encode_scan_row_json(detail).encode(),
+                    )
+                    written += 1

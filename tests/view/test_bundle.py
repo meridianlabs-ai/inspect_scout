@@ -1,12 +1,19 @@
 """Tests for the static bundle generator (scout view bundle)."""
 
+import base64
 import json
+import shutil
 from pathlib import Path
 
 import click
+import pyarrow as pa
+import pyarrow.ipc as pa_ipc
 import pytest
 import zstandard
 from inspect_ai._util.path import chdir
+from inspect_scout import Result, Scanner, scan, scanner
+from inspect_scout._transcript.factory import transcripts_from
+from inspect_scout._transcript.types import Transcript
 from inspect_scout._view._bundle import (
     BUNDLE_FORMAT,
     BUNDLE_VERSION,
@@ -17,6 +24,9 @@ from inspect_scout._view._bundle import (
     bundle_view,
 )
 from inspect_scout._view.types import ViewConfig
+from upath import UPath
+
+from tests.helpers import temp_active_scans_store
 
 LOGS_DIR = Path(__file__).parent.parent / "recorder" / "logs"
 
@@ -232,3 +242,154 @@ class TestForce:
         with pytest.raises(click.UsageError, match="contains"):
             await self._bundle(project, output, force=True)
         assert (project / "transcripts").is_dir()
+
+
+OLD_SCAN_DIR = Path(__file__).parent.parent / "recorder" / "scans"
+
+
+@scanner(name="bundle_test_scanner", messages="all")
+def bundle_test_scanner() -> Scanner[Transcript]:
+    async def scan_transcript(transcript: Transcript) -> Result:
+        return Result(value=len(transcript.messages), explanation="counted")
+
+    return scan_transcript
+
+
+@pytest.fixture(scope="module")
+def recorded_scan(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A scan written by this version of Scout (with uuid and heavy columns)."""
+    scans = tmp_path_factory.mktemp("recorded")
+    with temp_active_scans_store():
+        status = scan(
+            scanners=[bundle_test_scanner()],
+            transcripts=transcripts_from(LOGS_DIR),
+            scans=str(scans),
+            limit=3,
+            max_processes=1,
+            display="none",
+        )
+    assert status.complete
+    return Path(UPath(status.location).path)
+
+
+def _scan_project(tmp_path: Path, recorded_scan: Path) -> Path:
+    """A project with a current scan and an older one (no uuid column), nested."""
+    project = tmp_path / "project"
+    (project / "transcripts").mkdir(parents=True)
+    group = project / "scans" / "group"
+    shutil.copytree(recorded_scan, group / recorded_scan.name)
+    for old in OLD_SCAN_DIR.iterdir():
+        shutil.copytree(old, group / old.name)
+    return project
+
+
+def _key(relative: str) -> str:
+    return base64.urlsafe_b64encode(relative.encode()).rstrip(b"=").decode()
+
+
+class TestScans:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("spelling", ["relative", "absolute"])
+    async def test_nested_scans_are_keyed_by_path_relative_to_scans_dir(
+        self, tmp_path: Path, recorded_scan: Path, spelling: str
+    ) -> None:
+        project = _scan_project(tmp_path, recorded_scan)
+        scans = "./scans" if spelling == "relative" else str(project / "scans")
+
+        with chdir(str(project)):
+            await bundle_view(
+                config=ViewConfig(transcripts_cli="./transcripts", scans_cli=scans),
+                output_dir=tmp_path / "out",
+            )
+
+        api = tmp_path / "out" / "api"
+        manifest = json.loads((api / "manifest.json").read_text())
+        assert manifest["scans"]["row_count"] == 2
+        items = api / "scans" / "items"
+        assert sorted(p.name for p in items.iterdir()) == sorted(
+            _key(f"group/{name}")
+            for name in [recorded_scan.name, *(p.name for p in OLD_SCAN_DIR.iterdir())]
+        )
+
+    @pytest.mark.asyncio
+    async def test_scan_items_hold_status_dataframes_and_details(
+        self, tmp_path: Path, recorded_scan: Path
+    ) -> None:
+        project = _scan_project(tmp_path, recorded_scan)
+        with chdir(str(project)):
+            await bundle_view(
+                config=ViewConfig(transcripts_cli="./transcripts", scans_cli="./scans"),
+                output_dir=tmp_path / "out",
+            )
+        items = tmp_path / "out" / "api" / "scans" / "items"
+
+        # current scan: dataframe without heavy columns, one detail per row
+        item = items / _key(f"group/{recorded_scan.name}")
+        status = json.loads((item / "status.json").read_text())
+        assert status["complete"] is True
+        frame = _read_arrow(item / "scanners" / "bundle_test_scanner.arrow")
+        assert frame.num_rows == 3
+        assert "input" not in frame.column_names
+        assert "scan_events" not in frame.column_names
+        details = item / "details" / "bundle_test_scanner"
+        assert sorted(p.name for p in details.iterdir()) == sorted(
+            f"{uuid}.json.zst" for uuid in frame.column("uuid").to_pylist()
+        )
+        detail = json.loads(_decompress(next(details.iterdir())))
+        assert set(detail) == {"input", "input_type", "input_data", "scan_events"}
+        assert detail["input_type"] == "transcript"
+        assert isinstance(detail["scan_events"], list)
+
+        # older scan without a uuid column: dataframes, no details
+        old = OLD_SCAN_DIR.iterdir().__next__().name
+        item = items / _key(f"group/{old}")
+        assert (item / "status.json").exists()
+        assert _read_arrow(item / "scanners" / "word_counter.arrow").num_rows == 216
+        assert not (item / "details").exists()
+
+    @pytest.mark.asyncio
+    async def test_max_details_caps_details_per_scanner(
+        self, tmp_path: Path, recorded_scan: Path
+    ) -> None:
+        project = _scan_project(tmp_path, recorded_scan)
+        with chdir(str(project)):
+            await bundle_view(
+                config=ViewConfig(transcripts_cli="./transcripts", scans_cli="./scans"),
+                output_dir=tmp_path / "out",
+                max_details=1,
+            )
+        details = (
+            tmp_path
+            / "out"
+            / "api"
+            / "scans"
+            / "items"
+            / _key(f"group/{recorded_scan.name}")
+            / "details"
+            / "bundle_test_scanner"
+        )
+        assert len(list(details.iterdir())) == 1
+
+    @pytest.mark.asyncio
+    async def test_scan_read_failures_propagate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import inspect_scout._scanjobs as scanjobs
+
+        async def broken_scan_jobs_view(_scans_dir: str) -> None:
+            raise PermissionError("scan index unreadable")
+
+        monkeypatch.setattr(scanjobs, "scan_jobs_view", broken_scan_jobs_view)
+        project = tmp_path / "project"
+        (project / "transcripts").mkdir(parents=True)
+
+        with chdir(str(project)), pytest.raises(PermissionError):
+            await bundle_view(
+                config=ViewConfig(transcripts_cli="./transcripts"),
+                output_dir=tmp_path / "out",
+            )
+
+
+def _read_arrow(path: Path) -> pa.Table:
+    with pa_ipc.open_stream(path.read_bytes()) as reader:
+        return reader.read_all()

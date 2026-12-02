@@ -207,3 +207,42 @@ def test_view_bundle_rejects_invalid_limits(
     assert isinstance(result.exception, click.BadParameter)
     assert bundle_calls == []
     assert not (tmp_path / "out").exists()
+
+
+def test_view_bundle_rejects_a_remote_output(
+    bundle_calls: list[dict[str, Any]],
+) -> None:
+    result = CliRunner().invoke(
+        view_cli.view_command,
+        ["bundle", "-o", "s3://bucket/site"],
+        standalone_mode=False,
+    )
+
+    assert isinstance(result.exception, click.BadParameter)
+    assert "local directory" in str(result.exception)
+    assert bundle_calls == []
+
+
+@pytest.mark.parametrize(
+    "args,env,expected",
+    [
+        ([], {}, None),
+        (["--no-trust-content"], {}, False),
+        ([], {"SCOUT_VIEW_TRUST_CONTENT": "false"}, False),
+    ],
+)
+def test_view_bundle_takes_the_viewer_trust_cap(
+    tmp_path: Path,
+    args: list[str],
+    env: dict[str, str],
+    expected: bool | None,
+    bundle_calls: list[dict[str, Any]],
+) -> None:
+    result = CliRunner(env=env).invoke(
+        view_cli.view_command,
+        ["bundle", "-o", str(tmp_path / "out"), *args],
+        standalone_mode=False,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert bundle_calls[0]["config"].trust_content_cli is expected

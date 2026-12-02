@@ -10,6 +10,7 @@ from inspect_scout._cli.common import (
     common_options,
     process_common_options,
     resolve_view_authorization,
+    trust_content_option,
     view_options,
 )
 from inspect_scout._view.network import ViewerNetworkPolicyError
@@ -112,16 +113,7 @@ class _ProjectDirArgument(click.Argument):
     default=None,
     help="Location of scan results to view.",
 )
-@click.option(
-    "--trust-content/--no-trust-content",
-    default=None,
-    envvar="SCOUT_VIEW_TRUST_CONTENT",
-    help="Whether model output may be rendered richly (markdown, syntax highlighting, "
-    "ANSI colors, media, links). --no-trust-content shows all model output as plain "
-    "text, whatever the project or each transcript's own setting. --trust-content, "
-    "like leaving the option unset, defers to them; it never shows untrusted content "
-    "richly.",
-)
+@trust_content_option
 @click.option(
     "--mode",
     type=click.Choice(("default", "scans")),

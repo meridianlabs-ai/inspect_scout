@@ -1,5 +1,6 @@
 """scout view bundle: produce a static directory bundle of a project's view."""
 
+import re
 from logging import getLogger
 from pathlib import Path
 
@@ -11,13 +12,25 @@ from inspect_scout._cli.common import (
     CommonOptions,
     common_options,
     process_common_options,
+    trust_content_option,
 )
 
 from .._scan import top_level_async_init
-from .._view._bundle import DEFAULT_SHARD_SIZE, bundle_view
+from .._view._bundle import DEFAULT_SHARD_SIZE, BundleOutputError, bundle_view
 from .._view.types import ViewConfig
 
 logger = getLogger(__name__)
+
+
+def _local_output_dir(_ctx: click.Context, param: click.Parameter, value: Path) -> Path:
+    # click.Path turns "s3://bucket/site" into a local "s3:/bucket/site".
+    if re.match(r"[A-Za-z][A-Za-z0-9+.-]+:/", str(value)):
+        raise click.BadParameter(
+            "must be a local directory; upload the bundle to remote storage "
+            "after building it",
+            param=param,
+        )
+    return value
 
 
 @click.command("bundle")
@@ -40,8 +53,9 @@ logger = getLogger(__name__)
     "--output",
     "output_dir",
     type=click.Path(file_okay=False, path_type=Path),
+    callback=_local_output_dir,
     required=True,
-    help="Output directory for the static bundle.",
+    help="Local output directory for the static bundle.",
 )
 @click.option(
     "--shard-size",
@@ -68,6 +82,7 @@ logger = getLogger(__name__)
         "Never replaces a directory holding the project, transcripts or scans."
     ),
 )
+@trust_content_option
 @common_options
 @click.pass_context
 def bundle_command(
@@ -79,6 +94,7 @@ def bundle_command(
     shard_size: int,
     max_details: int | None,
     force: bool,
+    trust_content: bool | None,
     **common: Unpack[CommonOptions],
 ) -> None:
     """Bundle a project view as a static directory that can be hosted anywhere.
@@ -105,9 +121,13 @@ def bundle_command(
             project=project,
             transcripts_cli=transcripts,
             scans_cli=scans,
+            trust_content_cli=trust_content,
         )
 
-        anyio.run(_run_bundle, config, output_dir, shard_size, max_details, force)
+        try:
+            anyio.run(_run_bundle, config, output_dir, shard_size, max_details, force)
+        except BundleOutputError as ex:
+            raise click.UsageError(str(ex)) from ex
 
 
 async def _run_bundle(

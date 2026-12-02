@@ -6,8 +6,8 @@ import json
 import re
 import shutil
 from pathlib import Path
+from typing import Any
 
-import click
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pytest
@@ -19,6 +19,7 @@ from inspect_scout._transcript.types import Transcript
 from inspect_scout._view._bundle import (
     BUNDLE_FORMAT,
     BUNDLE_VERSION,
+    BundleOutputError,
     _collect_column_values,
     _merge_info_into_payload,
     _sort_key,
@@ -239,7 +240,7 @@ class TestForce:
     ) -> None:
         output = tmp_path / "out"
         output.mkdir()
-        with pytest.raises(click.UsageError, match="--force"):
+        with pytest.raises(BundleOutputError, match="--force"):
             await self._bundle(project, output, force=False)
 
     @pytest.mark.asyncio
@@ -259,6 +260,26 @@ class TestForce:
         assert not (output / "stale.txt").exists()
 
     @pytest.mark.asyncio
+    async def test_failed_rebundle_keeps_the_previous_bundle(
+        self, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import inspect_scout._view._bundle as bundle_module
+
+        output = tmp_path / "out"
+        await self._bundle(project, output, force=False)
+        manifest = (output / "api" / "manifest.json").read_text()
+
+        async def broken_scans(**_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("scan read failed")
+
+        monkeypatch.setattr(bundle_module, "_bundle_scans", broken_scans)
+        with pytest.raises(RuntimeError, match="scan read failed"):
+            await self._bundle(project, output, force=True)
+
+        assert (output / "api" / "manifest.json").read_text() == manifest
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["out", "project"]
+
+    @pytest.mark.asyncio
     async def test_force_refuses_dir_that_is_not_a_bundle(
         self, project: Path, tmp_path: Path
     ) -> None:
@@ -266,7 +287,7 @@ class TestForce:
         output.mkdir()
         (output / "notes.txt").write_text("keep me")
 
-        with pytest.raises(click.UsageError, match="not a Scout bundle"):
+        with pytest.raises(BundleOutputError, match="not a Scout bundle"):
             await self._bundle(project, output, force=True)
         assert (output / "notes.txt").read_text() == "keep me"
 
@@ -286,7 +307,7 @@ class TestForce:
             json.dumps({"format": BUNDLE_FORMAT, "version": BUNDLE_VERSION})
         )
 
-        with pytest.raises(click.UsageError, match="contains"):
+        with pytest.raises(BundleOutputError, match="contains"):
             await self._bundle(project, output, force=True)
         assert (project / "transcripts").is_dir()
 
@@ -467,3 +488,132 @@ async def test_bundle_view_applies_the_project_filter(tmp_path: Path) -> None:
     assert columns["task_set"] == ["security_guide"]
     items = sorted(p.name for p in (api / "transcripts" / "items").iterdir())
     assert items == sorted(f"{row['transcript_id']}.json.zst" for row in rows)
+
+
+def _all_bundle_text(bundle: Path) -> str:
+    """Every file in a bundle's api/ directory, decompressed, as text."""
+    parts: list[str] = []
+    for path in (bundle / "api").rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            if path.suffix == ".zst":
+                data = _decompress(path)
+            parts.append(data.decode(errors="replace"))
+    return "\n".join(parts)
+
+
+@pytest.mark.asyncio
+async def test_bundle_view_leaves_out_model_credentials(tmp_path: Path) -> None:
+    project_dir = tmp_path / "project"
+    (project_dir / "transcripts").mkdir(parents=True)
+    (project_dir / "scout.yaml").write_text(
+        "transcripts: ./transcripts\n"
+        "filter: task_set = 'x'\n"
+        "model: openai/gpt-4o\n"
+        "model_base_url: https://secret-proxy.example\n"
+        "model_args:\n  api_key: sk-bundle-secret\n"
+    )
+
+    with chdir(str(project_dir)):
+        await bundle_view(config=ViewConfig(), output_dir=tmp_path / "out")
+
+    text = _all_bundle_text(tmp_path / "out")
+    assert "sk-bundle-secret" not in text
+    assert "secret-proxy" not in text
+    config = json.loads((tmp_path / "out" / "api" / "config.json").read_text())
+    assert config["filter"] == "task_set = 'x'"
+    assert not (tmp_path / "out" / "api" / "project-config.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_bundle_view_reads_scans_under_a_path_with_spaces(
+    tmp_path: Path, recorded_scan: Path
+) -> None:
+    project = _scan_project(tmp_path / "my proj", recorded_scan)
+
+    with chdir(str(project)):
+        await bundle_view(
+            config=ViewConfig(transcripts_cli="./transcripts", scans_cli="./scans"),
+            output_dir=tmp_path / "out",
+        )
+
+    manifest = json.loads((tmp_path / "out" / "api" / "manifest.json").read_text())
+    assert manifest["scans"]["row_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_bundle_view_rejects_scan_row_ids_that_are_not_file_names(
+    tmp_path: Path, recorded_scan: Path
+) -> None:
+    import pyarrow.parquet as pq
+
+    project = _scan_project(tmp_path, recorded_scan)
+    parquet = (
+        project
+        / "scans"
+        / "group"
+        / recorded_scan.name
+        / ("bundle_test_scanner.parquet")
+    )
+    table = pq.read_table(parquet)
+    uuids = ["../../../../escaped", *table.column("uuid").to_pylist()[1:]]
+    table = table.set_column(
+        table.schema.get_field_index("uuid"), "uuid", pa.array(uuids)
+    )
+    pq.write_table(table, parquet)
+
+    with chdir(str(project)), pytest.raises(ValueError, match="escaped"):
+        await bundle_view(
+            config=ViewConfig(transcripts_cli="./transcripts", scans_cli="./scans"),
+            output_dir=tmp_path / "out",
+        )
+    assert not list(tmp_path.rglob("escaped*"))
+
+
+@pytest.mark.asyncio
+async def test_bundle_view_fails_when_a_transcript_read_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inspect_scout._view._bundle as bundle_module
+
+    real_write = bundle_module._write_transcript_item
+    calls = 0
+
+    async def flaky_write(*args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise FileNotFoundError("log removed mid-bundle")
+        await real_write(*args, **kwargs)
+
+    monkeypatch.setattr(bundle_module, "_write_transcript_item", flaky_write)
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+
+    with chdir(str(project_dir)), pytest.raises(FileNotFoundError):
+        await bundle_view(
+            config=ViewConfig(transcripts_cli=str(LOGS_DIR)),
+            output_dir=tmp_path / "out",
+        )
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.asyncio
+async def test_bundle_view_reports_duplicate_transcript_ids(tmp_path: Path) -> None:
+    log = next(LOGS_DIR.glob("*.eval"))
+    transcripts = tmp_path / "project" / "transcripts"
+    for copy in ["a", "b"]:
+        (transcripts / copy).mkdir(parents=True)
+        shutil.copy(log, transcripts / copy / log.name)
+
+    with chdir(str(tmp_path / "project")), pytest.raises(ValueError, match="twice"):
+        await bundle_view(
+            config=ViewConfig(transcripts_cli="./transcripts"),
+            output_dir=tmp_path / "out",
+        )
+
+
+class TestCollectColumnValuesTypes:
+    def test_keeps_booleans_apart_from_equal_numbers(self) -> None:
+        rows = [{"score": v} for v in [1, True, 0, False, 1.0]]
+        assert _collect_column_values(rows)["score"] == [0, 1, False, True]

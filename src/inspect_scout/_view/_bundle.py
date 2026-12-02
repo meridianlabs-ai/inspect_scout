@@ -15,6 +15,7 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path as PathlibPath
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import zstandard
 from inspect_ai._util.json import to_json_safe
@@ -22,11 +23,11 @@ from inspect_ai._util.zip_common import ZipCompressionMethod
 from upath import UPath
 
 from .._display._display import display
-from .._project._project import read_project_config_with_etag
-from ._api_v2_config import build_app_config, resolve_data_dirs
+from ._api_v2_config import DataDirs, build_app_config, resolve_data_dirs
 from ._api_v2_scanners import build_scanners_response
 from ._api_v2_scans import encode_scan_row_json, strip_transcripts_data
 from ._api_v2_transcripts import project_filter_conditions
+from ._api_v2_types import AppConfig
 from ._csp import insert_content_security_policy, read_content_security_policy
 from .server import _resolve_dist_directory
 from .types import ViewConfig
@@ -51,6 +52,10 @@ DATAFRAME_EXCLUDE_COLUMNS = ["input", "scan_events"]
 DETAIL_COLUMNS = ["input", "input_type", "input_data", "scan_events"]
 
 
+class BundleOutputError(Exception):
+    """The output directory can't safely hold the bundle."""
+
+
 async def bundle_view(
     config: ViewConfig,
     output_dir: PathlibPath,
@@ -64,121 +69,146 @@ async def bundle_view(
     resolved dist directory) plus an ``api/`` subdirectory with the
     scout-static-bundle v1 layout: ``manifest.json``, sharded ``.json.zst``
     catalogs, per-transcript item files, and per-scan status/dataframe/detail
-    files.
+    files. The bundle is built next to ``output_dir`` and moved into place
+    only once it is complete, so a failure leaves any previous bundle intact.
 
     Args:
         config: View configuration (project + optional CLI dir overrides).
-        output_dir: Where to write the bundle. Created if missing.
+        output_dir: Local directory to write the bundle to.
         shard_size: Rows per catalog shard.
         max_details: Cap on number of per-row detail blobs baked per scanner.
-        force: If True, remove ``output_dir`` first if it exists.
+        force: Replace ``output_dir`` if it is empty or a previous bundle.
+
+    Raises:
+        BundleOutputError: ``output_dir`` exists and can't be replaced.
     """
     output_dir = PathlibPath(output_dir).resolve()
-
-    transcripts_path, scans_path = resolve_data_dirs(config)
-
-    _prepare_output_dir(
+    dirs = resolve_data_dirs(config)
+    _check_output_dir(
         output_dir,
         force=force,
-        sources=[PathlibPath.cwd(), transcripts_path, scans_path],
+        sources=[PathlibPath.cwd(), dirs.transcripts, dirs.scans],
     )
 
+    display().print(f"Bundling scout view to {output_dir}")
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = output_dir.with_name(f".{output_dir.name}.partial-{uuid4().hex[:8]}")
+    staging.mkdir()
+    try:
+        manifest = await _write_bundle(
+            config, dirs, staging, shard_size=shard_size, max_details=max_details
+        )
+        if output_dir.exists():
+            shutil.rmtree(output_dir)
+        staging.rename(output_dir)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+
+    transcripts = manifest.get("transcripts", {}).get("row_count", 0)
+    display().print(
+        f"Bundle complete: {transcripts} transcripts, "
+        f"{manifest['scans']['row_count']} scans"
+    )
+
+
+async def _write_bundle(
+    config: ViewConfig,
+    dirs: DataDirs,
+    output_dir: PathlibPath,
+    shard_size: int,
+    max_details: int | None,
+) -> dict[str, Any]:
+    """Write every bundle file into ``output_dir``; return the manifest."""
     api_dir = output_dir / "api"
     api_dir.mkdir()
 
-    display().print(f"Bundling scout view to {output_dir}")
-
-    # 1. Copy the frontend dist and inject the scout_context boot tag.
     dist_dir = _resolve_dist_directory()
     _copy_dist(dist_dir, output_dir)
     _inject_bundle_context(
         output_dir / "index.html", read_content_security_policy(dist_dir)
     )
 
-    # 2. Bake trivial endpoints.
-    app_config = build_app_config(config)
+    app_config = _published_app_config(build_app_config(config))
     _write_json(api_dir / "config.json", app_config)
     _write_json(api_dir / "scanners.json", build_scanners_response())
-    _write_project_config(api_dir / "project-config.json")
 
-    # 3. Bake catalogs + items.
-    transcripts_manifest = (
-        await _bundle_transcripts(
-            transcripts_dir=transcripts_path,
-            api_dir=api_dir,
-            shard_size=shard_size,
-        )
-        if transcripts_path is not None
-        else None
-    )
-    scans_manifest = await _bundle_scans(
-        scans_dir=app_config.scans.dir,
-        api_dir=api_dir,
-        shard_size=shard_size,
-        max_details=max_details,
-    )
-
-    # 4. Write the bundle manifest (the viewer's entry point).
     manifest: dict[str, Any] = {
         "format": BUNDLE_FORMAT,
         "version": BUNDLE_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
-    if transcripts_manifest is not None:
-        manifest["transcripts"] = transcripts_manifest
-    if scans_manifest is not None:
-        manifest["scans"] = scans_manifest
+    if dirs.transcripts is not None:
+        manifest["transcripts"] = await _bundle_transcripts(
+            transcripts_dir=dirs.transcripts,
+            api_dir=api_dir,
+            shard_size=shard_size,
+        )
+    manifest["scans"] = await _bundle_scans(
+        scans_dir=dirs.scans,
+        scans_uri=app_config.scans.dir,
+        api_dir=api_dir,
+        shard_size=shard_size,
+        max_details=max_details,
+    )
+    # Written last: the viewer's entry point, and how --force recognizes a
+    # complete bundle.
     _write_json(api_dir / "manifest.json", manifest)
+    return manifest
 
-    transcript_count = transcripts_manifest["row_count"] if transcripts_manifest else 0
-    scan_count = scans_manifest["row_count"] if scans_manifest else 0
-    display().print(
-        f"Bundle complete: {transcript_count} transcripts, {scan_count} scans"
+
+# The AppConfig fields a bundle's read-only viewer reads. The rest of the
+# project config (model, model_args, model_base_url, ...) can hold
+# credentials and only feeds surfaces a bundle hides.
+_PUBLISHED_APP_CONFIG_FIELDS = {
+    "home_dir",
+    "project_dir",
+    "transcripts",
+    "scans",
+    "filter",
+    "trust_content",
+}
+
+
+def _published_app_config(app_config: AppConfig) -> AppConfig:
+    return AppConfig.model_validate(
+        app_config.model_dump(include=_PUBLISHED_APP_CONFIG_FIELDS)
     )
 
 
-def click_usage_error(message: str) -> Exception:
-    """Build a Click usage error without importing Click at module top."""
-    import click
-
-    return click.UsageError(message)
-
-
-def _prepare_output_dir(
+def _check_output_dir(
     output_dir: PathlibPath,
     force: bool,
-    sources: list[PathlibPath | str | None],
+    sources: list[str | PathlibPath | None],
 ) -> None:
-    """Create an empty ``output_dir``, replacing it only when that is safe.
+    """Refuse an existing ``output_dir`` unless replacing it is safe.
 
-    ``--force`` deletes an existing directory only if it is empty or a
-    previous bundle, and never one that holds the project or the
-    transcripts or scans being bundled.
+    ``force`` allows replacing only an empty directory or a previous bundle,
+    and never one that holds the project or the transcripts or scans being
+    bundled.
     """
-    if output_dir.exists():
-        if not force:
-            raise click_usage_error(
-                f"Output directory already exists: {output_dir} "
-                "(use --force to overwrite)"
+    if not output_dir.exists():
+        return
+    if not force:
+        raise BundleOutputError(
+            f"Output directory already exists: {output_dir} (use --force to overwrite)"
+        )
+    for source in sources:
+        source_path = _local_path(source)
+        if source_path is not None and (
+            source_path == output_dir or output_dir in source_path.parents
+        ):
+            raise BundleOutputError(
+                f"Refusing to replace {output_dir}: it contains {source_path}"
             )
-        for source in sources:
-            source_path = _local_path(source)
-            if source_path is not None and (
-                source_path == output_dir or output_dir in source_path.parents
-            ):
-                raise click_usage_error(
-                    f"Refusing to replace {output_dir}: it contains {source_path}"
-                )
-        if any(output_dir.iterdir()) and not _is_bundle(output_dir):
-            raise click_usage_error(
-                f"Refusing to replace {output_dir}: it is not empty and is not "
-                "a Scout bundle"
-            )
-        shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True)
+    if any(output_dir.iterdir()) and not _is_bundle(output_dir):
+        raise BundleOutputError(
+            f"Refusing to replace {output_dir}: it is not empty and is not "
+            "a Scout bundle"
+        )
 
 
-def _local_path(location: PathlibPath | str | None) -> PathlibPath | None:
+def _local_path(location: str | PathlibPath | None) -> PathlibPath | None:
     """Resolve a local directory location; None for remote or missing ones."""
     if location is None:
         return None
@@ -309,9 +339,10 @@ def _collect_column_values(
     """Precompute sorted distinct scalar values per column.
 
     Used for filter autocomplete; columns whose cardinality exceeds the
-    cap are dropped.
+    cap are dropped. Values are distinct in the bundle's value order, so
+    ``True`` and ``1`` stay apart.
     """
-    distincts: dict[str, set[Any]] = {}
+    distincts: dict[str, dict[tuple[int, float | bytes], Any]] = {}
     dropped: set[str] = set()
     for row in rows:
         for column, value in row.items():
@@ -321,13 +352,13 @@ def _collect_column_values(
                 dropped.add(column)
                 distincts.pop(column, None)
                 continue
-            values = distincts.setdefault(column, set())
-            values.add(value)
+            values = distincts.setdefault(column, {})
+            values.setdefault(_sort_key(value), value)
             if len(values) > MAX_COLUMN_VALUES:
                 dropped.add(column)
                 del distincts[column]
     return {
-        column: sorted(values, key=_sort_key)
+        column: [values[key] for key in sorted(values)]
         for column, values in distincts.items()
         if values
     }
@@ -376,12 +407,6 @@ def _inject_bundle_context(index_path: PathlibPath, policy: str | None) -> None:
 # ---- trivial endpoints -----------------------------------------------------
 
 
-def _write_project_config(path: PathlibPath) -> None:
-    """Bake the ProjectConfig; the static viewer supplies a frozen etag."""
-    config, _etag = read_project_config_with_etag()
-    _write_json(path, config.model_dump())
-
-
 # ---- transcripts -----------------------------------------------------------
 
 
@@ -409,17 +434,14 @@ async def _bundle_transcripts(
             shard_size=shard_size,
         )
 
-    try:
-        async with transcripts_view(transcripts_dir) as view:
-            # The viewer can't apply the project filter (it is SQL), so the
-            # bundle holds only the transcripts that pass it.
-            query = Query(where=project_filter_conditions())
-            infos = [info async for info in view.select(query)]
-            for info in infos:
-                await _write_transcript_item(view, info, api_dir)
-            return catalog([_jsonable(info.model_dump()) for info in infos])
-    except FileNotFoundError:
-        return catalog([])
+    async with transcripts_view(transcripts_dir) as view:
+        # The viewer can't apply the project filter (it is SQL), so the
+        # bundle holds only the transcripts that pass it.
+        query = Query(where=project_filter_conditions())
+        infos = [info async for info in view.select(query)]
+        for info in infos:
+            await _write_transcript_item(view, info, api_dir)
+    return catalog([_jsonable(info.model_dump()) for info in infos])
 
 
 async def _write_transcript_item(
@@ -432,8 +454,9 @@ async def _write_transcript_item(
     safe_id = info.transcript_id.replace("/", "_").replace("\\", "_")
     item_path = api_dir / "transcripts" / "items" / f"{safe_id}.json.zst"
     if item_path.exists():
-        raise RuntimeError(
-            f"Transcript id collision after sanitization: {info.transcript_id!r}"
+        raise ValueError(
+            f"Transcript {info.transcript_id!r} appears twice in the transcripts, "
+            "or its file name matches another id once '/' and '\\' become '_'"
         )
 
     result = await view.read_messages_events(info)
@@ -484,14 +507,15 @@ def _decompress_payload(raw: bytes, compression: ZipCompressionMethod | None) ->
 
 async def _bundle_scans(
     scans_dir: str,
+    scans_uri: str,
     api_dir: PathlibPath,
     shard_size: int,
     max_details: int | None,
 ) -> dict[str, Any]:
     """Bake the scans catalog + per-scan status/dataframes/details.
 
-    ``scans_dir`` is the resolved URI the viewer reads from ``config.json``;
-    item directories are keyed by each scan's path relative to it.
+    Item directories are keyed by each scan's path relative to the resolved
+    ``scans_dir``. ``scans_uri`` is that directory as ``config.json`` shows it.
 
     Returns the CatalogManifest section for the bundle manifest.
     """
@@ -501,7 +525,7 @@ async def _bundle_scans(
     async with await scan_jobs_view(scans_dir) as view:
         rows = [row async for row in view.select(Query())]
 
-    scans_base = UPath(scans_dir)
+    scans_base = UPath(scans_dir).resolve()
     for row in rows:
         scan_rel = UPath(row.location).relative_to(scans_base).as_posix()
         await _write_scan_item(
@@ -514,7 +538,7 @@ async def _bundle_scans(
         [_jsonable(row.model_dump()) for row in rows],
         api_dir=api_dir,
         section="scans",
-        dir_uri=scans_dir,
+        dir_uri=scans_uri,
         id_column="scan_id",
         order_column="timestamp",
         order_direction="DESC",
@@ -551,9 +575,8 @@ def _write_scanner(
     (Arrow IPC, LZ4) without the heavy columns the viewer never fetches in
     grids. Those are served from ``details/<scanner>/<uuid>.json.zst``, as
     the live /scans/{dir}/{scan}/{scanner}/{uuid} endpoint would return them.
-    Scans written before result rows had a ``uuid`` get no detail files, as
-    the live endpoint can't look their rows up either.
     """
+    import pyarrow as pa
     import pyarrow.ipc as pa_ipc
 
     frame_path = item_dir / "scanners" / f"{scanner}.arrow"
@@ -561,14 +584,14 @@ def _write_scanner(
     frame_path.parent.mkdir(parents=True, exist_ok=True)
 
     with arrow.reader(scanner, exclude_columns=[]) as reader:
-        names = reader.schema.names
-        heavy = [c for c in DATAFRAME_EXCLUDE_COLUMNS if c in names]
-        frame_schema = reader.schema
-        for column in heavy:
-            frame_schema = frame_schema.remove(frame_schema.get_field_index(column))
-        has_uuid = "uuid" in names
-        present_details = [c for c in DETAIL_COLUMNS if c in names]
-        written = 0
+        schema = reader.schema
+        frame_columns = [c for c in schema.names if c not in DATAFRAME_EXCLUDE_COLUMNS]
+        frame_schema = pa.schema([schema.field(c) for c in frame_columns])
+        detail_columns = [c for c in DETAIL_COLUMNS if c in schema.names]
+        # Detail files still to write (None: no cap). Scans written before
+        # result rows had a uuid get none, as the live endpoint can't look
+        # their rows up either.
+        remaining = max_details if "uuid" in schema.names else 0
 
         with (
             frame_path.open("wb") as sink,
@@ -579,18 +602,32 @@ def _write_scanner(
             ) as writer,
         ):
             for batch in reader:
-                writer.write_batch(batch.drop_columns(heavy))
-                if not has_uuid:
+                writer.write_batch(
+                    pa.RecordBatch.from_arrays(
+                        [batch.column(c) for c in frame_columns], schema=frame_schema
+                    )
+                )
+                if remaining == 0:
                     continue
-                for row in batch.select(["uuid", *present_details]).to_pylist():
-                    uuid = row.pop("uuid")
-                    if uuid is None or (
-                        max_details is not None and written >= max_details
-                    ):
+                part = batch if remaining is None else batch.slice(0, remaining)
+                values = {c: part.column(c).to_pylist() for c in detail_columns}
+                for i, uuid in enumerate(part.column("uuid").to_pylist()):
+                    if uuid is None:
                         continue
-                    detail = {column: row.get(column) for column in DETAIL_COLUMNS}
+                    detail = {
+                        c: values[c][i] if c in values else None for c in DETAIL_COLUMNS
+                    }
                     _write_bytes_zst(
-                        details_dir / f"{uuid}.json.zst",
+                        details_dir / _detail_file_name(uuid),
                         encode_scan_row_json(detail).encode(),
                     )
-                    written += 1
+                if remaining is not None:
+                    remaining -= part.num_rows
+
+
+def _detail_file_name(uuid: str) -> str:
+    """The detail file for a result row; rejects ids that aren't a file name."""
+    name = f"{uuid}.json.zst"
+    if PathlibPath(name).name != name or uuid in ("", ".", ".."):
+        raise ValueError(f"Scan result uuid is not a valid file name: {uuid!r}")
+    return name

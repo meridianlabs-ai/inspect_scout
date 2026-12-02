@@ -1,6 +1,7 @@
 """Config REST API endpoints."""
 
 from pathlib import Path as PathlibPath
+from typing import NamedTuple
 
 import anyio
 from fastapi import APIRouter, Header, HTTPException, Request, Response
@@ -29,18 +30,26 @@ from .invalidationTopics import notify_topics
 from .types import ViewConfig
 
 
-def resolve_data_dirs(view_config: ViewConfig) -> tuple[str | None, str]:
-    """Return the (transcripts, scans) locations the viewer shows."""
+class DataDirs(NamedTuple):
+    """The transcripts and scans locations a viewer shows."""
+
+    transcripts: str | None
+    scans: str
+
+
+def resolve_data_dirs(view_config: ViewConfig) -> DataDirs:
+    """Resolve the viewer's data locations from CLI overrides and the project."""
     project = read_project()
-    transcripts_path = view_config.transcripts_cli or project.transcripts
-    scans_path = view_config.scans_cli or project.scans or DEFAULT_SCANS_DIR
-    return transcripts_path, scans_path
+    return DataDirs(
+        transcripts=view_config.transcripts_cli or project.transcripts,
+        scans=view_config.scans_cli or project.scans or DEFAULT_SCANS_DIR,
+    )
 
 
 def build_app_config(view_config: ViewConfig) -> AppConfig:
     """Build the application configuration served at /app-config."""
     project = read_project()
-    transcripts_path, scans_path = resolve_data_dirs(view_config)
+    dirs = resolve_data_dirs(view_config)
     return AppConfig(
         **project.model_dump(
             exclude={"transcripts", "scans", "results", "trust_content"}
@@ -48,13 +57,13 @@ def build_app_config(view_config: ViewConfig) -> AppConfig:
         home_dir=UPath(PathlibPath.home()).resolve().as_uri(),
         project_dir=UPath(PathlibPath.cwd()).resolve().as_uri(),
         transcripts=AppDir(
-            dir=UPath(transcripts_path).resolve().as_uri(),
+            dir=UPath(dirs.transcripts).resolve().as_uri(),
             source="cli" if view_config.transcripts_cli else "project",
         )
-        if transcripts_path is not None
+        if dirs.transcripts is not None
         else None,
         scans=AppDir(
-            dir=UPath(scans_path).resolve().as_uri(),
+            dir=UPath(dirs.scans).resolve().as_uri(),
             source="cli" if view_config.scans_cli else "project",
         ),
         trust_content=lowest_trust_content(

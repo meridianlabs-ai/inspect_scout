@@ -12,7 +12,6 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic.json_schema import SkipJsonSchema
 from shortuuid import uuid
 from typing_extensions import Literal, NotRequired, Required, TypedDict
 
@@ -189,8 +188,8 @@ class ScanSpec(BaseModel):
     model: ModelConfig | None = Field(default=None)
     """Model used for eval."""
 
-    generate_config: SkipJsonSchema[GenerateConfig | None] = Field(default=None)
-    """Effective scan-level generate config for model calls (not in the schema)."""
+    generate_config: GenerateConfig | None = Field(default=None)
+    """Effective scan-level generate config for model calls."""
 
     model_roles: dict[str, ModelConfig | list[ModelConfig]] | None = Field(default=None)
     """Model roles."""

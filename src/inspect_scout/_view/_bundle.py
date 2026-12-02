@@ -464,7 +464,6 @@ def _merge_info_into_payload(info_json: bytes, payload: bytes) -> bytes:
 
 def _decompress_payload(raw: bytes, compression: ZipCompressionMethod | None) -> bytes:
     """Decompress raw transcript bytes to plain UTF-8 JSON."""
-
     if compression is None or compression == ZipCompressionMethod.STORED:
         return raw
     if compression == ZipCompressionMethod.ZSTD:

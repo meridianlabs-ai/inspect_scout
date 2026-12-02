@@ -1,7 +1,9 @@
 """Tests for the static bundle generator (scout view bundle)."""
 
 import base64
+import html
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -23,6 +25,7 @@ from inspect_scout._view._bundle import (
     _write_catalog,
     bundle_view,
 )
+from inspect_scout._view._csp import read_content_security_policy
 from inspect_scout._view.types import ViewConfig
 from upath import UPath
 
@@ -52,9 +55,40 @@ class TestMergeInfoIntoPayload:
 
 
 class TestSortKey:
-    def test_orders_nulls_first_numbers_then_strings(self) -> None:
-        values = ["b", None, 2, "a", 1]
-        assert sorted(values, key=_sort_key) == [None, 1, 2, "a", "b"]
+    def test_follows_the_bundle_value_order(self) -> None:
+        # nulls and NaN, then numbers, then text: strings as-is, booleans as
+        # true/false, objects and arrays as compact JSON.
+        values: list[object] = [
+            "b",
+            {"k": "\u00e9"},
+            True,
+            2,
+            float("nan"),
+            "a",
+            None,
+            [1, 2],
+            False,
+            1.5,
+            "\U0001f600",
+            "\uff5e",
+        ]
+        ordered = sorted(values, key=_sort_key)
+        assert ordered[0] is None or ordered[1] is None
+        assert all(v is None or v != v for v in ordered[:2])  # None and NaN
+        assert ordered[2:] == [
+            1.5,
+            2,
+            [1, 2],
+            "a",
+            "b",
+            False,
+            True,
+            {"k": "\u00e9"},
+            # JavaScript compares UTF-16 code units: a surrogate pair
+            # (0xD83D...) sorts before U+FF5E.
+            "\U0001f600",
+            "\uff5e",
+        ]
 
 
 class TestWriteCatalog:
@@ -162,10 +196,23 @@ async def test_bundle_view_end_to_end(tmp_path: Path) -> None:
     assert item["info"]["transcript_id"] == row["transcript_id"]
     assert "messages" in item and "events" in item
 
-    # boot tag injected before </head>
+    # boot tag injected before </head>, and no executable inline script
     index_html = (output_dir / "index.html").read_text()
     assert '<script id="scout_context" type="application/json">' in index_html
     assert index_html.index("scout_context") < index_html.index("</head>")
+    assert "__SCOUT_STATIC_BUNDLE__" not in index_html
+
+    # the viewer's CSP is the first child of <head>, so static hosts that
+    # ignore content-security-policy.json still apply it
+    policy = read_content_security_policy(output_dir)
+    assert policy is not None
+    head = re.search(r"<head[^>]*>\s*(<[^>]*>)", index_html)
+    assert head is not None
+    assert head.group(1) == (
+        '<meta http-equiv="Content-Security-Policy" content="'
+        + html.escape(policy, quote=False).replace('"', "&quot;")
+        + '" />'
+    )
 
     # scans section present (empty for this fixture project)
     assert manifest["scans"]["row_count"] == 0
@@ -393,3 +440,30 @@ class TestScans:
 def _read_arrow(path: Path) -> pa.Table:
     with pa_ipc.open_stream(path.read_bytes()) as reader:
         return reader.read_all()
+
+
+@pytest.mark.asyncio
+async def test_bundle_view_applies_the_project_filter(tmp_path: Path) -> None:
+    """Transcripts the project filter hides are not published."""
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "scout.yaml").write_text(
+        f"transcripts: {LOGS_DIR}\nfilter: task_set = 'security_guide'\n"
+    )
+
+    with chdir(str(project_dir)):
+        await bundle_view(config=ViewConfig(), output_dir=tmp_path / "out")
+
+    api = tmp_path / "out" / "api"
+    transcripts = json.loads((api / "manifest.json").read_text())["transcripts"]
+    rows = [
+        row
+        for shard in transcripts["shards"]
+        for row in json.loads(_decompress(api / shard["path"]))
+    ]
+    assert transcripts["row_count"] == len(rows) > 0
+    assert {row["task_set"] for row in rows} == {"security_guide"}
+    columns = json.loads((api / transcripts["column_values"]).read_text())
+    assert columns["task_set"] == ["security_guide"]
+    items = sorted(p.name for p in (api / "transcripts" / "items").iterdir())
+    assert items == sorted(f"{row['transcript_id']}.json.zst" for row in rows)

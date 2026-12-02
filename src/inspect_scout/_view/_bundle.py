@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path as PathlibPath
@@ -24,6 +25,8 @@ from .._project._project import read_project_config_with_etag
 from ._api_v2_config import build_app_config, resolve_data_dirs
 from ._api_v2_scanners import build_scanners_response
 from ._api_v2_scans import encode_scan_row_json, strip_transcripts_data
+from ._api_v2_transcripts import project_filter_conditions
+from ._csp import insert_content_security_policy, read_content_security_policy
 from .server import _resolve_dist_directory
 from .types import ViewConfig
 
@@ -87,7 +90,9 @@ async def bundle_view(
     # 1. Copy the frontend dist and inject the scout_context boot tag.
     dist_dir = _resolve_dist_directory()
     _copy_dist(dist_dir, output_dir)
-    _inject_bundle_context(output_dir / "index.html")
+    _inject_bundle_context(
+        output_dir / "index.html", read_content_security_policy(dist_dir)
+    )
 
     # 2. Bake trivial endpoints.
     app_config = build_app_config(config)
@@ -229,18 +234,24 @@ def _base64url(value: str) -> str:
 # ---- catalog sharding ------------------------------------------------------
 
 
-def _sort_key(value: object) -> tuple[int, float | str]:
-    """Total order matching the viewer's scalarCompare.
+def _sort_key(value: object) -> tuple[int, float | bytes]:
+    """The bundle's value order (docs/static-bundle-format.md, "Value order").
 
-    Nulls sort first, numbers numerically, everything else as strings.
+    Nulls and NaN first, then numbers, then everything else by its text:
+    strings as they are, booleans as ``true``/``false``, objects and arrays
+    as compact JSON. Text compares by UTF-16 code unit, as JavaScript does.
     """
-    if value is None:
-        return (0, "")
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return (0, 0.0)
     if isinstance(value, bool):
-        return (2, str(value))
-    if isinstance(value, (int, float)):
+        text = "true" if value else "false"
+    elif isinstance(value, (int, float)):
         return (1, float(value))
-    return (2, str(value))
+    elif isinstance(value, str):
+        text = value
+    else:
+        text = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    return (2, text.encode("utf-16-be", "surrogatepass"))
 
 
 def _write_catalog(
@@ -334,24 +345,21 @@ def _copy_dist(dist_dir: PathlibPath, output_dir: PathlibPath) -> None:
             shutil.copy2(entry, target)
 
 
-def _inject_bundle_context(index_path: PathlibPath) -> None:
+def _inject_bundle_context(index_path: PathlibPath, policy: str | None) -> None:
     """Inject a <script id='scout_context'> tag into the bundled index.html.
 
     The SPA's main.tsx detects this tag at boot and switches to static-bundle
-    API mode.
+    API mode. The viewer's Content-Security-Policy, which ``scout view``
+    sends as a header, goes in as a ``<meta>`` so static hosts apply it.
     """
     html = index_path.read_text()
+    if policy is not None:
+        html = insert_content_security_policy(html, policy)
     context = {"bundle": True, "bundleBaseUrl": "./api"}
-    # The flag-setting script must run BEFORE the SPA's ESM bundle so that
-    # module-init code (e.g. router activities.tsx) sees the static-bundle
-    # flag before it computes its filtered list. Both go inside <head>
-    # before the </head> placeholder, and so are evaluated before the
-    # <script type="module"> in the original template.
     script = (
         '<script id="scout_context" type="application/json">'
         f"{json.dumps(context)}"
         "</script>\n"
-        "<script>window.__SCOUT_STATIC_BUNDLE__=true;</script>\n"
     )
     if SCOUT_CONTEXT_PLACEHOLDER not in html:
         raise RuntimeError(
@@ -402,7 +410,10 @@ async def _bundle_transcripts(
 
     try:
         async with transcripts_view(transcripts_dir) as view:
-            infos = [info async for info in view.select(Query())]
+            # The viewer can't apply the project filter (it is SQL), so the
+            # bundle holds only the transcripts that pass it.
+            query = Query(where=project_filter_conditions())
+            infos = [info async for info in view.select(query)]
             for info in infos:
                 await _write_transcript_item(view, info, api_dir)
             return catalog([_jsonable(info.model_dump()) for info in infos])

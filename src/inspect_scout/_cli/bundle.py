@@ -55,14 +55,18 @@ logger = getLogger(__name__)
     default=None,
     help=(
         "Maximum number of scanner detail rows to pre-bake per scanner. "
-        "Detail blobs can dominate bundle size for large scans; omit to bake all."
+        "Detail blobs can dominate bundle size for large scans; omit to bake all. "
+        "Rows past the cap open without their input and events."
     ),
 )
 @click.option(
     "--force",
     is_flag=True,
     default=False,
-    help="Overwrite the output directory if it already exists.",
+    help=(
+        "Replace the output directory if it is empty or a previous bundle. "
+        "Never replaces a directory holding the project, transcripts or scans."
+    ),
 )
 @common_options
 @click.pass_context

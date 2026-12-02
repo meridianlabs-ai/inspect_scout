@@ -1,0 +1,353 @@
+"""A resumed scan takes the credentials its spec has redacted."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pyarrow.parquet as pq
+import pytest
+from click.testing import CliRunner
+from inspect_ai._util.error import PrerequisiteError
+from inspect_ai.model import (
+    ChatMessage,
+    GenerateConfig,
+    Model,
+    ModelAPI,
+    ModelOutput,
+    get_model,
+    modelapi,
+)
+from inspect_ai.tool import ToolChoice, ToolInfo
+from inspect_scout import (
+    Result,
+    Scanner,
+    Status,
+    Transcript,
+    scan,
+    scan_resume,
+    scanner,
+    transcripts_from,
+)
+from inspect_scout._cli.main import scout
+
+from tests.helpers import temp_active_scans_store
+
+LOGS_DIR = Path(__file__).parents[2] / "examples" / "scanner" / "logs"
+
+ARG = "arg-credential"
+HEADER = "header-credential"
+
+
+@modelapi(name="records_requests")
+class RecordsRequests(ModelAPI):
+    """Appends what each request is sent with to the `record_to` file."""
+
+    def __init__(
+        self,
+        model_name: str,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        config: GenerateConfig | None = None,
+        record_to: str = "",
+        **model_args: Any,
+    ) -> None:
+        super().__init__(model_name, base_url, api_key, [], config or GenerateConfig())
+        self.record_to = record_to
+        self.model_args = model_args
+
+    async def generate(
+        self,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        with open(self.record_to, "a") as f:
+            request = {
+                "model": self.model_name,
+                "args": self.model_args,
+                "headers": config.extra_headers,
+                "temperature": config.temperature,
+            }
+            f.write(json.dumps(request) + "\n")
+        return ModelOutput.from_content(self.model_name, "ok")
+
+
+@scanner(name="calls_model", messages="all")
+def calls_model(marker: str, role: str | None = None) -> Scanner[Transcript]:
+    async def run(transcript: Transcript) -> Result:
+        await get_model(role=role).generate("hi")
+        if not Path(marker).exists():
+            raise RuntimeError("Transient scanner failure")
+        return Result(value=1)
+
+    return run
+
+
+class Scan:
+    """A scan interrupted by a scanner error, whose model sends credentials."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        role: str | None = None,
+        base_url: str | None = None,
+    ) -> None:
+        monkeypatch.setenv("SCOUT_SCANBUFFER_DIR", str(tmp_path / "buffer"))
+        self.dir = tmp_path
+        self.requests_file = tmp_path / "requests.jsonl"
+        marker = tmp_path / "recovered"
+        model = self.model("first")
+        with temp_active_scans_store():
+            self.status = scan(
+                scanners=[calls_model(str(marker), role)],
+                transcripts=transcripts_from(LOGS_DIR),
+                scans=str(tmp_path / "scans"),
+                limit=1,
+                max_processes=1,
+                display="none",
+                **(
+                    {"model": "mockllm/model", "model_roles": {role: model}}
+                    if role
+                    else {
+                        "model": str(model),
+                        "model_base_url": base_url,
+                        "model_args": model.model_args,
+                        "model_config": model.config,
+                    }
+                ),
+            )
+        assert not self.status.complete and len(self.status.errors) == 1
+        marker.touch()
+        self.requests_file.unlink()
+
+    def model(self, name: str, **model_args: Any) -> Model:
+        """A model with credentials; by default the ones the scan was run with."""
+        return get_model(
+            f"records_requests/{name}",
+            config=GenerateConfig(
+                extra_headers={"Authorization": HEADER, "X-Trace": "kept"}
+            ),
+            memoize=False,
+            **(
+                {
+                    "record_to": str(self.requests_file),
+                    "auth_token": ARG,
+                    "region": "eu",
+                }
+                | model_args
+            ),
+        )
+
+    def resume(self, **credentials: Any) -> Status:
+        with temp_active_scans_store():
+            return scan_resume(self.status.location, display="none", **credentials)
+
+    def requests(self) -> list[dict[str, Any]]:
+        """Requests sent since the scan was interrupted."""
+        if not self.requests_file.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in self.requests_file.read_text().split("\n")
+            if line
+        ]
+
+    def assert_no_credentials_written(self) -> None:
+        for directory in (self.dir / "scans", self.dir / "buffer"):
+            for path in directory.rglob("*"):
+                if not path.is_file():
+                    continue
+                # parquet is compressed, so its bytes don't show its values
+                content = (
+                    str(pq.read_table(path).to_pylist())
+                    if path.suffix == ".parquet"
+                    else path.read_bytes().decode(errors="replace")
+                )
+                assert ARG not in content and HEADER not in content, path
+
+
+def test_resume_refuses_redacted_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interrupted = Scan(tmp_path, monkeypatch)
+    interrupted.assert_no_credentials_written()
+    with pytest.raises(PrerequisiteError) as refused:
+        interrupted.resume()
+    message = str(refused.value)
+    assert (
+        "model 'records_requests/first' (model_args.auth_token, extra_headers.Authorization)"
+        in message
+    )
+    assert "--model-config" in message
+    assert interrupted.requests() == []
+
+
+def test_resume_sends_supplied_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interrupted = Scan(tmp_path, monkeypatch)
+    resumed = interrupted.resume(
+        # matched by name whatever the case; what was not redacted is not
+        # changed, and nothing is added
+        model_args={"AUTH_TOKEN": ARG, "region": "us", "other_token": "added"},
+        model_config=GenerateConfig(
+            extra_headers={"authorization": HEADER, "X-Trace": "changed", "X-Key": "k"},
+            temperature=0.5,
+        ),
+    )
+    assert resumed.complete and not resumed.errors
+    assert interrupted.requests() == [
+        {
+            "model": "first",
+            "args": {"auth_token": ARG, "region": "eu"},
+            "headers": {"Authorization": HEADER, "X-Trace": "kept"},
+            "temperature": None,
+        }
+    ]
+    interrupted.assert_no_credentials_written()
+
+
+def test_resume_refuses_redacted_base_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interrupted = Scan(
+        tmp_path, monkeypatch, base_url=f"https://user:{ARG}@example.com/v1"
+    )
+    interrupted.assert_no_credentials_written()
+    with pytest.raises(PrerequisiteError) as refused:
+        interrupted.resume(
+            model_args={"auth_token": ARG},
+            model_config=GenerateConfig(extra_headers={"Authorization": HEADER}),
+        )
+    assert "model 'records_requests/first' (base_url)" in str(refused.value)
+
+
+def test_resume_refuses_redacted_role(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interrupted = Scan(tmp_path, monkeypatch, role="grader")
+    # credentials for the scan's model, or for another role, are not used
+    with pytest.raises(PrerequisiteError) as refused:
+        interrupted.resume(
+            model_args={"auth_token": ARG},
+            model_config=GenerateConfig(extra_headers={"Authorization": HEADER}),
+            model_roles={"critic": interrupted.model("second")},
+        )
+    assert (
+        "model role 'grader' (model_args.auth_token, extra_headers.Authorization)"
+        in str(refused.value)
+    )
+    assert interrupted.requests() == []
+
+
+def test_resume_sends_supplied_role_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interrupted = Scan(tmp_path, monkeypatch, role="grader")
+    resumed = interrupted.resume(
+        model_roles={"grader": interrupted.model("second", region="us")}
+    )
+    assert resumed.complete and not resumed.errors
+    # the role keeps the model and the args the scan recorded
+    assert interrupted.requests() == [
+        {
+            "model": "first",
+            "args": {"auth_token": ARG, "region": "eu"},
+            "headers": {"Authorization": HEADER, "X-Trace": "kept"},
+            "temperature": None,
+        }
+    ]
+    interrupted.assert_no_credentials_written()
+
+
+def test_resume_refuses_credentials_for_role_with_several_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interrupted = Scan(tmp_path, monkeypatch, role="grader")
+    with pytest.raises(PrerequisiteError, match="more than one model"):
+        interrupted.resume(
+            model_roles={
+                "grader": [interrupted.model("second"), interrupted.model("third")]
+            }
+        )
+
+
+def test_resume_command_sends_supplied_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interrupted = Scan(tmp_path, monkeypatch, role="grader")
+    role = {
+        "model": "records_requests/second",
+        "extra_headers": {"Authorization": HEADER},
+        "model_args": {"auth_token": ARG},
+    }
+    with temp_active_scans_store():
+        result = CliRunner().invoke(
+            scout,
+            [
+                "scan",
+                "resume",
+                interrupted.status.location,
+                "--display",
+                "none",
+                "--model-role",
+                f"grader={json.dumps(role)}",
+            ],
+            catch_exceptions=False,
+        )
+    assert result.exit_code == 0
+    assert [request["args"]["auth_token"] for request in interrupted.requests()] == [
+        ARG
+    ]
+
+
+@pytest.mark.parametrize("option", ["-M", "--model-config"])
+def test_resume_command_takes_model_args(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str
+) -> None:
+    interrupted = Scan(tmp_path, monkeypatch)
+    # the command has no option for the scan model's headers, so only the
+    # header is still redacted
+    config_file = tmp_path / "model.json"
+    config_file.write_text(json.dumps({"auth_token": ARG}))
+    value = f"auth_token={ARG}" if option == "-M" else str(config_file)
+    with temp_active_scans_store(), pytest.raises(PrerequisiteError) as refused:
+        CliRunner().invoke(
+            scout,
+            [
+                "scan",
+                "resume",
+                interrupted.status.location,
+                "--display",
+                "none",
+                option,
+                value,
+            ],
+            catch_exceptions=False,
+        )
+    assert "(extra_headers.Authorization)" in str(refused.value)
+
+
+@pytest.mark.parametrize("role", [None, "grader"])
+def test_resume_command_takes_no_credentials_from_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str | None
+) -> None:
+    interrupted = Scan(tmp_path, monkeypatch, role=role)
+    config_file = tmp_path / "model.json"
+    config_file.write_text(json.dumps({"auth_token": ARG}))
+    monkeypatch.setenv("SCOUT_SCAN_MODEL_ARGS", f"auth_token={ARG}")
+    monkeypatch.setenv("SCOUT_SCAN_MODEL_CONFIG", str(config_file))
+    monkeypatch.setenv(
+        "SCOUT_SCAN_MODEL_ROLE",
+        'grader={"model": "records_requests/second", "model_args": {"auth_token": "x"}}',
+    )
+    with temp_active_scans_store(), pytest.raises(PrerequisiteError) as refused:
+        CliRunner().invoke(
+            scout,
+            ["scan", "resume", interrupted.status.location, "--display", "none"],
+            catch_exceptions=False,
+        )
+    assert "(model_args.auth_token, extra_headers.Authorization)" in str(refused.value)
+    assert interrupted.requests() == []

@@ -1,0 +1,133 @@
+"""Credentials for the models of a resumed scan.
+
+A scan's spec records the credentials in model args, request headers and base
+URLs as redacted, so models created from it can't send requests. The ones in
+model args and request headers can be supplied again.
+"""
+
+from collections.abc import Mapping
+from typing import Any, NamedTuple
+
+from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.redact import fill_redacted, is_redacted_url, redacted_names
+from inspect_ai.model._model import ModelRoles
+from inspect_ai.model._model_config import ModelConfig
+from inspect_ai.model._util import resolve_model_roles
+
+ModelRolesConfig = dict[str, ModelConfig | list[ModelConfig]]
+
+
+class ScanModels(NamedTuple):
+    """The model settings of a scan spec."""
+
+    model: ModelConfig | None
+    model_roles: ModelRolesConfig | None
+
+
+def fill_scan_credentials(
+    logged: ScanModels,
+    extra_headers: Mapping[str, str] | None,
+    model_args: Mapping[str, Any] | None,
+    model_roles: ModelRoles | None,
+) -> ScanModels:
+    """Model settings of a scan spec, with redacted credentials supplied again.
+
+    A redacted value takes the supplied value of the same name. Nothing else
+    the spec recorded changes, and a supplied value that matches no redacted
+    value is not used.
+
+    Args:
+        logged: Model settings read from the scan spec.
+        extra_headers: Request headers for the scan's model.
+        model_args: Model args for the scan's model.
+        model_roles: Models whose headers and args are for the role of the
+            same name.
+
+    Returns:
+        The model settings to create the scan's models from.
+
+    Raises:
+        PrerequisiteError: If credentials are still redacted.
+    """
+    filled = ScanModels(
+        model=_fill_model(logged.model, extra_headers, model_args)
+        if logged.model
+        else None,
+        model_roles=_fill_model_roles(logged.model_roles, model_roles),
+    )
+    _refuse_redacted(filled)
+    return filled
+
+
+def _fill_model(
+    logged: ModelConfig,
+    extra_headers: Mapping[str, str] | None,
+    model_args: Mapping[str, Any] | None,
+) -> ModelConfig:
+    headers = logged.config.extra_headers
+    return logged.model_copy(
+        update={
+            "config": logged.config.model_copy(
+                update={"extra_headers": fill_redacted(headers, extra_headers)}
+                if headers
+                else None
+            ),
+            "args": fill_redacted(logged.args, model_args),
+        }
+    )
+
+
+def _fill_model_roles(
+    logged: ModelRolesConfig | None, supplied: ModelRoles | None
+) -> ModelRolesConfig | None:
+    if not logged or not supplied:
+        return logged
+    filled = dict(logged)
+    for role, config in logged.items():
+        # a role with nothing redacted is left alone, whatever is supplied
+        if role not in supplied or not _redacted(config):
+            continue
+        model = (resolve_model_roles({role: supplied[role]}) or {})[role]
+        if isinstance(config, list) or isinstance(model, list):
+            raise PrerequisiteError(
+                f"Credentials can't be supplied for model role '{role}': a role "
+                "with more than one model is not supported."
+            )
+        filled[role] = _fill_model(config, model.config.extra_headers, model.model_args)
+    return filled
+
+
+def _redacted(config: ModelConfig | list[ModelConfig]) -> list[str]:
+    """Names of the settings whose values are redacted."""
+    return [
+        name
+        for c in (config if isinstance(config, list) else [config])
+        for name in (
+            (["base_url"] if is_redacted_url(c.base_url) else [])
+            + [f"model_args.{n}" for n in redacted_names(c.args)]
+            + [f"extra_headers.{n}" for n in redacted_names(c.config.extra_headers)]
+        )
+    ]
+
+
+def _refuse_redacted(models: ScanModels) -> None:
+    redacted = {
+        f"model role '{role}'": _redacted(config)
+        for role, config in (models.model_roles or {}).items()
+    }
+    if models.model:
+        redacted = {f"model '{models.model.model}'": _redacted(models.model)} | redacted
+    missing = [
+        f"{model} ({', '.join(dict.fromkeys(names))})"
+        for model, names in redacted.items()
+        if names
+    ]
+    if missing:
+        raise PrerequisiteError(
+            f"Can't resume scan: credentials are redacted for {', '.join(missing)}. "
+            "Scans don't record credentials. Pass them again to `scan_resume()` "
+            "in `model_args`, `model_config` (its `extra_headers`) or `model_roles`, "
+            "or to `scout scan resume` with `-M` or `--model-config` (model args) "
+            "or `--model-role`. A base URL, and a role with more than one model, "
+            "can't be passed again: run the scan again."
+        )

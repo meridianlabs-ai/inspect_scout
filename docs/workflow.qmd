@@ -333,6 +333,28 @@ scout scan scanner.py -T ./logs --fail-on-error
 
 With this flag, any exception will cause the entire scan to terminate immediately. This can be valuable when developing a scanner.
 
+#### Resuming with Credentials
+
+Scans don't record credentials. A credential passed as a model argument (e.g. `-M auth_token=...`) or as a request header is recorded as `<redacted>`, so `scan resume` asks for it again:
+
+``` bash
+scout scan resume "scans/scan_id=iGEYSF6N7J3AoxzQmGgrZs" -M auth_token=$AUTH_TOKEN
+```
+
+Use `-M` or `--model-config` for the model arguments of the scan's model, and `--model-role` for the model arguments and headers of a model role. From Python, pass `model_args`, `model_config` (for its `extra_headers`) or `model_roles` to `scan_resume()`. Some notes:
+
+-   A value is used only for a redacted setting of the same name. Other settings of the scan are not added or changed.
+
+-   These options are not read from environment variables or from `scout.yaml`: the scan being resumed names the endpoint that the values are sent to, so resume only a scan you trust.
+
+-   Provider API keys (e.g. `OPENAI_API_KEY`) are read from the environment as usual.
+
+-   There is no command option for the request headers of the scan's model. Use `scan_resume()` for those.
+
+-   A value typed on a command line is visible in the process list and in shell history. `--model-config` reads the values from a file instead.
+
+-   A credential in a base URL, in a role with more than one model, or in a model passed as a scanner argument can't be supplied again. Run the scan again instead.
+
 ### Online Scanning
 
 Once you have developed a scanner that you find produces good results across a variety of transcripts, you may want run it "online" as part of evaluations. You can do this by using your `Scanner` directly as an Inspect `Scorer`.

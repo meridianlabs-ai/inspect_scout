@@ -8,6 +8,7 @@ model args and request headers can be supplied again.
 from collections.abc import Mapping
 from typing import Any, NamedTuple
 
+from inspect_ai._util.config import resolve_args
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.redact import fill_redacted, is_redacted_url, redacted_names
 from inspect_ai.model._model import ModelRoles
@@ -27,7 +28,7 @@ class ScanModels(NamedTuple):
 def fill_scan_credentials(
     logged: ScanModels,
     extra_headers: Mapping[str, str] | None,
-    model_args: Mapping[str, Any] | None,
+    model_args: Mapping[str, Any] | str | None,
     model_roles: ModelRoles | None,
 ) -> ScanModels:
     """Model settings of a scan spec, with redacted credentials supplied again.
@@ -39,7 +40,8 @@ def fill_scan_credentials(
     Args:
         logged: Model settings read from the scan spec.
         extra_headers: Request headers for the scan's model.
-        model_args: Model args for the scan's model.
+        model_args: Model args for the scan's model (or a path to a JSON or
+            YAML config file with them).
         model_roles: Models whose headers and args are for the role of the
             same name.
 
@@ -49,6 +51,7 @@ def fill_scan_credentials(
     Raises:
         PrerequisiteError: If credentials are still redacted.
     """
+    model_args = _read_model_args(model_args)
     filled = ScanModels(
         model=_fill_model(logged.model, extra_headers, model_args)
         if logged.model
@@ -57,6 +60,19 @@ def fill_scan_credentials(
     )
     _refuse_redacted(filled)
     return filled
+
+
+def _read_model_args(model_args: Mapping[str, Any] | str | None) -> Mapping[str, Any]:
+    if not isinstance(model_args, str):
+        return model_args or {}
+    try:
+        return resolve_args(model_args)
+    except Exception:
+        # the error of the reader quotes the file, which holds credentials
+        raise PrerequisiteError(
+            f"Could not read model args from '{model_args}': it must be a JSON "
+            "or YAML file that holds a mapping."
+        ) from None
 
 
 def _fill_model(
@@ -125,9 +141,10 @@ def _refuse_redacted(models: ScanModels) -> None:
     if missing:
         raise PrerequisiteError(
             f"Can't resume scan: credentials are redacted for {', '.join(missing)}. "
-            "Scans don't record credentials. Pass them again to `scan_resume()` "
-            "in `model_args`, `model_config` (its `extra_headers`) or `model_roles`, "
-            "or to `scout scan resume` with `-M` or `--model-config` (model args) "
-            "or `--model-role`. A base URL, and a role with more than one model, "
-            "can't be passed again: run the scan again."
+            "The scan does not record their values. Pass them again to "
+            "`scan_resume()` in `model_args`, `model_config` (its `extra_headers`) "
+            "or `model_roles`, or to `scout scan resume` with `-M` or "
+            "`--model-config` (model args) or `--model-role`. A base URL, a value "
+            "inside a list, and a role with more than one model can't be passed "
+            "again: run the scan again."
         )

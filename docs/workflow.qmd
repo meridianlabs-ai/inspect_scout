@@ -335,7 +335,7 @@ With this flag, any exception will cause the entire scan to terminate immediatel
 
 #### Resuming with Credentials
 
-Scans don't record credentials. A credential passed as a model argument (e.g. `-M auth_token=...`) or as a request header is recorded as `<redacted>`, so `scan resume` asks for it again:
+A scan does not record the value of a model argument or request header whose name marks it as a credential (for example `auth_token`, `Authorization` or `X-Api-Key`): it records `<redacted>`. A resume then refuses to start until the value is passed again:
 
 ``` bash
 scout scan resume "scans/scan_id=iGEYSF6N7J3AoxzQmGgrZs" -M auth_token=$AUTH_TOKEN
@@ -353,7 +353,9 @@ Use `-M` or `--model-config` for the model arguments of the scan's model, and `-
 
 -   A value typed on a command line is visible in the process list and in shell history. `--model-config` reads the values from a file instead.
 
--   A credential in a base URL, in a role with more than one model, or in a model passed as a scanner argument can't be supplied again. Run the scan again instead.
+-   A credential in a base URL, inside a list, in a role with more than one model, or in a model passed as a scanner argument can't be supplied again. Run the scan again instead.
+
+-   Redaction goes by the name of the setting. A credential under a name that does not look like one (for example a header named `X-Session-ID`) is recorded as given, so check a scan before you share it.
 
 ### Online Scanning
 

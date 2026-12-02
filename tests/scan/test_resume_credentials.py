@@ -115,6 +115,7 @@ class Scan:
                         "model_base_url": base_url,
                         "model_args": model.model_args,
                         "model_config": model.config,
+                        "model_roles": {"plain": "mockllm/model"},
                     }
                 ),
             )
@@ -196,6 +197,8 @@ def test_resume_sends_supplied_credentials(
             extra_headers={"authorization": HEADER, "X-Trace": "changed", "X-Key": "k"},
             temperature=0.5,
         ),
+        # a role with nothing redacted is left alone, whatever is supplied
+        model_roles={"plain": ["no_such_provider/a", "no_such_provider/b"]},
     )
     assert resumed.complete and not resumed.errors
     assert interrupted.requests() == [
@@ -351,3 +354,54 @@ def test_resume_command_takes_no_credentials_from_environment(
         )
     assert "(model_args.auth_token, extra_headers.Authorization)" in str(refused.value)
     assert interrupted.requests() == []
+
+
+def resume_command(interrupted: Scan, *args: str, before: tuple[str, ...] = ()) -> Any:
+    with temp_active_scans_store():
+        return CliRunner().invoke(
+            scout,
+            ["scan", *before, "resume", interrupted.status.location]
+            + ["--display", "none", *args],
+        )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--model-config", "list.yaml"),
+        ("--model-role", f"grader={{model: mockllm/model, extra_header: {ARG}}}"),
+        ("--model-role", f"grader={{model: no_such_provider/{ARG}}}"),
+    ],
+)
+def test_resume_command_errors_do_not_show_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: tuple[str, str]
+) -> None:
+    interrupted = Scan(tmp_path, monkeypatch, role="grader")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "list.yaml").write_text(f"- auth_token: {ARG}\n")
+    result = resume_command(interrupted, *args)
+    assert result.exit_code == 2
+    assert args[0] in result.output or "model arguments" in result.output
+    assert ARG not in result.output and ARG not in str(result.exception)
+    assert interrupted.requests() == []
+
+
+def test_resume_model_args_file_error_does_not_show_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interrupted = Scan(tmp_path, monkeypatch)
+    config_file = tmp_path / "list.yaml"
+    config_file.write_text(f"- auth_token: {ARG}\n")
+    with pytest.raises(PrerequisiteError) as refused:
+        interrupted.resume(model_args=str(config_file))
+    assert "list.yaml" in str(refused.value) and ARG not in str(refused.value)
+    assert refused.value.__cause__ is None and refused.value.__suppress_context__
+
+
+def test_resume_command_refuses_credential_options_before_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interrupted = Scan(tmp_path, monkeypatch)
+    result = resume_command(interrupted, before=("-M", f"auth_token={ARG}"))
+    assert result.exit_code == 2
+    assert "after `resume`" in result.output

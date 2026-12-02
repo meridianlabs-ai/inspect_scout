@@ -410,9 +410,9 @@ def scan_resume(
        predicate_overrides: Trusted custom validation predicates keyed by scanner
             name. Required when the portable scan spec cannot recreate a predicate.
        model_config: `GenerateConfig` whose `extra_headers` give the values of
-            request headers the scan has redacted (scans don't record
-            credentials). Other headers are not added or changed, and the rest
-            of the config is not used.
+            request headers the scan has recorded as redacted (it does not
+            record the values of credentials). Other headers are not added or
+            changed, and the rest of the config is not used.
        model_args: Values for model args the scan has redacted (a dictionary,
             or a path to a JSON or YAML config file). Other args are not added
             or changed.
@@ -456,9 +456,9 @@ async def scan_resume_async(
        predicate_overrides: Trusted custom validation predicates keyed by scanner
             name. Required when the portable scan spec cannot recreate a predicate.
        model_config: `GenerateConfig` whose `extra_headers` give the values of
-            request headers the scan has redacted (scans don't record
-            credentials). Other headers are not added or changed, and the rest
-            of the config is not used.
+            request headers the scan has recorded as redacted (it does not
+            record the values of credentials). Other headers are not added or
+            changed, and the rest of the config is not used.
        model_args: Values for model args the scan has redacted (a dictionary,
             or a path to a JSON or YAML config file). Other args are not added
             or changed.
@@ -483,7 +483,7 @@ async def scan_resume_async(
     models = fill_scan_credentials(
         ScanModels(model=scan.spec.model, model_roles=scan.spec.model_roles),
         extra_headers=model_config.extra_headers if model_config else None,
-        model_args=resolve_args(model_args or {}),
+        model_args=model_args,
         model_roles=model_roles,
     )
 

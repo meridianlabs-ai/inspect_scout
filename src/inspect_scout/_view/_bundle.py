@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import zstandard
 from inspect_ai._util.json import to_json_safe
+from inspect_ai._util.zip_common import ZipCompressionMethod
 from upath import UPath
 
 from .._display._display import display
@@ -461,9 +462,8 @@ def _merge_info_into_payload(info_json: bytes, payload: bytes) -> bytes:
     return b'{"info":' + info_json + b"," + body[1:]
 
 
-def _decompress_payload(raw: bytes, compression: object) -> bytes:
+def _decompress_payload(raw: bytes, compression: ZipCompressionMethod | None) -> bytes:
     """Decompress raw transcript bytes to plain UTF-8 JSON."""
-    from inspect_ai._util.zip_common import ZipCompressionMethod
 
     if compression is None or compression == ZipCompressionMethod.STORED:
         return raw

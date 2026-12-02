@@ -347,13 +347,13 @@ Use `-M` or `--model-config` for the model arguments of the scan's model, `--ext
 
 -   These options are not read from environment variables or from `scout.yaml`: the scan being resumed names the endpoint that the values are sent to, so resume only a scan you trust.
 
--   Provider API keys (e.g. `OPENAI_API_KEY`) are read from the environment as usual.
+-   Provider API keys (e.g. `OPENAI_API_KEY`) are read from the environment as usual. A scan does not record an `api_key` or `aws_*` model argument at all, so passing one on resume has no effect.
 
 -   A value typed on a command line is visible in the process list and in shell history. `--model-config` reads the values from a file instead.
 
 -   A credential in a base URL, inside a list, in a role with more than one model, or in a model passed as a scanner argument can't be supplied again. Run the scan again instead.
 
--   Redaction goes by the name of the setting. A credential under a name that does not look like one (for example a header named `X-Session-ID`) is recorded as given, so check a scan before you share it.
+-   Redaction goes by the name of the setting, so check a scan before you share it. These are recorded as given: a credential under a name that does not look like one (for example a header named `X-Session-ID`), anything inside `extra_body`, the query string of a base URL, and everything in a scan written before credentials were redacted.
 
 ### Online Scanning
 

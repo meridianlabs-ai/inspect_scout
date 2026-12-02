@@ -70,7 +70,7 @@ def scan_resume_command(
         log_level=common["log_level"],
         fail_on_error=common["fail_on_error"],
         model_args=_model_args(ctx, m, model_config),
-        extra_headers=parse_extra_headers(extra_headers) if extra_headers else None,
+        extra_headers=_extra_headers(ctx, extra_headers),
         model_roles=_model_roles(ctx, model_role),
     )
 
@@ -93,6 +93,19 @@ def _model_args(
         raise click.UsageError(
             "Could not read the model arguments: pass -M arg=value, or "
             f"--model-config with a YAML or JSON file that holds a mapping. {_NOT_SHOWN}",
+            ctx,
+        ) from None
+
+
+def _extra_headers(
+    ctx: click.Context, extra_headers: str | None
+) -> dict[str, str] | None:
+    try:
+        return parse_extra_headers(extra_headers) if extra_headers else None
+    except Exception:
+        raise click.UsageError(
+            "Could not read --extra-headers: pass a JSON or YAML mapping of header "
+            f'names to text values, e.g. \'{{"X-Api-Key": "value"}}\'. {_NOT_SHOWN}',
             ctx,
         ) from None
 

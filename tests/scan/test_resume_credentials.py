@@ -354,7 +354,7 @@ def test_resume_command_takes_no_credentials_from_environment(
     "args",
     [
         ("--model-config", "list.yaml"),
-        ("--extra-headers", f"{{Authorization: [{ARG}]}}"),
+        ("--extra-headers", f"{{Authorization:{ARG}}}"),
         ("--model-role", f"grader={{model: mockllm/model, extra_header: {ARG}}}"),
         ("--model-role", f"grader={{model: no_such_provider/{ARG}}}"),
     ],
@@ -382,6 +382,19 @@ def test_resume_model_args_file_error_does_not_show_values(
         interrupted.resume(model_args=str(config_file))
     assert "list.yaml" in str(refused.value) and ARG not in str(refused.value)
     assert refused.value.__cause__ is None and refused.value.__suppress_context__
+
+
+@pytest.mark.parametrize(
+    "role", [f"auth_token={ARG}", {"model": "mockllm/model", "auth_token": ARG}]
+)
+def test_resume_role_error_does_not_show_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: Any
+) -> None:
+    interrupted = Scan(tmp_path, monkeypatch, role="grader")
+    with pytest.raises(PrerequisiteError) as refused:
+        interrupted.resume(model_roles={"grader": role})
+    assert "model role 'grader'" in str(refused.value)
+    assert ARG not in str(refused.value) and refused.value.__suppress_context__
 
 
 def test_resume_command_refuses_credential_options_before_resume(

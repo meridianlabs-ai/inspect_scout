@@ -103,7 +103,14 @@ def _fill_model_roles(
         # a role with nothing redacted is left alone, whatever is supplied
         if role not in supplied or not _redacted(config):
             continue
-        model = (resolve_model_roles({role: supplied[role]}) or {})[role]
+        try:
+            model = (resolve_model_roles({role: supplied[role]}) or {})[role]
+        except Exception:
+            # the error quotes what was supplied, which can hold credentials
+            raise PrerequisiteError(
+                f"Could not create the model supplied for model role '{role}': "
+                "pass a model name or a `Model`."
+            ) from None
         if isinstance(config, list) or isinstance(model, list):
             raise PrerequisiteError(
                 f"Credentials can't be supplied for model role '{role}': a role "

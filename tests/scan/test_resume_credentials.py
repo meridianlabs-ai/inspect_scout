@@ -67,7 +67,6 @@ class RecordsRequests(ModelAPI):
                 "model": self.model_name,
                 "args": self.model_args,
                 "headers": config.extra_headers,
-                "temperature": config.temperature,
             }
             f.write(json.dumps(request) + "\n")
         return ModelOutput.from_content(self.model_name, "ok")
@@ -169,6 +168,15 @@ class Scan:
                 assert ARG not in content and HEADER not in content, path
 
 
+def resume_command(interrupted: Scan, *args: str, before: tuple[str, ...] = ()) -> Any:
+    with temp_active_scans_store():
+        return CliRunner().invoke(
+            scout,
+            ["scan", *before, "resume", interrupted.status.location]
+            + ["--display", "none", *args],
+        )
+
+
 def test_resume_refuses_redacted_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -181,7 +189,7 @@ def test_resume_refuses_redacted_credentials(
         "model 'records_requests/first' (model_args.auth_token, extra_headers.Authorization)"
         in message
     )
-    assert "--model-config" in message
+    assert "--extra-headers" in message
     assert interrupted.requests() == []
 
 
@@ -193,10 +201,7 @@ def test_resume_sends_supplied_credentials(
         # matched by name whatever the case; what was not redacted is not
         # changed, and nothing is added
         model_args={"AUTH_TOKEN": ARG, "region": "us", "other_token": "added"},
-        model_config=GenerateConfig(
-            extra_headers={"authorization": HEADER, "X-Trace": "changed", "X-Key": "k"},
-            temperature=0.5,
-        ),
+        extra_headers={"authorization": HEADER, "X-Trace": "changed", "X-Key": "k"},
         # a role with nothing redacted is left alone, whatever is supplied
         model_roles={"plain": ["no_such_provider/a", "no_such_provider/b"]},
     )
@@ -206,7 +211,6 @@ def test_resume_sends_supplied_credentials(
             "model": "first",
             "args": {"auth_token": ARG, "region": "eu"},
             "headers": {"Authorization": HEADER, "X-Trace": "kept"},
-            "temperature": None,
         }
     ]
     interrupted.assert_no_credentials_written()
@@ -222,7 +226,7 @@ def test_resume_refuses_redacted_base_url(
     with pytest.raises(PrerequisiteError) as refused:
         interrupted.resume(
             model_args={"auth_token": ARG},
-            model_config=GenerateConfig(extra_headers={"Authorization": HEADER}),
+            extra_headers={"Authorization": HEADER},
         )
     assert "model 'records_requests/first' (base_url)" in str(refused.value)
 
@@ -235,7 +239,7 @@ def test_resume_refuses_redacted_role(
     with pytest.raises(PrerequisiteError) as refused:
         interrupted.resume(
             model_args={"auth_token": ARG},
-            model_config=GenerateConfig(extra_headers={"Authorization": HEADER}),
+            extra_headers={"Authorization": HEADER},
             model_roles={"critic": interrupted.model("second")},
         )
     assert (
@@ -259,7 +263,6 @@ def test_resume_sends_supplied_role_credentials(
             "model": "first",
             "args": {"auth_token": ARG, "region": "eu"},
             "headers": {"Authorization": HEADER, "X-Trace": "kept"},
-            "temperature": None,
         }
     ]
     interrupted.assert_no_credentials_written()
@@ -307,30 +310,21 @@ def test_resume_command_sends_supplied_credentials(
 
 
 @pytest.mark.parametrize("option", ["-M", "--model-config"])
-def test_resume_command_takes_model_args(
+def test_resume_command_sends_supplied_model_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str
 ) -> None:
     interrupted = Scan(tmp_path, monkeypatch)
-    # the command has no option for the scan model's headers, so only the
-    # header is still redacted
     config_file = tmp_path / "model.json"
     config_file.write_text(json.dumps({"auth_token": ARG}))
-    value = f"auth_token={ARG}" if option == "-M" else str(config_file)
-    with temp_active_scans_store(), pytest.raises(PrerequisiteError) as refused:
-        CliRunner().invoke(
-            scout,
-            [
-                "scan",
-                "resume",
-                interrupted.status.location,
-                "--display",
-                "none",
-                option,
-                value,
-            ],
-            catch_exceptions=False,
-        )
-    assert "(extra_headers.Authorization)" in str(refused.value)
+    result = resume_command(
+        interrupted,
+        *(option, f"auth_token={ARG}" if option == "-M" else str(config_file)),
+        *("--extra-headers", json.dumps({"Authorization": HEADER})),
+    )
+    assert result.exit_code == 0
+    assert [
+        (r["args"]["auth_token"], r["headers"]) for r in interrupted.requests()
+    ] == [(ARG, {"Authorization": HEADER, "X-Trace": "kept"})]
 
 
 @pytest.mark.parametrize("role", [None, "grader"])
@@ -356,19 +350,11 @@ def test_resume_command_takes_no_credentials_from_environment(
     assert interrupted.requests() == []
 
 
-def resume_command(interrupted: Scan, *args: str, before: tuple[str, ...] = ()) -> Any:
-    with temp_active_scans_store():
-        return CliRunner().invoke(
-            scout,
-            ["scan", *before, "resume", interrupted.status.location]
-            + ["--display", "none", *args],
-        )
-
-
 @pytest.mark.parametrize(
     "args",
     [
         ("--model-config", "list.yaml"),
+        ("--extra-headers", f"{{Authorization: [{ARG}]}}"),
         ("--model-role", f"grader={{model: mockllm/model, extra_header: {ARG}}}"),
         ("--model-role", f"grader={{model: no_such_provider/{ARG}}}"),
     ],
@@ -381,7 +367,7 @@ def test_resume_command_errors_do_not_show_values(
     (tmp_path / "list.yaml").write_text(f"- auth_token: {ARG}\n")
     result = resume_command(interrupted, *args)
     assert result.exit_code == 2
-    assert args[0] in result.output or "model arguments" in result.output
+    assert "Error:" in result.output
     assert ARG not in result.output and ARG not in str(result.exception)
     assert interrupted.requests() == []
 

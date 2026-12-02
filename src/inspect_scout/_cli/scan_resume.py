@@ -3,6 +3,7 @@ from typing import Any
 import click
 from click.core import ParameterSource
 from inspect_ai._cli.util import parse_cli_config, parse_model_role_cli_args
+from inspect_ai._util.generate_config_args import parse_extra_headers
 from inspect_ai.model._model import ModelRoles
 from typing_extensions import Unpack
 
@@ -29,6 +30,11 @@ from .scan import scan_command
     help="YAML or JSON config file with values for model arguments the scan has recorded as redacted.",
 )
 @click.option(
+    "--extra-headers",
+    type=str,
+    help="Values for request headers the scan has recorded as redacted, as a JSON or YAML mapping. Other headers are not added or changed.",
+)
+@click.option(
     "--model-role",
     multiple=True,
     type=str,
@@ -41,6 +47,7 @@ def scan_resume_command(
     scan_location: str,
     m: tuple[str, ...] | None,
     model_config: str | None,
+    extra_headers: str | None,
     model_role: tuple[str, ...] | None,
     **common: Unpack[CommonOptions],
 ) -> None:
@@ -63,6 +70,7 @@ def scan_resume_command(
         log_level=common["log_level"],
         fail_on_error=common["fail_on_error"],
         model_args=_model_args(ctx, m, model_config),
+        extra_headers=parse_extra_headers(extra_headers) if extra_headers else None,
         model_roles=_model_roles(ctx, model_role),
     )
 

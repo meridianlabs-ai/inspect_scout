@@ -142,9 +142,9 @@ def _refuse_redacted(models: ScanModels) -> None:
         raise PrerequisiteError(
             f"Can't resume scan: credentials are redacted for {', '.join(missing)}. "
             "The scan does not record their values. Pass them again to "
-            "`scan_resume()` in `model_args`, `model_config` (its `extra_headers`) "
-            "or `model_roles`, or to `scout scan resume` with `-M` or "
-            "`--model-config` (model args) or `--model-role`. A base URL, a value "
+            "`scan_resume()` in `extra_headers`, `model_args` or `model_roles`, or "
+            "to `scout scan resume` with `--extra-headers`, `-M` or `--model-role`. "
+            "A base URL, a value "
             "inside a list, and a role with more than one model can't be passed "
             "again: run the scan again."
         )

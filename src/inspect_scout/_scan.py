@@ -395,7 +395,7 @@ def scan_resume(
     log_level: str | None = None,
     fail_on_error: bool = False,
     predicate_overrides: Mapping[str, PredicateFn] | None = None,
-    model_config: GenerateConfig | None = None,
+    extra_headers: dict[str, str] | None = None,
     model_args: dict[str, Any] | str | None = None,
     model_roles: ModelRoles | None = None,
 ) -> Status:
@@ -409,10 +409,9 @@ def scan_resume(
        fail_on_error: Re-raise exceptions instead of capturing them in results.
        predicate_overrides: Trusted custom validation predicates keyed by scanner
             name. Required when the portable scan spec cannot recreate a predicate.
-       model_config: `GenerateConfig` whose `extra_headers` give the values of
-            request headers the scan has recorded as redacted (it does not
-            record the values of credentials). Other headers are not added or
-            changed, and the rest of the config is not used.
+       extra_headers: Values for request headers the scan has recorded as
+            redacted (it does not record the values of credentials). Other
+            headers are not added or changed.
        model_args: Values for model args the scan has redacted (a dictionary,
             or a path to a JSON or YAML config file). Other args are not added
             or changed.
@@ -430,7 +429,7 @@ def scan_resume(
             log_level=log_level,
             fail_on_error=fail_on_error,
             predicate_overrides=predicate_overrides,
-            model_config=model_config,
+            extra_headers=extra_headers,
             model_args=model_args,
             model_roles=model_roles,
         )
@@ -442,7 +441,7 @@ async def scan_resume_async(
     log_level: str | None = None,
     fail_on_error: bool = False,
     predicate_overrides: Mapping[str, PredicateFn] | None = None,
-    model_config: GenerateConfig | None = None,
+    extra_headers: dict[str, str] | None = None,
     model_args: dict[str, Any] | str | None = None,
     model_roles: ModelRoles | None = None,
 ) -> Status:
@@ -455,10 +454,9 @@ async def scan_resume_async(
        fail_on_error: Re-raise exceptions instead of capturing them in results.
        predicate_overrides: Trusted custom validation predicates keyed by scanner
             name. Required when the portable scan spec cannot recreate a predicate.
-       model_config: `GenerateConfig` whose `extra_headers` give the values of
-            request headers the scan has recorded as redacted (it does not
-            record the values of credentials). Other headers are not added or
-            changed, and the rest of the config is not used.
+       extra_headers: Values for request headers the scan has recorded as
+            redacted (it does not record the values of credentials). Other
+            headers are not added or changed.
        model_args: Values for model args the scan has redacted (a dictionary,
             or a path to a JSON or YAML config file). Other args are not added
             or changed.
@@ -482,7 +480,7 @@ async def scan_resume_async(
 
     models = fill_scan_credentials(
         ScanModels(model=scan.spec.model, model_roles=scan.spec.model_roles),
-        extra_headers=model_config.extra_headers if model_config else None,
+        extra_headers=extra_headers,
         model_args=model_args,
         model_roles=model_roles,
     )

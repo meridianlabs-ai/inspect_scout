@@ -1,8 +1,12 @@
+import json
 import os
 import shutil
+import uuid
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Final, Sequence, Set, TypeVar, cast
+from logging import getLogger
+from typing import Any, BinaryIO, Final, Sequence, Set, TypeVar, cast
 
 import anyio
 import jsonlines
@@ -12,12 +16,14 @@ import pyarrow.parquet as pq
 from inspect_ai._util.appdirs import inspect_data_dir
 from inspect_ai._util.file import file
 from inspect_ai._util.hash import mm3_hash
+from inspect_ai.log._util import thin_metadata
 from inspect_ai.scorer import value_to_float
 from pydantic import JsonValue
 from pydantic_core import to_json
 from upath import UPath
 
 from inspect_scout._recorder.summary import Summary
+from inspect_scout._util.constants import TRANSCRIPT_METADATA_MAX_CHARS
 from inspect_scout._util.path import normalize_for_hashing
 
 from .._scanner.result import Error, ResultReport
@@ -25,7 +31,12 @@ from .._scanspec import ScanSpec
 from .._transcript.types import TranscriptInfo
 from .._transcript.util import LazyJSONDict
 
+logger = getLogger(__name__)
+
 SCAN_ERRORS = "_errors.jsonl"
+_REPLACED = "replaced"
+"""Key of a buffer errors-file entry that drops its pair's earlier entries."""
+_MARKER_KEYS = {"transcript_id", "scanner", _REPLACED}
 SCAN_SUMMARY = "_summary.json"
 
 
@@ -39,6 +50,12 @@ SCAN_SUMMARY = "_summary.json"
 class _BufferState:
     lock: anyio.Lock
     summary: Summary | None = None
+    error_counts: Counter[tuple[str, str]] | None = None
+    """Per (transcript_id, scanner), its current errors in `_errors.jsonl`."""
+    current_errors: int = 0
+    """The total of `error_counts`."""
+    stale_lines: int = 0
+    """Lines of `_errors.jsonl` this process replaced (see `_replace_errors`)."""
 
 
 _buffer_states: dict[str, _BufferState] = {}
@@ -97,7 +114,7 @@ class RecorderBuffer:
 
         This is purely a passive constructor: it reads existing buffer state
         from disk or creates fresh files only if they don't exist. Mode-
-        specific setup (clearing for a fresh scan, truncating errors for a
+        specific setup (clearing for a fresh scan, resetting errors for a
         retry-resume, preserving errors for a continuation) is the caller's
         responsibility — see `FileRecorder.init` / `resume` / `attach`.
 
@@ -153,6 +170,9 @@ class RecorderBuffer:
             transcript.model_options, "generate_config", m
         )
         transcript_score = resolve_metadata_var(transcript.score, "score", m)
+        transcript_score_explanation = resolve_metadata_var(
+            transcript.score_explanation, "score_explanation", m
+        )
         transcript_success = resolve_success_value(
             transcript.success, cast(JsonValue | None, transcript_score)
         )
@@ -168,6 +188,7 @@ class RecorderBuffer:
         transcript_error = resolve_metadata_var(transcript.error, "error", m)
         transcript_limit = resolve_metadata_var(transcript.limit, "limit", m)
 
+        transcript_metadata = _transcript_metadata_column(transcript)
         records = [
             cast(
                 dict[str, str | bool | int | float | None],
@@ -185,13 +206,16 @@ class RecorderBuffer:
                     "transcript_model": transcript_model,
                     "transcript_model_options": transcript_model_options,
                     "transcript_score": transcript_score,
+                    "transcript_score_explanation": transcript_score_explanation,
                     "transcript_success": transcript_success,
                     "transcript_message_count": transcript_message_count,
                     "transcript_total_time": transcript_total_time,
                     "transcript_total_tokens": transcript_total_tokens,
                     "transcript_error": transcript_error,
                     "transcript_limit": transcript_limit,
-                    "transcript_metadata": transcript.metadata,
+                    # no metadata fallback: trust only ever comes from the field
+                    "transcript_trust_content": transcript.trust_content,
+                    "transcript_metadata": transcript_metadata,
                     "scan_id": self._spec.scan_id,
                     "scan_tags": self._spec.tags or [],
                     "scan_metadata": self._spec.metadata or {},
@@ -248,12 +272,13 @@ class RecorderBuffer:
             assert self._state.summary is not None  # set in __init__
             self._state.summary._report(transcript, scanner, results, metrics)
             _persist_scan_summary(self._buffer_dir, self._state.summary)
-
-        # record errors (open(..., "at") gives OS-atomic appends)
-        for result in results:
-            if result.error is not None:
-                with open(str(self._error_file), "at") as f:
-                    f.write(result.error.model_dump_json(warnings=False) + "\n")
+            # these results replace the transcript's earlier ones, so they
+            # also replace its earlier errors (e.g. on a successful retry)
+            self._replace_errors(
+                transcript.transcript_id,
+                scanner,
+                [result.error for result in results if result.error is not None],
+            )
 
     async def record_metrics(
         self,
@@ -265,21 +290,106 @@ class RecorderBuffer:
             self._state.summary._report_metrics(scanner, metrics)
             _persist_scan_summary(self._buffer_dir, self._state.summary)
 
-    async def is_recorded(self, transcript_id: str, scanner: str) -> bool:
+    def is_buffered(self, transcript_id: str, scanner: str) -> bool:
+        """Whether the buffer holds results for this transcript and scanner.
+
+        A buffered transcript's results replace any synced ones (see
+        `scanner_table`), so the buffer is authoritative for it.
+        """
+        return self._transcript_file(transcript_id, scanner).exists()
+
+    def buffered_transcripts(self, scanner: str) -> list[str]:
+        """Ids of the transcripts with buffered results for `scanner`."""
         sdir = self._buffer_dir / f"scanner={_sanitize_component(scanner)}"
-        transcript_file = sdir / f"{transcript_id}.parquet"
-        if transcript_file.exists():
-            # check if there are any non-null scan_error fields
-            table = pq.read_table(transcript_file.as_posix(), columns=["scan_error"])
-            scan_errors = table.column("scan_error")
-            if pc.any(pc.is_valid(scan_errors)).as_py():
-                return False
-            return True
-        else:
-            return False
+        return [p.stem for p in sdir.glob("*.parquet")] if sdir.exists() else []
+
+    def is_errored(self, transcript_id: str, scanner: str) -> bool:
+        """Whether any buffered result for the transcript is an error."""
+        path = self._transcript_file(transcript_id, scanner)
+        table = pq.read_table(path.as_posix(), columns=["scan_error"])
+        return bool(pc.any(pc.is_valid(table.column("scan_error"))).as_py())
+
+    def discard(self, transcript_id: str, scanner: str) -> None:
+        """Remove the transcript's buffered results (its errors are kept)."""
+        self._transcript_file(transcript_id, scanner).unlink(missing_ok=True)
+
+    def _transcript_file(self, transcript_id: str, scanner: str) -> UPath:
+        sdir = self._buffer_dir / f"scanner={_sanitize_component(scanner)}"
+        return sdir / f"{transcript_id}.parquet"
+
+    async def is_recorded(self, transcript_id: str, scanner: str) -> bool:
+        return self.is_buffered(transcript_id, scanner) and not self.is_errored(
+            transcript_id, scanner
+        )
 
     def errors(self) -> list[Error]:
-        return read_scan_errors(str(self._error_file))
+        return read_buffer_errors(self._buffer_dir)
+
+    def reset_errors(self, errors: Sequence[Error]) -> None:
+        """Replace every recorded error (e.g. with the errors still outstanding)."""
+        self._write_errors(errors)
+        self._state.error_counts = Counter((e.transcript_id, e.scanner) for e in errors)
+        self._state.current_errors = len(errors)
+        self._state.stale_lines = 0
+
+    def _replace_errors(
+        self, transcript_id: str, scanner: str, errors: Sequence[Error]
+    ) -> None:
+        """Replace the errors recorded for a transcript (caller holds the lock).
+
+        Rather than rewriting the file, this appends a `_REPLACED` entry for
+        the transcript followed by its new errors, in one write, so a record
+        costs the same however many errors are outstanding. The file is
+        rewritten without the replaced lines once they outnumber the rest.
+        """
+        state = self._state
+        if state.error_counts is None:
+            errors_now = self.errors()
+            state.error_counts = Counter(
+                (e.transcript_id, e.scanner) for e in errors_now
+            )
+            state.current_errors = len(errors_now)
+        key = (transcript_id, scanner)
+        replaced = state.error_counts.pop(key, 0)
+        lines = [error.model_dump_json(warnings=False) + "\n" for error in errors]
+        if replaced:
+            marker = {
+                "transcript_id": transcript_id,
+                "scanner": scanner,
+                _REPLACED: True,
+            }
+            lines.insert(0, json.dumps(marker) + "\n")
+            state.current_errors -= replaced
+            state.stale_lines += replaced + 1
+        if lines:
+            with open(str(self._error_file), "at") as f:
+                f.write("".join(lines))
+        if errors:
+            state.error_counts[key] = len(errors)
+            state.current_errors += len(errors)
+        if state.stale_lines > state.current_errors:
+            self._write_errors(self.errors())
+            state.stale_lines = 0
+
+    def _write_errors(self, errors: Sequence[Error]) -> None:
+        tmp_file = self._buffer_dir / f".{SCAN_ERRORS}.{uuid.uuid4().hex}.tmp"
+        with open(tmp_file.as_posix(), "w") as f:
+            for error in errors:
+                f.write(error.model_dump_json(warnings=False) + "\n")
+        os.replace(tmp_file.as_posix(), self._error_file.as_posix())
+
+    async def recorded_values(
+        self, transcript_id: str, scanner: str
+    ) -> list[JsonValue]:
+        def read() -> list[JsonValue]:
+            path = self._transcript_file(transcript_id, scanner)
+            table = pq.read_table(path.as_posix(), columns=["value", "value_type"])
+            return [
+                decode_recorded_value(row["value"], row["value_type"])
+                for row in table.to_pylist()
+            ]
+
+        return await anyio.to_thread.run_sync(read)
 
     def scan_summary(self) -> Summary:
         assert self._state.summary is not None  # set in __init__
@@ -291,6 +401,22 @@ class RecorderBuffer:
 
 
 T = TypeVar("T")
+
+
+def decode_recorded_value(value: Any, value_type: str | None) -> JsonValue:
+    """Restore a stored result value to the type the scanner returned."""
+    if isinstance(value, str) and value_type not in ("string", None):
+        # Lists and dicts are stored as JSON text under any type label.
+        # Scalars only become text in mixed columns (and in compacted
+        # results), where they use spellings that never start with [ or {.
+        if value.startswith(("[", "{")):
+            return cast(JsonValue, json.loads(value))
+        if value_type == "boolean":
+            return value.lower() == "true"
+        if value_type == "number" and value in ("nan", "inf", "-inf"):
+            return float(value)
+        return cast(JsonValue, json.loads(value))
+    return cast(JsonValue, value)
 
 
 def resolve_metadata_var(
@@ -316,9 +442,20 @@ def resolve_success_value(value: bool | None, score: JsonValue | None) -> bool |
 def scanner_table(
     buffer_dir: UPath,
     scanner: str,
+    output_file: str | BinaryIO,
     *,
     extra_inputs: list[UPath] | None = None,
-) -> bytes | None:
+) -> bool:
+    """Compact per-transcript buffer parquets into a single parquet file.
+
+    Streams batches from the buffer (and any `extra_inputs`) directly into
+    `output_file` (a local path, or a binary file open for writing), so peak
+    memory stays bounded regardless of the total size of the compacted output.
+
+    Returns:
+        True if `output_file` was written, False if there was nothing to
+        compact (in which case nothing is written).
+    """
     import pyarrow as pa
     import pyarrow.dataset as ds
     import pyarrow.parquet as pq
@@ -369,7 +506,7 @@ def scanner_table(
         # avoid creating a schema-less empty parquet when there's nothing to
         # compact. If you *must* emit a file in that case, you need a known
         # schema.
-        return None
+        return False
     # set of paths whose batches need transcript_id filtering against
     # `buffer_tids` (paths NOT in the buffer dir → from extra_inputs)
     extra_paths_set: set[str] = set(extra_paths)
@@ -380,22 +517,38 @@ def scanner_table(
     # build dataset
     dataset: ds.Dataset = ds.dataset(inputs, format="parquet")
 
-    # discover the unified schema up-front. This ensures column order/types are stable.
-    # if there are absolutely no fragments under sdir, accessing .schema may raise.
+    # pyarrow infers the dataset schema from the first fragment only, which drops
+    # any column that only later files carry (a scan resumed across an upgrade).
+    # Union the field names across all inputs instead; first-seen type wins.
+    fields: dict[str, pa.Field[Any]] = {}
     try:
-        schema: pa.Schema = dataset.schema
+        for path in inputs:
+            for field in pq.read_schema(path):
+                fields.setdefault(field.name, field)
     except Exception as e:
         raise RuntimeError(
             f"Unable to discover dataset schema under {sdir}: {e}"
         ) from e
+    schema = pa.schema(fields.values())
 
     # Correct schema to handle type inconsistencies across files:
-    # 1. Promote null-type columns to string (unknown type)
-    # 2. Force 'value' and 'transcript_score' columns to string since they can have
+    # 1. Pin columns with a known type (`fixed_types`): the first file may hold
+    #    them as all-null, which would otherwise demote them to string, or lack
+    #    them entirely (written by an older version), which would drop them
+    # 2. Promote other null-type columns to string (unknown type)
+    # 3. Force 'value' and 'transcript_score' columns to string since they can have
     #    mixed types across different result reports / transcripts
+    fixed_types: dict[str, pa.DataType] = {
+        "transcript_success": pa.bool_(),
+        "transcript_trust_content": pa.bool_(),
+    }
     corrected_fields = []
     for field in schema:
-        if pa.types.is_null(field.type):
+        if field.name in fixed_types:
+            corrected_fields.append(
+                pa.field(field.name, fixed_types[field.name], nullable=True)
+            )
+        elif pa.types.is_null(field.type):
             # Promote null type to string
             corrected_fields.append(pa.field(field.name, pa.string(), nullable=True))
         elif field.name in {"value", "transcript_score"}:
@@ -403,6 +556,11 @@ def scanner_table(
             corrected_fields.append(pa.field(field.name, pa.string(), nullable=True))
         else:
             corrected_fields.append(field)
+    corrected_fields.extend(
+        pa.field(name, type, nullable=True)
+        for name, type in fixed_types.items()
+        if name not in schema.names
+    )
     schema = pa.schema(corrected_fields)
 
     # state for bounded accumulation -> large-ish row groups
@@ -418,69 +576,63 @@ def scanner_table(
         accumulated.clear()
         accumulated_bytes = 0
 
-    # Create an in-memory buffer (use PyArrow's native type for efficiency)
-    buffer = pa.BufferOutputStream()
-    writer = pq.ParquetWriter(
-        buffer,
+    with pq.ParquetWriter(
+        output_file,
         schema,
         compression="zstd",
         use_dictionary=True,
-    )
+    ) as writer:
+        # iterate materialized batches; to keep memory in check we use a small batch_size.
+        # We iterate fragments and manually cast to handle schema inconsistencies
+        for fragment in dataset.get_fragments():
+            # batches from `extra_inputs` get filtered against buffer_tids
+            # so a transcript represented in the buffer doesn't double-count
+            is_extra = fragment.path in extra_paths_set
+            for batch in fragment.to_batches(
+                batch_size=DEFAULT_BATCH_ROWS,
+                use_threads=False,
+            ):
+                # Cast batch to corrected schema to handle type mismatches
+                # (e.g., null columns promoted to string, or missing columns)
+                try:
+                    arrays = []
+                    for field in schema:
+                        if field.name in batch.schema.names:
+                            # Column exists - cast it to target type
+                            col = batch.column(field.name)
+                            arrays.append(col.cast(field.type))
+                        else:
+                            # Column missing - create null array
+                            arrays.append(
+                                pa.array([None] * len(batch), type=field.type)
+                            )
 
-    # iterate materialized batches; to keep memory in check we use a small batch_size.
-    # We iterate fragments and manually cast to handle schema inconsistencies
-    for fragment in dataset.get_fragments():
-        # batches from `extra_inputs` get filtered against buffer_tids
-        # so a transcript represented in the buffer doesn't double-count
-        is_extra = fragment.path in extra_paths_set
-        for batch in fragment.to_batches(
-            batch_size=DEFAULT_BATCH_ROWS,
-            use_threads=False,
-        ):
-            # Cast batch to corrected schema to handle type mismatches
-            # (e.g., null columns promoted to string, or missing columns)
-            try:
-                arrays = []
-                for field in schema:
-                    if field.name in batch.schema.names:
-                        # Column exists - cast it to target type
-                        col = batch.column(field.name)
-                        arrays.append(col.cast(field.type))
-                    else:
-                        # Column missing - create null array
-                        arrays.append(pa.array([None] * len(batch), type=field.type))
+                    batch = pa.RecordBatch.from_arrays(arrays, schema=schema)
+                except Exception as e:
+                    raise RuntimeError(f"Failed to cast batch to schema: {e}") from e
 
-                batch = pa.RecordBatch.from_arrays(arrays, schema=schema)
-            except Exception as e:
-                raise RuntimeError(f"Failed to cast batch to schema: {e}") from e
+                # drop rows whose transcript_id is already covered by a
+                # buffer file (the buffer is authoritative for those tids)
+                if is_extra and buffer_tid_array is not None:
+                    mask = pc.invert(
+                        pc.is_in(
+                            batch.column("transcript_id"), value_set=buffer_tid_array
+                        )
+                    )
+                    batch = batch.filter(mask)
+                    if batch.num_rows == 0:
+                        continue
 
-            # drop rows whose transcript_id is already covered by a
-            # buffer file (the buffer is authoritative for those tids)
-            if is_extra and buffer_tid_array is not None:
-                mask = pc.invert(
-                    pc.is_in(batch.column("transcript_id"), value_set=buffer_tid_array)
-                )
-                batch = batch.filter(mask)
-                if batch.num_rows == 0:
-                    continue
+                size = batch.nbytes
+                if accumulated_bytes and accumulated_bytes + size > MAX_BYTES:
+                    flush_accumulated(writer)
+                accumulated.append(batch)
+                accumulated_bytes += size
 
-            size = batch.nbytes
-            if accumulated_bytes and accumulated_bytes + size > MAX_BYTES:
-                flush_accumulated(writer)
-            accumulated.append(batch)
-            accumulated_bytes += size
+        # Final flush. If no rows were seen, this still leaves us with an empty file (schema only).
+        flush_accumulated(writer)
 
-    # Final flush. If no rows were seen, this still leaves us with an empty file (schema only).
-    flush_accumulated(writer)
-    writer.close()
-
-    # TODO: If we changed the signature of this function from:
-    #   bytes | None
-    #     to
-    #   pa.Buffer | None
-    # We could avoid the copy (that to_pybytes does) altogether.
-    # Keep in mind that the previous BytesIO.getvalue() made a copy too.
-    return buffer.getvalue().to_pybytes()
+    return True
 
 
 def _persist_scan_summary(buffer_dir: UPath, summary: Summary) -> None:
@@ -489,9 +641,20 @@ def _persist_scan_summary(buffer_dir: UPath, summary: Summary) -> None:
     A mid-scan results sync (see the `results_buffer` scan option) may read
     `_summary.json` concurrently with a record; write-to-tmp + rename keeps
     readers from ever observing a truncated file.
+
+    The tmp name is unique per write because the buffer dir is keyed by scan
+    location rather than by process: concurrent record-only workers (eval_set
+    selection mode) share one buffer, and a fixed tmp name lets one worker's
+    rename consume another's file mid-write — the loser then errors its
+    sample on the missing tmp. Unique names reduce the race to
+    last-writer-wins over the summary's *content*: each process persists its
+    own accumulated counts, so with concurrent writers the file undercounts
+    every process's share but one. A single-process scan is exact; an
+    external runner that owns a shared scan's lifecycle must derive the
+    durable summary from the recorded rows rather than trust this file.
     """
     summary_file = buffer_dir.joinpath(SCAN_SUMMARY)
-    tmp_file = buffer_dir.joinpath(f".{SCAN_SUMMARY}.tmp")
+    tmp_file = buffer_dir.joinpath(f".{SCAN_SUMMARY}.{uuid.uuid4().hex}.tmp")
     with open(tmp_file.as_posix(), "w") as f:
         f.write(summary.model_dump_json(indent=2))
     os.replace(tmp_file.as_posix(), summary_file.as_posix())
@@ -515,12 +678,66 @@ def _sanitize_component(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_\-=+.,@]", "_", name)
 
 
-def _normalize_scalar(v: Any) -> Any:
+_SERIALIZED_INPUT_COLUMNS = frozenset({"input", "input_data"})
+"""Columns `ResultReport.to_df_columns` fills with pre-serialized UTF-8 JSON."""
+
+
+def _transcript_metadata_column(transcript: TranscriptInfo) -> Any:
+    serialized = _normalize_scalar("transcript_metadata", transcript.metadata)
+    # Sample metadata can embed whole files; parquet strings must stay under 2 GiB.
+    if isinstance(serialized, str) and len(serialized) > TRANSCRIPT_METADATA_MAX_CHARS:
+        logger.warning(
+            "Transcript %s: metadata serializes to %d characters, over the %d cap; "
+            "recording it thinned.",
+            transcript.transcript_id,
+            len(serialized),
+            TRANSCRIPT_METADATA_MAX_CHARS,
+        )
+        serialized = _normalize_scalar(
+            "transcript_metadata", _thin_metadata(transcript.metadata)
+        )
+    return serialized
+
+
+# inspect's `thin_metadata` keeps a value whose JSON is at most 1 KB and replaces
+# a larger one with this marker.
+_THIN_MAX_JSON_CHARS = 1024
+_THIN_REMOVED = "Key removed from summary (> 1k)"
+# The most JSON text shrinks when parsed and written compactly, whitespace
+# aside: the escape pair `\ud83d\ude00` is 12 characters for one.
+_JSON_MAX_SHRINK = 12
+
+
+def _thin_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    if isinstance(metadata, LazyJSONDict):
+        # `thin_metadata` walks `.items()`, which yields an unread JSON value as
+        # its raw text, so the object would be recorded as a (truncated) string.
+        # Resolve those first; one that cannot fit is dropped without parsing.
+        resolved: dict[str, Any] = {}
+        for key in metadata:
+            raw = metadata.unread_json(key)
+            too_big = (
+                raw is not None
+                and len(raw) - sum(map(raw.count, " \t\n\r"))
+                > _JSON_MAX_SHRINK * _THIN_MAX_JSON_CHARS
+            )
+            resolved[key] = _THIN_REMOVED if too_big else metadata[key]
+        metadata = resolved
+    return thin_metadata(metadata)
+
+
+def _normalize_scalar(key: str, v: Any) -> Any:
     if v is None:
         return None
     if isinstance(v, bool):
         return v
     if isinstance(v, (str, int, float)):
+        return v
+    # `input`/`input_data` arrive pre-serialized as UTF-8 JSON; pyarrow decodes
+    # UTF-8 into a string column directly, while `to_json` below would wrap the
+    # buffer in quotes. Scoped by key because any other column can hold
+    # arbitrary user bytes, which pyarrow rejects with `ArrowInvalid`.
+    if key in _SERIALIZED_INPUT_COLUMNS and isinstance(v, (bytes, bytearray)):
         return v
     # datetime/date
     try:
@@ -545,7 +762,7 @@ def _records_to_arrow(records: list[dict[str, Any]]) -> "pa.Table":
     import pyarrow as pa
 
     # First normalize scalars
-    norm = [{k: _normalize_scalar(v) for k, v in r.items()} for r in records]
+    norm = [{k: _normalize_scalar(k, v) for k, v in r.items()} for r in records]
 
     # Check for mixed-type columns and convert them to strings
     if norm:
@@ -554,7 +771,14 @@ def _records_to_arrow(records: list[dict[str, Any]]) -> "pa.Table":
         for record in norm:
             for key, value in record.items():
                 if value is not None:
-                    val_type = type(value).__name__
+                    # str and buffers are all text for a string column, so a
+                    # column mixing them is not "mixed": stringifying here
+                    # would write b'...' into the cell.
+                    val_type = (
+                        "str"
+                        if isinstance(value, (bytes, bytearray))
+                        else type(value).__name__
+                    )
                     if key not in columns_types:
                         columns_types[key] = set()
                     columns_types[key].add(val_type)
@@ -564,8 +788,15 @@ def _records_to_arrow(records: list[dict[str, Any]]) -> "pa.Table":
         if mixed_cols:
             for record in norm:
                 for col in mixed_cols:
-                    if col in record and record[col] is not None:
-                        record[col] = str(record[col])
+                    value = record.get(col)
+                    if value is not None:
+                        # decode rather than `str()`, which would write the
+                        # b'...' repr into the cell
+                        record[col] = (
+                            value.decode()
+                            if isinstance(value, (bytes, bytearray))
+                            else str(value)
+                        )
 
     # Build arrays column-wise so string columns can use large_string offsets.
     # This avoids the ~2GB limit of Arrow's default string offset type.
@@ -581,7 +812,10 @@ def _records_to_arrow(records: list[dict[str, Any]]) -> "pa.Table":
     for column in columns:
         values = [record.get(column) for record in norm]
         non_null_values = [value for value in values if value is not None]
-        if non_null_values and all(isinstance(value, str) for value in non_null_values):
+        if non_null_values and all(
+            isinstance(value, (str, bytes, bytearray)) for value in non_null_values
+        ):
+            # pyarrow decodes UTF-8 bytes into a string column directly
             arrays[column] = pa.array(values, type=pa.large_string())
         else:
             arrays[column] = pa.array(values)
@@ -599,6 +833,29 @@ def read_scan_errors(error_file: str) -> list[Error]:
             return errors
     except FileNotFoundError:
         return []
+
+
+def read_buffer_errors(buffer_dir: UPath) -> list[Error]:
+    """Read a buffer's errors file.
+
+    Unlike a scan dir's errors file it can hold `_REPLACED` entries, each
+    dropping the earlier errors of its (transcript_id, scanner) pair.
+    """
+    errors: list[Error | None] = []
+    positions: dict[tuple[str, str], list[int]] = {}
+    try:
+        with file((buffer_dir / SCAN_ERRORS).as_posix(), "r") as f:
+            for entry in jsonlines.Reader(f).iter(type=dict):
+                key = (entry["transcript_id"], entry["scanner"])
+                if entry.keys() == _MARKER_KEYS:
+                    for position in positions.pop(key, []):
+                        errors[position] = None
+                else:
+                    positions.setdefault(key, []).append(len(errors))
+                    errors.append(Error(**entry))
+    except FileNotFoundError:
+        return []
+    return [error for error in errors if error is not None]
 
 
 def read_scan_summary(scan_dir: UPath, spec: ScanSpec) -> Summary:

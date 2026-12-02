@@ -1,4 +1,5 @@
 from datetime import datetime
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Type
 
 from inspect_ai.model._model_config import ModelConfig
@@ -7,6 +8,7 @@ from pydantic import (
     ConfigDict,
     Field,
     field_serializer,
+    field_validator,
     model_validator,
 )
 from shortuuid import uuid
@@ -14,7 +16,7 @@ from typing_extensions import Literal, NotRequired, Required, TypedDict
 
 from inspect_scout._query.condition import Condition
 from inspect_scout._query.condition_sql import condition_as_sql
-from inspect_scout._validation.types import ValidationSet
+from inspect_scout._validation.types import ValidationSetSpec
 
 from ._util.constants import DEFAULT_MAX_TRANSCRIPTS
 
@@ -61,7 +63,10 @@ class ScanOptions(BaseModel):
     """Options used for scan."""
 
     max_transcripts: int = Field(default=DEFAULT_MAX_TRANSCRIPTS)
-    """Maximum number of concurrent transcripts (defaults to 25)."""
+    """Sets the number of scan workers: `max_transcripts` x scanners (defaults to 25).
+
+    A worker scans one whole transcript or one loader item.
+    """
 
     max_processes: int | None = Field(default=None)
     """Number of worker processes. Defaults to 4."""
@@ -182,7 +187,7 @@ class ScanSpec(BaseModel):
     model: ModelConfig | None = Field(default=None)
     """Model used for eval."""
 
-    model_roles: dict[str, ModelConfig] | None = Field(default=None)
+    model_roles: dict[str, ModelConfig | list[ModelConfig]] | None = Field(default=None)
     """Model roles."""
 
     revision: ScanRevision | None = Field(default=None)
@@ -203,8 +208,34 @@ class ScanSpec(BaseModel):
     worklist: list[Worklist] | None = Field(default=None)
     """Transcript ids to process for each scanner (defaults to processing all transcripts)."""
 
-    validation: dict[str, ValidationSet] | None = Field(default=None)
+    validation: dict[str, ValidationSetSpec] | None = Field(default=None)
     """Validation cases to apply for scanners."""
+
+    @field_validator("scanners")
+    @classmethod
+    def validate_scanner_names(
+        cls, scanners: dict[str, ScannerSpec]
+    ) -> dict[str, ScannerSpec]:
+        """Reject scanner names that would place results outside the scan.
+
+        The recorder writes each scanner's results to `<scan dir>/<name>.parquet`,
+        and a scan's `_scan.json` may come from someone else. Names that stay
+        inside the scan directory (including project scanner names such as
+        `pkg/scanner` or `refusal:v2`) are accepted. `%` is rejected because
+        the paths of a `file://` scan are percent-decoded, so `%2e%2e` reads as
+        `..`.
+        """
+        for name in scanners:
+            if "%" in name or any(
+                path.anchor or ".." in path.parts
+                for path in (PurePosixPath(name), PureWindowsPath(name))
+            ):
+                raise ValueError(
+                    f"{name!r} is not a valid scanner name: it must not start "
+                    "with '/', '\\' or a drive such as 'C:', or contain a '..' "
+                    "component or a '%'."
+                )
+        return scanners
 
     @field_serializer("timestamp")
     def serialize_created(self, timestamp: datetime) -> str:

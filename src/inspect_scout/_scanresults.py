@@ -1,4 +1,7 @@
+import asyncio
 import json
+from collections.abc import AsyncIterator, Iterator, Sequence
+from logging import getLogger
 from typing import Any, Literal
 
 import pandas as pd
@@ -15,7 +18,14 @@ from ._recorder.recorder import (
     ScanResultsDF,
     Status,
 )
+from ._transcript.json.reducer import (
+    ATTACHMENT_PREFIX,
+    ATTACHMENT_PREFIX_LEN,
+    ATTACHMENT_REF_LEN,
+)
 from ._validation.validate import is_positive_value
+
+logger = getLogger(__name__)
 
 
 def scan_status(scan_location: str) -> Status:
@@ -75,7 +85,7 @@ def scan_results_df(
     *,
     scanner: str | None = None,
     rows: Literal["results", "transcripts"] = "results",
-    exclude_columns: list[str] | None = None,
+    exclude_columns: Sequence[str] | None = None,
 ) -> ScanResultsDF:
     """Scan results as Pandas data frames.
 
@@ -86,8 +96,13 @@ def scan_results_df(
             (potentially multiple per transcript); Specify "transcript" to yield a row
             for each transcript (in which case multiple results will be packed
             into the `value` field as a JSON list of `Result`).
-        exclude_columns: List of column names to exclude when reading parquet files.
-            Useful for reducing memory usage by skipping large unused columns.
+        exclude_columns: Column names to exclude when reading parquet files.
+            Defaults to `None`, which excludes the heavy columns (`input`,
+            `input_data`, and `scan_events`, available as `HEAVY_COLUMNS`)
+            that dominate file size and memory usage. Pass `[]` to include
+            all columns, or an explicit sequence to exclude exactly those
+            columns. Use `scan_results_arrow()` field
+            accessors for per-row access to heavy columns.
 
     Returns:
          ScanResults: Results as pandas data frames.
@@ -104,7 +119,7 @@ async def scan_results_df_async(
     *,
     scanner: str | None = None,
     rows: Literal["results", "transcripts"] = "results",
-    exclude_columns: list[str] | None = None,
+    exclude_columns: Sequence[str] | None = None,
 ) -> ScanResultsDF:
     """Scan results as Pandas data frames.
 
@@ -115,8 +130,13 @@ async def scan_results_df_async(
             (potentially multiple per transcript); Specify "transcript" to yield a row
             for each transcript (in which case multiple results will be packed
             into the `value` field as a JSON list of `Result`).
-        exclude_columns: List of column names to exclude when reading parquet files.
-            Useful for reducing memory usage by skipping large unused columns.
+        exclude_columns: Column names to exclude when reading parquet files.
+            Defaults to `None`, which excludes the heavy columns (`input`,
+            `input_data`, and `scan_events`, available as `HEAVY_COLUMNS`)
+            that dominate file size and memory usage. Pass `[]` to include
+            all columns, or an explicit sequence to exclude exactly those
+            columns. Use `scan_results_arrow()` field
+            accessors for per-row access to heavy columns.
 
     Returns:
          ScanResults: Results as Pandas data frames.
@@ -145,6 +165,113 @@ async def scan_results_df_async(
         errors=results.errors,
         scanners=scanners,
     )
+
+
+def scan_results_batches(
+    scan_location: str,
+    scanner: str,
+    *,
+    batch_size: int = 1024,
+    exclude_columns: Sequence[str] | None = None,
+    rows: Literal["results", "transcripts"] = "results",
+) -> Iterator[pd.DataFrame]:
+    """Stream a scanner's results as pandas DataFrame batches.
+
+    Concatenating all batches yields the same rows as
+    `scan_results_df(scan_location, scanner=scanner, rows=rows)`, but memory
+    remains bounded by `batch_size` rather than scaling with the size of the
+    scanner's results. This holds for local paths and for cloud locations
+    PyArrow can read natively (`s3://`, `gs://`, `abfs://`), which are read
+    with HTTP range requests. Remote protocols PyArrow has no native
+    filesystem for (e.g. `az://`) are the exception: the parquet file is
+    downloaded in full before batching, so memory scales with file size.
+
+    Note that batches are produced with synchronous parquet I/O. To consume
+    from async code, drive the iterator from a worker thread or use
+    `scan_results_batches_async()`.
+
+    Args:
+        scan_location: Location of scan (e.g. directory or s3 bucket).
+        scanner: Scanner name.
+        batch_size: Maximum number of parquet rows read per batch (note that
+            resultset expansion can yield more than `batch_size` rows per batch).
+        exclude_columns: Column names to exclude when reading parquet files.
+            Defaults to `None`, which excludes the heavy columns (`input`,
+            `input_data`, and `scan_events`, available as `HEAVY_COLUMNS`)
+            that dominate file size and memory usage. Pass `[]` to include
+            all columns, or an explicit sequence to exclude exactly those
+            columns. Use `scan_results_arrow()` field
+            accessors for per-row access to heavy columns.
+        rows: Row granularity. Specify "results" to yield a row for each scanner result
+            (potentially multiple per transcript); Specify "transcript" to yield a row
+            for each transcript (in which case multiple results will be packed
+            into the `value` field as a JSON list of `Result`).
+
+    Yields:
+        DataFrames of (up to expansion) `batch_size` result rows.
+    """
+    recorder = scan_recorder_type_for_location(scan_location)
+    results = recorder.results_batches(
+        scan_location, scanner, batch_size=batch_size, exclude_columns=exclude_columns
+    )
+
+    # same transformations (and order) as scan_results_df(), with file-scoped
+    # decisions supplied by the recorder's pre-pass
+    for df in results.batches:
+        df = _expand_events_in_df(df)
+        if rows == "results":
+            df = _expand_resultset_rows(
+                df, value_types_uniform=results.resultset_value_types_uniform
+            )
+        yield df
+
+
+async def scan_results_batches_async(
+    scan_location: str,
+    scanner: str,
+    *,
+    batch_size: int = 1024,
+    exclude_columns: Sequence[str] | None = None,
+    rows: Literal["results", "transcripts"] = "results",
+) -> AsyncIterator[pd.DataFrame]:
+    """Stream a scanner's results as pandas DataFrame batches.
+
+    Async variant of `scan_results_batches()`: each batch (synchronous parquet
+    I/O and pandas conversion) is pulled in a worker thread so the event loop
+    is not blocked.
+
+    Args:
+        scan_location: Location of scan (e.g. directory or s3 bucket).
+        scanner: Scanner name.
+        batch_size: Maximum number of parquet rows read per batch (note that
+            resultset expansion can yield more than `batch_size` rows per batch).
+        exclude_columns: Column names to exclude when reading parquet files.
+            Defaults to `None`, which excludes the heavy columns (`input`,
+            `input_data`, and `scan_events`, available as `HEAVY_COLUMNS`)
+            that dominate file size and memory usage. Pass `[]` to include
+            all columns, or an explicit sequence to exclude exactly those
+            columns. Use `scan_results_arrow()` field
+            accessors for per-row access to heavy columns.
+        rows: Row granularity. Specify "results" to yield a row for each scanner result
+            (potentially multiple per transcript); Specify "transcript" to yield a row
+            for each transcript (in which case multiple results will be packed
+            into the `value` field as a JSON list of `Result`).
+
+    Yields:
+        DataFrames of (up to expansion) `batch_size` result rows.
+    """
+    batches = scan_results_batches(
+        scan_location,
+        scanner,
+        batch_size=batch_size,
+        exclude_columns=exclude_columns,
+        rows=rows,
+    )
+    while True:
+        batch = await asyncio.to_thread(next, batches, None)
+        if batch is None:
+            return
+        yield batch
 
 
 def scan_results_db(
@@ -339,25 +466,93 @@ def _expand_events_in_df(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     mask = df["input_data"].notna()
 
-    for idx in df.index[mask]:
-        input_json = str(df.at[idx, "input"])
-        input_data_json = str(df.at[idx, "input_data"])
-        input_type = str(df.at[idx, "input_type"])
+    new_input = df["input"].astype(object).to_list()
 
-        if input_type == "transcript":
-            transcript = json.loads(input_json)
-            events_json = json.dumps(transcript.get("events", []))
-            expanded = expand_events(events_json, input_data_json)
-            transcript["events"] = [e.model_dump() for e in expanded]
-            df.at[idx, "input"] = json.dumps(transcript)
-        elif input_type == "events":
-            expanded = expand_events(input_json, input_data_json)
-            df.at[idx, "input"] = json.dumps([e.model_dump() for e in expanded])
+    for pos in mask.to_numpy().nonzero()[0]:
+        input_json = str(new_input[pos])
+        input_data_json = str(df["input_data"].iloc[pos])
+        input_type = str(df["input_type"].iloc[pos])
 
+        # One row the installed inspect_ai cannot validate (an event kind
+        # newer than this environment, say) must not make the whole file
+        # unreadable. The trade: `input_data` is dropped from the frame below,
+        # so this row keeps its pool refs with nothing left to resolve them
+        # against -- a degraded row rather than no rows at all.
+        try:
+            attachments = _input_data_attachments(input_data_json)
+
+            if input_type == "transcript":
+                transcript = json.loads(input_json)
+                events_json = json.dumps(transcript.get("events", []))
+                expanded = expand_events(events_json, input_data_json)
+                transcript["events"] = [e.model_dump() for e in expanded]
+                new_input[pos] = json.dumps(
+                    _resolve_attachment_refs(transcript, attachments)
+                )
+            elif input_type == "events":
+                expanded = expand_events(input_json, input_data_json)
+                new_input[pos] = json.dumps(
+                    _resolve_attachment_refs(
+                        [e.model_dump() for e in expanded], attachments
+                    )
+                )
+        except Exception as ex:
+            logger.warning(
+                "Unable to expand events for input row %d (%s); "
+                "returning it in condensed form: %s",
+                pos,
+                input_type,
+                ex,
+            )
+
+    df["input"] = pd.Series(new_input, index=df.index, dtype=df["input"].dtype)
     return df.drop(columns=["input_data"])
 
 
-def _expand_resultset_rows(df: pd.DataFrame) -> pd.DataFrame:
+def _input_data_attachments(input_data_json: str) -> dict[str, str]:
+    """The `attachments` lookup table carried inside an `input_data` value.
+
+    The pooled-passthrough record path leaves `attachment://<hash>` refs in
+    `input` and ships their contents here. `expand_events` reads only
+    `messages`/`calls`, so the refs have to be resolved separately or every
+    value inspect_ai chose to externalize (any text over 100 chars) reaches
+    the caller as a dangling hash.
+    """
+    data = json.loads(input_data_json)
+    attachments = data.get("attachments") if isinstance(data, dict) else None
+    if not isinstance(attachments, dict):
+        return {}
+    return {k: v for k, v in attachments.items() if isinstance(v, str)}
+
+
+def _resolve_attachment_refs(value: Any, attachments: dict[str, str]) -> Any:
+    """Recursively replace `attachment://<id>` values with their content.
+
+    A ref is the whole string or it is not a ref, as on both load paths:
+    `create_attachment` replaces the entire field and inspect_ai reads refs
+    back with `startswith`. Unknown ids are left as-is.
+
+    Walks the whole value, metadata included, where the materialized loader
+    resolves only messages and events. Deliberate: `condense_sample` writes
+    refs nowhere else, and an unknown id is left alone, so the wider walk can
+    only differ on a hand-written ref that names a real attachment.
+    """
+    if not attachments:
+        return value
+    if isinstance(value, str):
+        if len(value) != ATTACHMENT_REF_LEN or not value.startswith(ATTACHMENT_PREFIX):
+            return value
+        return attachments.get(value[ATTACHMENT_PREFIX_LEN:], value)
+    if isinstance(value, dict):
+        return {k: _resolve_attachment_refs(v, attachments) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_resolve_attachment_refs(v, attachments) for v in value]
+    return value
+
+
+def _expand_resultset_rows(
+    df: pd.DataFrame, *, value_types_uniform: bool | None = None
+) -> pd.DataFrame:
     """
     Expand rows where value_type == "resultset" into multiple rows.
 
@@ -370,6 +565,11 @@ def _expand_resultset_rows(df: pd.DataFrame) -> pd.DataFrame:
 
     Args:
         df: DataFrame potentially containing resultset rows
+        value_types_uniform: Whether the expanded result value types are
+            uniform. Streaming callers supply this as a file-level decision
+            (a batch is a subset of the file, so deciding per batch could
+            cast where the whole-file path would not). None (the default)
+            decides from this DataFrame.
 
     Returns:
         DataFrame with resultset rows expanded
@@ -391,9 +591,17 @@ def _expand_resultset_rows(df: pd.DataFrame) -> pd.DataFrame:
     # validation is scoped per resultset row)
     resultset_rows[_RESULTSET_INDEX] = range(len(resultset_rows))
 
-    # Parse JSON strings in value column to lists
-    resultset_rows["value"] = resultset_rows["value"].apply(
-        lambda x: json.loads(x) if isinstance(x, str) and x else []
+    # Parse JSON strings in value column to lists. Keep the column object
+    # dtype: pandas 3.1 infers an Arrow list type from the parsed lists, and
+    # exploding an Arrow list<null> column (every resultset empty) raises
+    # ArrowNotImplementedError.
+    resultset_rows["value"] = pd.Series(
+        [
+            json.loads(x) if isinstance(x, str) and x else []
+            for x in resultset_rows["value"]
+        ],
+        index=resultset_rows.index,
+        dtype=object,
     )
 
     # Explode the value column to create one row per Result
@@ -416,27 +624,21 @@ def _expand_resultset_rows(df: pd.DataFrame) -> pd.DataFrame:
     # Use max_level=1 to prevent deep flattening of nested structures within value
     result_fields = pd.json_normalize(expanded["value"].tolist(), max_level=1)
 
-    # Handle case where value field is an object/dict that got flattened
+    # Handle case where value field is an object/dict that got flattened.
     # Even with max_level=1, pd.json_normalize flattens first-level dicts,
-    # creating columns like value.confidence, value.message_numbers
-    # We need to reconstruct the value column from these flattened columns
+    # creating columns like value.confidence, value.message_numbers. Take the
+    # value column straight from the parsed Result dicts instead: normalize
+    # only reliably produces a plain "value" column when no result in the
+    # frame is dict-valued, and when results mix dict and scalar values it
+    # leaves the dict rows' "value" as NaN (their contents stranded in the
+    # flattened columns), which would otherwise be inferred as "number".
     value_cols = [col for col in result_fields.columns if col.startswith("value.")]
-    if value_cols and "value" not in result_fields.columns:
-        # Reconstruct value column as a dict from the flattened columns
-        def reconstruct_value(row: pd.Series) -> dict[str, Any]:
-            """Reconstruct the value dict from flattened value.* columns."""
-            value_dict = {}
-            for col in value_cols:
-                # Remove 'value.' prefix to get the field name
-                field_name = col.replace("value.", "")
-                val = row[col]
-                # Only include non-NA values (handles mixed schemas)
-                if not (isinstance(val, float) and pd.isna(val)):
-                    value_dict[field_name] = val
-            return value_dict
-
-        result_fields["value"] = result_fields.apply(reconstruct_value, axis=1)
-        # Drop the flattened columns now that we've reconstructed value
+    if value_cols:
+        result_fields["value"] = [
+            result.get("value") if isinstance(result, dict) else None
+            for result in expanded["value"]
+        ]
+        # Drop the flattened columns now that we've restored value
         result_fields = result_fields.drop(columns=value_cols)
 
     # Drop the old result-related columns from expanded dataframe
@@ -533,8 +735,11 @@ def _expand_resultset_rows(df: pd.DataFrame) -> pd.DataFrame:
         expanded["message_references"] = "[]"
         expanded["event_references"] = "[]"
 
-    # Apply type casting to the value column based on value_type
-    expanded = _cast_value_column(expanded)
+    # Apply type casting to the value column based on value_type (skipped
+    # when a file-level decision says types are mixed overall; when uniform,
+    # this frame is a uniform subset so the cast is identical)
+    if value_types_uniform is not False:
+        expanded = _cast_value_column(expanded)
 
     # NULL out scan execution fields to avoid incorrect aggregation
     # (these represent the scan execution, not individual results)

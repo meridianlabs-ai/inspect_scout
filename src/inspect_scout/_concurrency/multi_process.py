@@ -48,11 +48,13 @@ from ._mp_common import (
     SemaphoreRequest,
     ShutdownSentinel,
     WorkerComplete,
+    WorkerError,
     WorkerReady,
     get_log_level,
     get_plugin_directory,
     run_sync_on_thread,
 )
+from ._mp_error import WorkerProcessError
 from ._mp_logging import find_inspect_log_handler
 from ._mp_registry import ParentSemaphoreRegistry
 from ._mp_shutdown import shutdown_subprocesses
@@ -61,8 +63,8 @@ from .common import (
     ParseFunctionResult,
     ParseJob,
     ReaderCMFactory,
+    ScanFunction,
     ScanMetrics,
-    ScannerJob,
     sum_metrics,
 )
 
@@ -76,6 +78,13 @@ DEFAULT_MAX_PROCESS = 4
 # Provides backpressure to prevent buffering hundreds of thousands of ParseJobs
 # when parse_jobs iterator is very large. Producer will block when queue is full.
 PARSE_JOB_PREFETCH_SIZE = 50
+
+# Maximum number of items buffered in the upstream (results) queue.
+# Provides backpressure when workers produce results faster than the main
+# process can record them: each ResultItem embeds the scanned transcript(s),
+# so an unbounded queue can grow to many GB over a large scan. Workers block
+# (in a worker thread, not the event loop) when the queue is full.
+UPSTREAM_QUEUE_MAXSIZE = 100
 
 # Sentinel value to signal collectors to shut down during Ctrl-C.
 #
@@ -128,6 +137,8 @@ def multi_process_strategy(
         max_processes = min(
             DEFAULT_MAX_PROCESS, multiprocessing.cpu_count(), total_scans
         )
+    # a process with no worker task never parses, so it could not finish
+    max_processes = min(max_processes, task_count)
 
     async def the_func(
         *,
@@ -138,7 +149,7 @@ def multi_process_strategy(
         parse_function: Callable[
             [ParseJob, TranscriptsReader], Awaitable[ParseFunctionResult]
         ],
-        scan_function: Callable[[ScannerJob], Awaitable[list[ResultReport]]],
+        scan_function: ScanFunction,
         update_metrics: Callable[[ScanMetrics], None] | None = None,
         reader_cm_factory: ReaderCMFactory,
     ) -> None:
@@ -187,7 +198,7 @@ def multi_process_strategy(
                 diagnostics=diagnostics,
                 overall_start_time=time.time(),
                 parse_job_queue=spawn_ctx.Queue(maxsize=PARSE_JOB_PREFETCH_SIZE),
-                upstream_queue=spawn_ctx.Queue(),
+                upstream_queue=spawn_ctx.Queue(maxsize=UPSTREAM_QUEUE_MAXSIZE),
                 shutdown_condition=manager.Condition(),
                 workers_ready_event=manager.Event(),
                 semaphore_registry=parent_registry.sync_manager_dict,
@@ -214,7 +225,9 @@ def multi_process_strategy(
             # ParseJob queue is bounded to prevent memory explosion when parse_jobs
             # iterator contains a huge number of items. Producer blocks when queue
             # is full, providing lazy consumption.
-            # Upstream queue is unbounded and multiplexes both results and metrics.
+            # Upstream queue multiplexes results, metrics, logging, and semaphore
+            # requests. It is bounded so result backlog can't grow without limit
+            # when the collector records slower than workers scan.
             parse_job_queue = ipc_ctx.parse_job_queue
             upstream_queue = ipc_ctx.upstream_queue
 
@@ -309,8 +322,8 @@ def multi_process_strategy(
                                 f"Worker finished ({workers_finished}/{max_processes})",
                             )
 
-                        case Exception():
-                            raise item
+                        case WorkerError():
+                            raise WorkerProcessError(item)
 
                 print_diagnostics("MP Collector", "Finished collecting all items")
 

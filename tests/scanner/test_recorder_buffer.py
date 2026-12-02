@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import io
 import json
 import tempfile
 from pathlib import Path
@@ -14,6 +13,7 @@ from inspect_scout._recorder.buffer import RecorderBuffer, scanner_table
 from inspect_scout._scanner.result import Reference, Result, ResultReport
 from inspect_scout._scanspec import ScannerSpec, ScanSpec
 from inspect_scout._transcript.types import TranscriptInfo
+from inspect_scout._util.constants import TRANSCRIPT_METADATA_MAX_CHARS
 
 
 @pytest.fixture
@@ -140,6 +140,7 @@ async def test_sanitize_table_names(
     recorder_buffer: RecorderBuffer,
     sample_transcript: TranscriptInfo,
     sample_results: list[ResultReport],
+    tmp_path: Path,
 ) -> None:
     """Test that table names with special characters are sanitized."""
     scanner_name = "test-scanner.with:special/chars"
@@ -148,13 +149,16 @@ async def test_sanitize_table_names(
     await recorder_buffer.record(sample_transcript, scanner_name, sample_results, None)
 
     # Should still be able to retrieve
-    scanner_table(recorder_buffer._buffer_dir, scanner_name)
+    scanner_table(
+        recorder_buffer._buffer_dir, scanner_name, str(tmp_path / "out.parquet")
+    )
 
 
 @pytest.mark.asyncio
 async def test_scanner_table_casts_mixed_transcript_score_to_string(
     recorder_buffer: RecorderBuffer,
     sample_results: list[ResultReport],
+    tmp_path: Path,
 ) -> None:
     scanner_name = "test_scanner"
     await recorder_buffer.record(
@@ -182,11 +186,43 @@ async def test_scanner_table_casts_mixed_transcript_score_to_string(
         None,
     )
 
-    parquet_bytes = scanner_table(recorder_buffer._buffer_dir, scanner_name)
-    assert parquet_bytes is not None
+    out_path = tmp_path / "out.parquet"
+    wrote = scanner_table(recorder_buffer._buffer_dir, scanner_name, str(out_path))
+    assert wrote
 
-    table = pq.read_table(io.BytesIO(parquet_bytes))
+    table = pq.read_table(out_path)
     assert table.schema.field("transcript_score").type == pa.string()
+
+
+@pytest.mark.asyncio
+async def test_scanner_table_records_transcript_score_explanation(
+    recorder_buffer: RecorderBuffer,
+    sample_results: list[ResultReport],
+    tmp_path: Path,
+) -> None:
+    scanner_name = "test_scanner"
+    explanation = "graded C because the tests failed"
+    await recorder_buffer.record(
+        TranscriptInfo(
+            transcript_id="explained",
+            source_type="test",
+            source_id="source-1",
+            source_uri="/path/to/source-1.log",
+            score="C",
+            score_explanation=explanation,
+        ),
+        scanner_name,
+        sample_results,
+        None,
+    )
+
+    out_path = tmp_path / "out.parquet"
+    assert scanner_table(recorder_buffer._buffer_dir, scanner_name, str(out_path))
+
+    table = pq.read_table(out_path)
+    assert set(table.column("transcript_score_explanation").to_pylist()) == {
+        explanation
+    }
 
 
 def test_buffer_dir_respects_env_var(
@@ -232,29 +268,91 @@ async def test_scanner_table_dedupes_extra_inputs_against_buffer(
 
     # snapshot the buffer's compacted output and use it as extra_inputs
     # — this mirrors what `_compact_with_prior` passes into `sync`.
-    first = scanner_table(recorder_buffer._buffer_dir, scanner_name)
-    assert first is not None
     prior_path = tmp_path / "prior.parquet"
-    prior_path.write_bytes(first)
+    assert scanner_table(recorder_buffer._buffer_dir, scanner_name, str(prior_path))
 
     # second compaction with the prior as extra_inputs. Without dedup
     # the output would have each tid's rows twice.
-    second = scanner_table(
+    second_path = tmp_path / "second.parquet"
+    assert scanner_table(
         recorder_buffer._buffer_dir,
         scanner_name,
+        str(second_path),
         extra_inputs=[UPath(prior_path)],
     )
-    assert second is not None
 
     # load and check: same row count as the original (no doubling),
     # same set of transcript_ids
-    first_tbl = pq.read_table(io.BytesIO(first))
-    second_tbl = pq.read_table(io.BytesIO(second))
+    first_tbl = pq.read_table(prior_path)
+    second_tbl = pq.read_table(second_path)
     assert second_tbl.num_rows == first_tbl.num_rows, (
         f"extra_inputs duplicated buffer rows: {second_tbl.num_rows} "
         f"vs expected {first_tbl.num_rows}"
     )
     assert set(second_tbl.column("transcript_id").to_pylist()) == {"tid-A", "tid-B"}
+
+
+@pytest.mark.asyncio
+async def test_scanner_table_keeps_columns_only_some_inputs_carry(
+    recorder_buffer: RecorderBuffer,
+    sample_results: list[ResultReport],
+    tmp_path: Path,
+) -> None:
+    """A column any input carries survives, even when the first file lacks it.
+
+    `extra_inputs` are read after the buffer's files, which pins the failing order.
+    """
+    from upath import UPath
+
+    scanner_name = "test_scanner"
+    explanation = "graded C because the tests failed"
+    scanner_dir = recorder_buffer._buffer_dir / f"scanner={scanner_name}"
+
+    await recorder_buffer.record(
+        TranscriptInfo(
+            transcript_id="new",
+            source_type="test",
+            source_id="src-new",
+            source_uri="/path/new.log",
+            score_explanation=explanation,
+        ),
+        scanner_name,
+        sample_results,
+        None,
+    )
+    prior_path = tmp_path / "prior.parquet"
+    assert scanner_table(recorder_buffer._buffer_dir, scanner_name, str(prior_path))
+    (scanner_dir / "new.parquet").unlink()
+
+    await recorder_buffer.record(
+        TranscriptInfo(
+            transcript_id="old",
+            source_type="test",
+            source_id="src-old",
+            source_uri="/path/old.log",
+        ),
+        scanner_name,
+        sample_results,
+        None,
+    )
+    old_file = str(scanner_dir / "old.parquet")
+    pq.write_table(
+        pq.read_table(old_file).drop_columns(["transcript_score_explanation"]),
+        old_file,
+    )
+
+    out_path = tmp_path / "out.parquet"
+    assert scanner_table(
+        recorder_buffer._buffer_dir,
+        scanner_name,
+        str(out_path),
+        extra_inputs=[UPath(prior_path)],
+    )
+    table = pq.read_table(out_path)
+    assert set(table.column("transcript_score_explanation").to_pylist()) == {
+        explanation,
+        None,
+    }
 
 
 @pytest.mark.asyncio
@@ -287,10 +385,8 @@ async def test_scanner_table_keeps_extra_inputs_for_transcripts_not_in_buffer(
         sample_results,
         None,
     )
-    prior_bytes = scanner_table(recorder_buffer._buffer_dir, scanner_name)
-    assert prior_bytes is not None
     prior_path = tmp_path / "prior.parquet"
-    prior_path.write_bytes(prior_bytes)
+    assert scanner_table(recorder_buffer._buffer_dir, scanner_name, str(prior_path))
 
     # clear the buffer file for tid-old and write tid-new
     sdir = recorder_buffer._buffer_dir / f"scanner={scanner_name}"
@@ -308,15 +404,104 @@ async def test_scanner_table_keeps_extra_inputs_for_transcripts_not_in_buffer(
         None,
     )
 
-    out = scanner_table(
+    out_path = tmp_path / "out.parquet"
+    assert scanner_table(
         recorder_buffer._buffer_dir,
         scanner_name,
+        str(out_path),
         extra_inputs=[UPath(prior_path)],
     )
-    assert out is not None
-    tbl = pq.read_table(io.BytesIO(out))
+    tbl = pq.read_table(out_path)
     # both transcripts present: tid-new from buffer, tid-old from extras
     assert set(tbl.column("transcript_id").to_pylist()) == {"tid-old", "tid-new"}
+
+
+def _success_by_tid(table: pa.Table) -> dict[str, bool | None]:
+    tids = table.column("transcript_id").to_pylist()
+    values = table.column("transcript_success").to_pylist()
+    return {str(tid): value for tid, value in zip(tids, values, strict=True)}
+
+
+# under any fixed file listing order, rotating the no-success transcript
+# across the three ids lists it first in exactly one case
+@pytest.mark.parametrize("unscored_tid", ["tid-0", "tid-1", "tid-2"])
+@pytest.mark.asyncio
+async def test_scanner_table_keeps_transcript_success_boolean(
+    recorder_buffer: RecorderBuffer,
+    sample_results: list[ResultReport],
+    tmp_path: Path,
+    unscored_tid: str,
+) -> None:
+    scored_tids = [t for t in ("tid-0", "tid-1", "tid-2") if t != unscored_tid]
+    success_by_tid: dict[str, bool | None] = {
+        unscored_tid: None,
+        scored_tids[0]: True,
+        scored_tids[1]: False,
+    }
+    for tid, success in success_by_tid.items():
+        await recorder_buffer.record(
+            TranscriptInfo(transcript_id=tid, success=success),
+            "test_scanner",
+            sample_results,
+            None,
+        )
+
+    out_path = tmp_path / "out.parquet"
+    assert scanner_table(recorder_buffer._buffer_dir, "test_scanner", str(out_path))
+
+    table = pq.read_table(out_path)
+    assert table.schema.field("transcript_success").type == pa.bool_()
+    assert _success_by_tid(table) == success_by_tid
+
+
+@pytest.mark.asyncio
+async def test_scanner_table_restores_boolean_transcript_success_from_text(
+    recorder_buffer: RecorderBuffer,
+    sample_results: list[ResultReport],
+    tmp_path: Path,
+) -> None:
+    """A prior compacted output holding `transcript_success` as text is re-typed."""
+    from upath import UPath
+
+    scanner_name = "test_scanner"
+    await recorder_buffer.record(
+        TranscriptInfo(transcript_id="tid-old", success=False),
+        scanner_name,
+        sample_results,
+        None,
+    )
+    compacted_path = tmp_path / "compacted.parquet"
+    assert scanner_table(recorder_buffer._buffer_dir, scanner_name, str(compacted_path))
+
+    # rewrite the prior output as earlier versions could compact it
+    compacted = pq.read_table(compacted_path)
+    index = compacted.schema.get_field_index("transcript_success")
+    compacted = compacted.set_column(
+        index,
+        "transcript_success",
+        compacted.column("transcript_success").cast(pa.string()),
+    )
+    prior_path = tmp_path / "prior.parquet"
+    pq.write_table(compacted, prior_path)
+
+    sdir = recorder_buffer._buffer_dir / f"scanner={scanner_name}"
+    for f in sdir.glob("*.parquet"):
+        f.unlink()
+    await recorder_buffer.record(
+        TranscriptInfo(transcript_id="tid-new"), scanner_name, sample_results, None
+    )
+
+    out_path = tmp_path / "out.parquet"
+    assert scanner_table(
+        recorder_buffer._buffer_dir,
+        scanner_name,
+        str(out_path),
+        extra_inputs=[UPath(prior_path)],
+    )
+
+    table = pq.read_table(out_path)
+    assert table.schema.field("transcript_success").type == pa.bool_()
+    assert _success_by_tid(table) == {"tid-old": False, "tid-new": None}
 
 
 def test_buffer_dir_expands_tilde(
@@ -371,3 +556,184 @@ async def test_record_serializes_path_in_metadata_as_json(
         "eval_file_path": "/home/foo/eval.yaml",
         "nested": {"inner_path": "/home/foo/inner.yaml"},
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "transcript_ids",
+    [
+        # the all-null file sorts first, so it seeds the discovered schema
+        {None: "a-unset", False: "b-untrusted", True: "c-trusted"},
+        {None: "c-unset", False: "b-untrusted", True: "a-trusted"},
+    ],
+)
+async def test_compaction_keeps_transcript_trust_content_boolean(
+    recorder_buffer: RecorderBuffer,
+    sample_results: list[ResultReport],
+    tmp_path: Path,
+    transcript_ids: dict[bool | None, str],
+) -> None:
+    scanner_name = "test_scanner"
+    for trust, tid in transcript_ids.items():
+        await recorder_buffer.record(
+            TranscriptInfo(
+                transcript_id=tid,
+                source_type="test",
+                source_id=f"src-{tid}",
+                source_uri=f"/path/{tid}.log",
+                trust_content=trust,
+            ),
+            scanner_name,
+            sample_results,
+            None,
+        )
+
+    out_path = tmp_path / "out.parquet"
+    assert scanner_table(recorder_buffer._buffer_dir, scanner_name, str(out_path))
+
+    table = pq.read_table(str(out_path))
+    assert table.schema.field("transcript_trust_content").type == pa.bool_()
+    by_tid = dict(
+        zip(
+            table.column("transcript_id").to_pylist(),
+            table.column("transcript_trust_content").to_pylist(),
+            strict=True,
+        )
+    )
+    assert by_tid == {tid: trust for trust, tid in transcript_ids.items()}
+
+
+@pytest.mark.asyncio
+async def test_compaction_keeps_transcript_trust_content_from_older_buffer_files(
+    recorder_buffer: RecorderBuffer,
+    sample_results: list[ResultReport],
+    tmp_path: Path,
+) -> None:
+    """A buffer file without the column (an older Scout) can't drop it.
+
+    Buffer files are read before `extra_inputs`, so the older file reliably
+    seeds the discovered schema here.
+    """
+    from upath import UPath
+
+    scanner_name = "test_scanner"
+    await recorder_buffer.record(
+        TranscriptInfo(transcript_id="untrusted", trust_content=False),
+        scanner_name,
+        sample_results,
+        None,
+    )
+    prior_path = tmp_path / "prior.parquet"
+    assert scanner_table(recorder_buffer._buffer_dir, scanner_name, str(prior_path))
+
+    sdir = recorder_buffer._buffer_dir / f"scanner={scanner_name}"
+    for f in sdir.glob("*.parquet"):
+        f.unlink()
+    await recorder_buffer.record(
+        TranscriptInfo(transcript_id="old"), scanner_name, sample_results, None
+    )
+    old_file = sdir / "old.parquet"
+    pq.write_table(
+        pq.read_table(str(old_file)).drop_columns(["transcript_trust_content"]),
+        str(old_file),
+    )
+
+    out_path = tmp_path / "out.parquet"
+    assert scanner_table(
+        recorder_buffer._buffer_dir,
+        scanner_name,
+        str(out_path),
+        extra_inputs=[UPath(prior_path)],
+    )
+
+    table = pq.read_table(str(out_path))
+    assert table.schema.field("transcript_trust_content").type == pa.bool_()
+    by_tid = dict(
+        zip(
+            table.column("transcript_id").to_pylist(),
+            table.column("transcript_trust_content").to_pylist(),
+            strict=True,
+        )
+    )
+    assert by_tid == {"old": None, "untrusted": False}
+
+
+@pytest.mark.asyncio
+async def test_record_thins_oversized_transcript_metadata(
+    recorder_buffer: RecorderBuffer,
+    sample_results: list[ResultReport],
+) -> None:
+    scanner_name = "test_scanner"
+    transcript = TranscriptInfo(
+        transcript_id="big-metadata-1",
+        source_type="test",
+        source_id="src-1",
+        source_uri="/path/to/src.log",
+        metadata={
+            "model": "gpt-4",
+            "test_files": "x" * (TRANSCRIPT_METADATA_MAX_CHARS + 1),
+        },
+    )
+
+    await recorder_buffer.record(transcript, scanner_name, sample_results, None)
+
+    parquet_path = (
+        recorder_buffer._buffer_dir
+        / f"scanner={scanner_name}"
+        / "big-metadata-1.parquet"
+    )
+    table = pq.read_table(parquet_path.as_posix())
+    stored = json.loads(table.column("transcript_metadata")[0].as_py())
+    assert stored["model"] == "gpt-4"
+    assert len(stored["test_files"]) <= 1024
+
+
+@pytest.mark.asyncio
+async def test_thinned_metadata_keeps_unread_json_values_as_objects(
+    recorder_buffer: RecorderBuffer,
+    sample_results: list[ResultReport],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_scout._recorder import buffer as buffer_module
+    from inspect_scout._transcript.util import LazyJSONDict
+
+    monkeypatch.setattr(buffer_module, "TRANSCRIPT_METADATA_MAX_CHARS", 200)
+    scanner_name = "test_scanner"
+    # Escapes and whitespace make "label" and "spaced" longer than 1 KB as
+    # stored, but not as inspect's thin_metadata measures them.
+    metadata = LazyJSONDict(
+        {
+            "model": "gpt-4",
+            "config": '{"temperature": 0.7}',
+            "label": json.dumps({"label": "\u00e9" * 200}),
+            "spaced": json.dumps([1, 2], indent=1000),
+            "files": json.dumps(["x" * 20_000]),
+        },
+        json_keys=["config", "label", "spaced", "files"],
+    )
+    transcript = TranscriptInfo(
+        transcript_id="lazy-metadata-1",
+        source_type="test",
+        source_id="src-1",
+        source_uri="/path/to/src.log",
+    )
+    # As the transcript readers do: validation would turn it into a plain dict.
+    object.__setattr__(transcript, "metadata", metadata)
+
+    await recorder_buffer.record(transcript, scanner_name, sample_results, None)
+
+    parquet_path = (
+        recorder_buffer._buffer_dir
+        / f"scanner={scanner_name}"
+        / "lazy-metadata-1.parquet"
+    )
+    table = pq.read_table(parquet_path.as_posix())
+    stored = json.loads(table.column("transcript_metadata")[0].as_py())
+    assert stored == {
+        "model": "gpt-4",
+        "config": {"temperature": 0.7},
+        "label": {"label": "\u00e9" * 200},
+        "spaced": [1, 2],
+        "files": "Key removed from summary (> 1k)",
+    }
+    assert metadata.unread_json("files") is not None

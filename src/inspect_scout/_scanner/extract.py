@@ -1,9 +1,11 @@
 import json
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
 from functools import reduce
 from logging import getLogger
 from typing import (
+    Any,
     Awaitable,
     Callable,
     Generic,
@@ -19,6 +21,7 @@ from inspect_ai.model import (
     ChatMessageAssistant,
     ChatMessageTool,
     Content,
+    ContentData,
 )
 from inspect_ai.util import warn_once
 from typing_extensions import Unpack
@@ -31,6 +34,8 @@ from .util import _message_id
 logger = getLogger(__name__)
 
 T = TypeVar("T", Transcript, list[ChatMessage])
+
+MIN_NONCE_LENGTH = 8
 
 
 @dataclass(frozen=True)
@@ -67,6 +72,34 @@ class MessagesPreprocessor(MessageFormatOptions, Generic[T]):
     """Transform the list of messages."""
 
 
+def as_messages_preprocessor(value: object) -> MessagesPreprocessor[Any] | None:
+    """A scanner's `preprocessor` argument as a `MessagesPreprocessor`.
+
+    Scan jobs (YAML/JSON) and the viewer's Run Scan form pass the options as a
+    dict (e.g. ``{"exclude_system": true}``), which scanner params do not
+    convert.
+
+    Raises:
+        TypeError: If `value` is neither a `MessagesPreprocessor` nor a dict of
+            its boolean options.
+    """
+    if value is None or isinstance(value, MessagesPreprocessor):
+        return value
+    options = {f.name for f in fields(MessageFormatOptions)}
+    if not isinstance(value, Mapping):
+        raise TypeError(
+            "preprocessor must be a MessagesPreprocessor or a dict of its options "
+            f"{sorted(options)} (got {type(value).__name__})."
+        )
+    if unknown := set(value) - options:
+        raise TypeError(
+            f"Unknown preprocessor options {sorted(unknown)} (expected {sorted(options)})."
+        )
+    if not_bool := sorted(k for k, v in value.items() if not isinstance(v, bool)):
+        raise TypeError(f"preprocessor options must be booleans; invalid: {not_bool}")
+    return MessagesPreprocessor(**value)
+
+
 class DeprecatedArgs(TypedDict, total=False):
     as_json: bool
 
@@ -77,6 +110,7 @@ async def messages_as_str(
     *,
     preprocessor: MessagesPreprocessor[T] | None = None,
     format: Literal["text", "json"] = "text",
+    nonce: str | None = None,
     **deprecated: Unpack[DeprecatedArgs],
 ) -> str: ...
 
@@ -87,6 +121,7 @@ async def messages_as_str(
     *,
     preprocessor: MessagesPreprocessor[T] | None = None,
     format: Literal["list"],
+    nonce: str | None = None,
     **deprecated: Unpack[DeprecatedArgs],
 ) -> list[str]: ...
 
@@ -98,6 +133,7 @@ async def messages_as_str(
     preprocessor: MessagesPreprocessor[T] | None = None,
     include_ids: Literal[True],
     format: Literal["text", "json"] = "text",
+    nonce: str | None = None,
     **deprecated: Unpack[DeprecatedArgs],
 ) -> tuple[str, Callable[[str], list[Reference]]]: ...
 
@@ -109,6 +145,7 @@ async def messages_as_str(
     preprocessor: MessagesPreprocessor[T] | None = None,
     include_ids: Literal[True],
     format: Literal["list"],
+    nonce: str | None = None,
     **deprecated: Unpack[DeprecatedArgs],
 ) -> tuple[list[str], Callable[[str], list[Reference]]]: ...
 
@@ -119,6 +156,7 @@ async def messages_as_str(
     preprocessor: MessagesPreprocessor[T] | None = None,
     include_ids: Literal[True] | None = None,
     format: Literal["text", "json", "list"] = "text",
+    nonce: str | None = None,
     **deprecated: Unpack[DeprecatedArgs],
 ) -> str | list[str] | tuple[str | list[str], Callable[[str], list[Reference]]]:
     """Concatenate list of chat messages into a string.
@@ -132,13 +170,26 @@ async def messages_as_str(
        format: Output format. `"text"` (default) joins messages with newlines,
           `"json"` returns a JSON string, `"list"` returns individual
           formatted strings as a list.
+       nonce: If set, written on every marker in the output: message
+          headers (e.g. `USER (3f9a1c7e):`), `Tool Call`, `Tool Use` and
+          tool error lines, reasoning, prefill and compaction tags (e.g.
+          `<thinking 3f9a1c7e>`), placeholders for content that is not
+          text (e.g. `<image 3f9a1c7e />`), and the start and end lines of a tool call
+          argument that spans lines. A reader that knows the nonce can then
+          tell real markers from text in a message that imitates one. Must
+          be at least 8 characters, all ASCII letters and digits.
 
     Returns:
        If include_ids is None: Messages as `str` (text/json) or `list[str]` (list).
        If include_ids is True: Tuple of (formatted output, function that takes text
           and returns list of Reference objects for any [M1], [M2], etc. references
           found in the text).
+
+    Raises:
+       ValueError: If `nonce` is not at least 8 ASCII letters and digits.
     """
+    check_nonce(nonce)
+
     # handle deprecated as_json parameter
     if "as_json" in deprecated:
         warn_once(logger, "'as_json' is deprecated, please use 'format' instead")
@@ -157,7 +208,7 @@ async def messages_as_str(
         acc: tuple[list[dict[str, str]], dict[str, str]], message: ChatMessage
     ) -> tuple[list[dict[str, str]], dict[str, str]]:
         items, id_map = acc
-        if (content := message_as_str(message, preprocessor)) is not None:
+        if (content := message_as_str(message, preprocessor, nonce=nonce)) is not None:
             item: dict[str, str] = {
                 "role": _role_label(message, upper_fallback=False),
                 "content": content,
@@ -201,6 +252,8 @@ LabelForId: TypeAlias = Callable[[str], str | None]
 @overload
 def message_numbering(
     preprocessor: MessagesPreprocessor[list[ChatMessage]] | None = None,
+    *,
+    nonce: str | None = None,
 ) -> tuple[MessagesAsStr, ExtractReferences]: ...
 
 
@@ -209,6 +262,7 @@ def message_numbering(
     preprocessor: MessagesPreprocessor[list[ChatMessage]] | None = None,
     *,
     label_for_id: Literal[True],
+    nonce: str | None = None,
 ) -> tuple[MessagesAsStr, ExtractReferences, LabelForId]: ...
 
 
@@ -216,6 +270,7 @@ def message_numbering(
     preprocessor: MessagesPreprocessor[list[ChatMessage]] | None = None,
     *,
     label_for_id: bool = False,
+    nonce: str | None = None,
 ) -> (
     tuple[MessagesAsStr, ExtractReferences]
     | tuple[MessagesAsStr, ExtractReferences, LabelForId]
@@ -235,13 +290,26 @@ def message_numbering(
             system messages when no preprocessor is provided.
         label_for_id: When True, return a third function that maps real
             message IDs to their assigned labels (e.g. ``"M3"``).
+        nonce: If set, written on every marker in the output: message
+            headers (e.g. ``[M2] USER (3f9a1c7e):``), ``Tool Call``, ``Tool Use`` and
+            tool error lines, reasoning, prefill and compaction tags (e.g.
+            ``<thinking 3f9a1c7e>``), placeholders for content that is not
+            text (e.g. ``<image 3f9a1c7e />``), and the start and end lines of a tool call
+            argument that spans lines. A reader that knows the nonce can then
+            tell real markers from text in a message that imitates one. Must
+            be at least 8 characters, all ASCII letters and digits.
 
     Returns:
         Tuple of:
             - messages_as_str: takes list[ChatMessage], returns formatted string with globally unique [M1], [M2], etc. prefixes.
             - extract_refs: takes text, returns list of Reference objects for any [M1], [M2], etc. references found across all prior calls.
             - label_for_id (when requested): takes a real message ID, returns its label (e.g. ``"M3"``) or None if not yet seen.
+
+    Raises:
+        ValueError: If `nonce` is not at least 8 ASCII letters and digits.
     """
+    check_nonce(nonce)
+
     counter = [0]
     id_map: dict[str, str] = {}
     reverse_map: dict[str, str] = {}
@@ -252,7 +320,7 @@ def message_numbering(
 
         items: list[str] = []
         for message in messages:
-            content = message_as_str(message, preprocessor)
+            content = message_as_str(message, preprocessor, nonce=nonce)
             if content is not None:
                 counter[0] += 1
                 ordinal = f"M{counter[0]}"
@@ -278,6 +346,8 @@ def message_numbering(
 def message_as_str(
     message: ChatMessage,
     preprocessor: MessageFormatOptions | None = None,
+    *,
+    nonce: str | None = None,
 ) -> str | None:
     """Convert a ChatMessage to a formatted string representation.
 
@@ -289,21 +359,37 @@ def message_as_str(
     Args:
         message: The `ChatMessage` to convert.
         preprocessor: Content filter for messages. Defaults to removing system messages.
+        nonce: If set, written on every marker in the output: message
+            headers (e.g. ``USER (3f9a1c7e):``), ``Tool Call``, ``Tool Use`` and
+            tool error lines, reasoning, prefill and compaction tags (e.g.
+            ``<thinking 3f9a1c7e>``), placeholders for content that is not
+            text (e.g. ``<image 3f9a1c7e />``), and the start and end lines of a tool call
+            argument that spans lines. A reader that knows the nonce can then
+            tell real markers from text in a message that imitates one. Must
+            be at least 8 characters, all ASCII letters and digits.
 
     Returns:
         A formatted string with the message role and content, or None if the message
         should be excluded based on the provided flags.
+
+    Raises:
+        ValueError: If `nonce` is not at least 8 ASCII letters and digits.
     """
+    check_nonce(nonce)
     preprocessor = preprocessor or MessageFormatOptions()
 
     if preprocessor.exclude_system and message.role == "system":
         return None
 
     content = _better_content_text(
-        message.content, preprocessor.exclude_tool_usage, preprocessor.exclude_reasoning
+        message.content,
+        preprocessor.exclude_tool_usage,
+        preprocessor.exclude_reasoning,
+        nonce,
     )
 
-    role_label = _role_label(message, upper_fallback=True)
+    mark = _marker_nonce(nonce)
+    role_label = _role_label(message, upper_fallback=True) + mark
 
     if (
         not preprocessor.exclude_tool_usage
@@ -317,17 +403,21 @@ def message_as_str(
             args = tool.arguments
 
             if isinstance(args, dict):
-                args_text = "\n".join(f"{k}: {v}" for k, v in args.items())
-                entry += f"\nTool Call: {func_name}\nArguments:\n{args_text}\n"
+                args_text = "\n".join(
+                    _argument_str(k, v, nonce) for k, v in args.items()
+                )
+                entry += f"\nTool Call{mark}: {func_name}\nArguments:\n{args_text}\n"
             else:
-                entry += f"\nTool Call: {func_name}\nArguments: {args}\n"
+                entry += f"\nTool Call{mark}: {func_name}\nArguments: {args}\n"
 
     elif isinstance(message, ChatMessageTool):
         if preprocessor.exclude_tool_usage:
             return None
         func_name = message.function or "unknown"
+        # with a nonce, repr() keeps a line break in the name off the nonce line
+        quoted_name = repr(func_name) if nonce is not None else f"'{func_name}'"
         error_part = (
-            f"\n\nError in tool call '{func_name}':\n{message.error.message}\n"
+            f"\n\nError in tool call {quoted_name}{mark}:\n{message.error.message}\n"
             if message.error
             else ""
         )
@@ -341,9 +431,46 @@ def message_as_str(
         and message.metadata
         and message.metadata.get("prefill")
     ):
-        entry = f"<prefill>\n{entry}</prefill>"
+        tag = _tag_nonce(nonce)
+        entry = f"<prefill{tag}>\n{entry}</prefill{tag}>"
 
     return entry
+
+
+def check_nonce(nonce: str | None) -> None:
+    """Raise `ValueError` if `nonce` is set and is not `MIN_NONCE_LENGTH` or more ASCII letters and digits."""
+    if nonce is not None and not (
+        len(nonce) >= MIN_NONCE_LENGTH and nonce.isascii() and nonce.isalnum()
+    ):
+        raise ValueError(
+            f"nonce must be at least {MIN_NONCE_LENGTH} characters, all ASCII "
+            f"letters and digits, got {nonce!r}"
+        )
+
+
+def _marker_nonce(nonce: str | None) -> str:
+    """The nonce as written on a marker line (e.g. `USER (3f9a1c7e):`), or `""`."""
+    return f" ({nonce})" if nonce is not None else ""
+
+
+def _tag_nonce(nonce: str | None) -> str:
+    """The nonce as written inside a tag (e.g. `<thinking 3f9a1c7e>`), or `""`."""
+    return f" {nonce}" if nonce is not None else ""
+
+
+def _argument_str(key: str, value: object, nonce: str | None) -> str:
+    """One tool call argument as `key: value`.
+
+    With a nonce, an argument that spans lines goes between `[BEGIN 'key' (nonce)]`
+    and `[END 'key' (nonce)]` lines, so its lines cannot pass for other
+    arguments or tool calls. The key is written with `repr()` so that a key
+    with a line break cannot start a line that ends in the nonce.
+    """
+    text = str(value)
+    line = f"{key}: {text}"
+    if nonce is None or line.splitlines() == [line]:
+        return line
+    return f"[BEGIN {key!r} ({nonce})]\n{text}\n[END {key!r} ({nonce})]"
 
 
 def _role_label(message: ChatMessage, *, upper_fallback: bool) -> str:
@@ -362,9 +489,39 @@ def _role_label(message: ChatMessage, *, upper_fallback: bool) -> str:
     return message.role.upper() if upper_fallback else message.role
 
 
+def _provider_compaction_text(content: Content, nonce: str | None) -> str | None:
+    """A model provider's compaction of earlier messages as text, or None for other content.
+
+    Inspect keeps a provider's compaction as data content holding `compaction_metadata`. Anthropic's (`"anthropic_compact"`) holds a readable summary, which renders between `<compaction_summary>` tags. OpenAI's (`"openai_compact"`) is encrypted, as is any other kind as far as Scout knows: with a nonce it renders as `<compaction_unreadable 3f9a1c7e />`, and without one it is left to render as data.
+    """
+    if not isinstance(content, ContentData):
+        return None
+    metadata = content.data.get("compaction_metadata")
+    if not isinstance(metadata, dict):
+        return None
+    tag = _tag_nonce(nonce)
+    summary = metadata.get("content")
+    if metadata.get("type") == "anthropic_compact" and isinstance(summary, str):
+        close_break = "\n" if nonce is not None else ""
+        return (
+            f"<compaction_summary{tag}>{summary}{close_break}</compaction_summary{tag}>"
+        )
+    return None if nonce is None else f"<compaction_unreadable{tag} />"
+
+
 def _text_from_content(
-    content: Content, exclude_tool_usage: bool, exclude_reasoning: bool
+    content: Content,
+    exclude_tool_usage: bool,
+    exclude_reasoning: bool,
+    nonce: str | None,
 ) -> str | None:
+    if (compaction := _provider_compaction_text(content, nonce)) is not None:
+        return compaction
+    tag = _tag_nonce(nonce)
+    mark = _marker_nonce(nonce)
+    # with a nonce, a closing tag starts its own line, so reasoning text that
+    # ends in a partial line cannot precede the nonce on that line
+    close_break = "\n" if nonce is not None else ""
     match content.type:
         case "text":
             return content.text
@@ -373,11 +530,13 @@ def _text_from_content(
                 return None
             if content.redacted:
                 if content.summary:
-                    return f"\n<thinking_summary>{content.summary}</thinking_summary>"
+                    return f"\n<thinking_summary{tag}>{content.summary}{close_break}</thinking_summary{tag}>"
                 else:
-                    return "\n<thinking_redacted/>"
+                    return f"\n<thinking_redacted{tag}/>"
             elif content.reasoning:
-                return f"\n<thinking>{content.reasoning}</thinking>"
+                return (
+                    f"\n<thinking{tag}>{content.reasoning}{close_break}</thinking{tag}>"
+                )
             else:
                 return None
 
@@ -385,16 +544,21 @@ def _text_from_content(
             return (
                 None
                 if exclude_tool_usage
-                else f"\nTool Use: {content.name}({content.arguments}) -> {content.result} {content.error if content.error else ''}"
+                else f"\nTool Use{mark}: {content.name}({content.arguments}) -> {content.result} {content.error if content.error else ''}"
             )
         case "image" | "audio" | "video" | "data" | "document":
-            return f"<{content.type} />"
+            return f"<{content.type}{tag} />"
+        case _:
+            # a content type this version does not know, such as one from a
+            # newer inspect_ai: name it rather than drop it
+            return f"<{content.type}{tag} />"
 
 
 def _better_content_text(
     content: str | list[Content],
     exclude_tool_usage: bool,
     exclude_reasoning: bool,
+    nonce: str | None,
 ) -> str:
     if isinstance(content, str):
         return content
@@ -402,7 +566,11 @@ def _better_content_text(
         all_text = [
             text
             for c in content
-            if (text := _text_from_content(c, exclude_tool_usage, exclude_reasoning))
+            if (
+                text := _text_from_content(
+                    c, exclude_tool_usage, exclude_reasoning, nonce
+                )
+            )
             is not None
         ]
         return "\n".join(all_text)

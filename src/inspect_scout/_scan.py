@@ -2,9 +2,20 @@ import json
 import os
 import traceback
 from contextlib import asynccontextmanager
+from functools import partial
 from logging import getLogger
 from pathlib import Path
-from typing import Any, AsyncIterator, Mapping, Sequence, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Mapping,
+    Sequence,
+    cast,
+)
 
 import anyio
 import yaml
@@ -20,8 +31,14 @@ from inspect_ai._util.json import jsonable_python
 from inspect_ai._util.path import pretty_path
 from inspect_ai._util.platform import platform_init as init_platform
 from inspect_ai._util.rich import clean_control_characters
+from inspect_ai.model import ModelUsage
 from inspect_ai.model._generate_config import GenerateConfig
-from inspect_ai.model._model import Model, init_model_usage, model_usage, resolve_models
+from inspect_ai.model._model import (
+    Model,
+    ModelRoles,
+    init_model_usage,
+    resolve_models,
+)
 from inspect_ai.model._model_config import (
     model_config_to_model,
     model_roles_config_to_model_roles,
@@ -44,11 +61,18 @@ from inspect_scout._transcript.local_files_cache import (
 )
 from inspect_scout._util.attachments import resolve_event_attachments
 from inspect_scout._util.refusal import RefusalError
+from inspect_scout._validation.predicates import PredicateFn
 from inspect_scout._validation.types import ValidationSet
 from inspect_scout._validation.validate import validate
 from inspect_scout._view.notify import view_notify_scan
 
-from ._concurrency.common import ParseFunctionResult, ParseJob, ScanMetrics, ScannerJob
+from ._concurrency.common import (
+    LoaderItemJob,
+    ParseFunctionResult,
+    ParseJob,
+    ScanMetrics,
+    ScannerJob,
+)
 from ._concurrency.multi_process import multi_process_strategy
 from ._concurrency.single_process import single_process_strategy
 from ._display._display import (
@@ -72,12 +96,29 @@ from ._scanjob import (
 )
 from ._scanjob_config import ScanJobConfig
 from ._scanner.loader import config_for_loader
-from ._scanner.result import Error, Result, ResultReport, ResultValidation, as_resultset
-from ._scanner.scanner import Scanner, config_for_scanner
+from ._scanner.result import (
+    Error,
+    ReportInput,
+    Result,
+    ResultReport,
+    ResultValidation,
+    SerializedTranscript,
+    as_resultset,
+)
+from ._scanner.scanner import Scanner, config_for_scanner, scanner_supports_streaming
+from ._scanner.types import ScannerInput, ScannerInputNames
 from ._scanner.util import get_input_type_and_ids
 from ._scanspec import ScanSpec, Worklist
+from ._transcript.handle import (
+    MaterializedTranscriptHandle,
+    SpooledTranscriptHandle,
+    TranscriptHandle,
+)
+from ._transcript.json.passthrough import pooled_passthrough
 from ._transcript.transcripts import ScannerWork, Transcripts, TranscriptsReader
 from ._transcript.types import (
+    EventFilter,
+    MessageFilter,
     Transcript,
     TranscriptContent,
     TranscriptInfo,
@@ -86,6 +127,9 @@ from ._transcript.util import union_transcript_contents
 from ._util.constants import DEFAULT_MAX_TRANSCRIPTS
 from ._util.deprecation import raise_results_error, show_results_warning
 from ._util.log import init_log
+
+if TYPE_CHECKING:
+    from inspect_ai.log._transcript import Transcript as InspectTranscript
 
 logger = getLogger(__name__)
 
@@ -100,7 +144,7 @@ def scan(
     model_config: GenerateConfig | None = None,
     model_base_url: str | None = None,
     model_args: dict[str, Any] | str | None = None,
-    model_roles: dict[str, str | Model] | None = None,
+    model_roles: ModelRoles | None = None,
     max_transcripts: int | None = None,
     max_processes: int | None = None,
     limit: int | None = None,
@@ -136,7 +180,7 @@ def scan(
         model_base_url: Base URL for communicating with the model API.
         model_args: Model creation args (as a dictionary or as a path to a JSON or YAML config file).
         model_roles: Named roles for use in `get_model()`.
-        max_transcripts: The maximum number of transcripts to process concurrently (this also serves as the default value for `max_connections`). Defaults to 25.
+        max_transcripts: Sets the number of scan workers: `max_transcripts` x scanners. A worker scans one whole transcript or one loader item (this also serves as the default value for `max_connections`). Defaults to 25.
         max_processes: The maximum number of concurrent processes (for multiproccesing). Defaults to 4.
         limit: Limit the number of transcripts processed.
         shuffle: Shuffle the order of transcripts (pass an `int` to set a seed for shuffling).
@@ -192,7 +236,7 @@ async def scan_async(
     model_config: GenerateConfig | None = None,
     model_base_url: str | None = None,
     model_args: dict[str, Any] | str | None = None,
-    model_roles: dict[str, str | Model] | None = None,
+    model_roles: ModelRoles | None = None,
     max_transcripts: int | None = None,
     max_processes: int | None = None,
     limit: int | None = None,
@@ -227,7 +271,7 @@ async def scan_async(
         model_base_url: Base URL for communicating with the model API.
         model_args: Model creation args (as a dictionary or as a path to a JSON or YAML config file).
         model_roles: Named roles for use in `get_model()`.
-        max_transcripts: The maximum number of transcripts to process concurrently (this also serves as the default value for `max_connections`). Defaults to 25.
+        max_transcripts: Sets the number of scan workers: `max_transcripts` x scanners. A worker scans one whole transcript or one loader item (this also serves as the default value for `max_connections`). Defaults to 25.
         max_processes: The maximum number of concurrent processes (for multiproccesing). Defaults to 4.
         limit: Limit the number of transcripts processed.
         shuffle: Shuffle the order of transcripts (pass an `int` to set a seed for shuffling).
@@ -261,7 +305,10 @@ async def scan_async(
     elif isinstance(scanners, ScanJobConfig):
         scanjob = ScanJob.from_config(scanners)
     else:
-        scanjob = ScanJob(scanners=scanners, worklist=await _resolve_worklist(worklist))
+        scanjob = ScanJob(scanners=scanners)
+
+    if worklist is not None:
+        scanjob._worklist = await _resolve_worklist(worklist)
 
     # Apply project defaults and merging (handles transcripts, results, model,
     # worklist union, scanners union, validation union, tags union, metadata union,
@@ -288,6 +335,11 @@ async def scan_async(
         scanjob._validation = _resolve_validation(validation, scanjob)
 
     # initialize scan config
+    scanjob._generate_config = (
+        scanjob._generate_config.merge(model_config)
+        if scanjob._generate_config and model_config
+        else model_config or scanjob._generate_config or GenerateConfig()
+    )
     scanjob._max_transcripts = (
         max_transcripts
         or scanjob._max_transcripts
@@ -309,11 +361,6 @@ async def scan_async(
     scanjob._metadata = metadata or scanjob._metadata
 
     # derive max_connections if not specified
-    scanjob._generate_config = (
-        scanjob._generate_config.merge(model_config)
-        if scanjob._generate_config and model_config
-        else model_config or scanjob._generate_config or GenerateConfig()
-    )
     if scanjob._generate_config.max_connections is None:
         scanjob._generate_config.max_connections = scanjob._max_transcripts
 
@@ -346,6 +393,7 @@ def scan_resume(
     display: DisplayType | None = None,
     log_level: str | None = None,
     fail_on_error: bool = False,
+    predicate_overrides: Mapping[str, PredicateFn] | None = None,
 ) -> Status:
     """Resume a previous scan.
 
@@ -355,6 +403,8 @@ def scan_resume(
        log_level: Level for logging to the console: "debug", "http", "sandbox",
             "info", "warning", "error", "critical", or "notset" (defaults to "warning")
        fail_on_error: Re-raise exceptions instead of capturing them in results.
+       predicate_overrides: Trusted custom validation predicates keyed by scanner
+            name. Required when the portable scan spec cannot recreate a predicate.
 
     Returns:
        ScanStatus: Status of scan (spec, completion, summary, errors, etc.)
@@ -362,13 +412,19 @@ def scan_resume(
     top_level_sync_init(display)
     return run_coroutine(
         scan_resume_async(
-            scan_location, log_level=log_level, fail_on_error=fail_on_error
+            scan_location,
+            log_level=log_level,
+            fail_on_error=fail_on_error,
+            predicate_overrides=predicate_overrides,
         )
     )
 
 
 async def scan_resume_async(
-    scan_location: str, log_level: str | None = None, fail_on_error: bool = False
+    scan_location: str,
+    log_level: str | None = None,
+    fail_on_error: bool = False,
+    predicate_overrides: Mapping[str, PredicateFn] | None = None,
 ) -> Status:
     """Resume a previous scan.
 
@@ -377,6 +433,8 @@ async def scan_resume_async(
        log_level: Level for logging to the console: "debug", "http", "sandbox",
             "info", "warning", "error", "critical", or "notset" (defaults to "warning")
        fail_on_error: Re-raise exceptions instead of capturing them in results.
+       predicate_overrides: Trusted custom validation predicates keyed by scanner
+            name. Required when the portable scan spec cannot recreate a predicate.
 
     Returns:
        ScanStatus: Status of scan (spec, completion, summary, errors, etc.)
@@ -384,7 +442,7 @@ async def scan_resume_async(
     top_level_async_init(log_level or read_project().log_level)
 
     # resume job
-    scan = await resume_scan(scan_location)
+    scan = await resume_scan(scan_location, predicate_overrides)
 
     # can't resume a job with non-deterministic shuffling
     if scan.spec.options.shuffle is True:
@@ -478,9 +536,12 @@ async def _scan_async(
     async def run(tg: TaskGroup) -> None:
         try:
             nonlocal result
-            result = await _scan_async_inner(
-                scan=scan, recorder=recorder, tg=tg, fail_on_error=fail_on_error
-            )
+            # the scope must outlive the interrupted-path sync inside
+            # `_scan_async_inner`, so it wraps the whole call
+            with recorder.run_scope():
+                result = await _scan_async_inner(
+                    scan=scan, recorder=recorder, tg=tg, fail_on_error=fail_on_error
+                )
         finally:
             tg.cancel_scope.cancel()
 
@@ -554,11 +615,20 @@ async def _scan_async_inner(
                 raise PrerequisiteError("No scanners provided")
             total_scans = 0
             skipped_scans = 0
+            metrics_accum = metrics_accumulators(scan.scanners)
+            # Only seed transcripts that will be skipped. A retry replaces
+            # every result for its transcript, including partial successes.
+            skipped: dict[str, list[str]] = {name: [] for name in metrics_accum}
             for transcript_id in snapshot.transcript_ids.keys():
                 for name in scanner_names_list:
                     if await recorder.is_recorded(transcript_id, name):
                         skipped_scans += 1
+                        if name in skipped:
+                            skipped[name].append(transcript_id)
                     total_scans += 1
+            for name, transcript_ids in skipped.items():
+                async for value in recorder.recorded_values(name, transcript_ids):
+                    metrics_accum[name].add_result(value)
 
             # override total scans if there is a worklist
             if scan.worklist is not None:
@@ -584,16 +654,50 @@ async def _scan_async_inner(
                     ]
                 )
 
-                # create metrics accumulator
-                metrics_accum = metrics_accumulators(scan.scanners)
-
                 async def _parse_function(
                     job: ParseJob, reader: TranscriptsReader
                 ) -> ParseFunctionResult:
                     try:
-                        union_transcript = await reader.read(
-                            job.transcript_info, union_content
-                        )
+                        # Eligible only when every scanner accepts handles and
+                        # each scanner's filter equals the union: the shared
+                        # union-filtered handle bypasses the per-scanner loader,
+                        # so a narrower filter would see union-broadened content
+                        # from a sibling. `open()` picks spooled vs materialized.
+                        job_scanners = [
+                            scanners_list[idx] for idx in job.scanner_indices
+                        ]
+                        streaming_eligible = all(
+                            scanner_supports_streaming(scanner)
+                            for scanner in job_scanners
+                        ) and _streaming_eligible(job_scanners, union_content)
+
+                        union_transcript: Transcript | TranscriptHandle
+                        on_complete: Callable[[], Awaitable[None]] | None
+                        if streaming_eligible:
+                            handle = await reader.open(
+                                job.transcript_info, union_content
+                            )
+                            union_transcript = handle
+
+                            # Lazy handle shared by 1 lead + N followers; each
+                            # on_complete decrements, closing the handle when
+                            # the count reaches zero.
+                            lead_idx, *follower_indices = sorted(job.scanner_indices)
+                            remaining = 1 + len(follower_indices)
+
+                            async def on_job_complete() -> None:
+                                nonlocal remaining
+                                remaining -= 1
+                                if remaining == 0:
+                                    await handle.aclose()
+
+                            on_complete = on_job_complete
+                        else:
+                            union_transcript = await reader.read(
+                                job.transcript_info, union_content
+                            )
+                            on_complete = None
+                            lead_idx, *follower_indices = sorted(job.scanner_indices)
 
                         def _make_job(
                             idx: int,
@@ -604,13 +708,13 @@ async def _scan_async_inner(
                                 scanner=scanners_list[idx],
                                 scanner_name=scanner_names_list[idx],
                                 followers=followers,
+                                on_complete=on_complete,
                             )
 
                         # Run the first scanner alone for each transcript;
                         # release the rest only after it completes. This lets
                         # the lead's generate call populate the prompt cache
                         # so followers hit the warm cache.
-                        lead_idx, *follower_indices = sorted(job.scanner_indices)
                         lead = _make_job(
                             lead_idx,
                             followers=tuple(_make_job(idx) for idx in follower_indices),
@@ -623,17 +727,19 @@ async def _scan_async_inner(
                             _reports_for_parse_error(job, ex, scanner_names_list),
                         )
 
-                async def _scan_function(job: ScannerJob) -> list[ResultReport]:
-                    return await _scan_one(
+                def _scan_function(
+                    job: ScannerJob,
+                ) -> AsyncGenerator[LoaderItemJob, None]:
+                    return _scan_one(
                         job,
                         validation=scan.validation,
                         fail_on_error=fail_on_error,
                     )
 
                 prefetch_multiple = 1.0
-                max_tasks = min(
-                    total_scans, scan.spec.options.max_transcripts * len(scan.scanners)
-                )
+                # workers scan whole transcripts or loader items, so a scan of
+                # few transcripts still uses the whole pool
+                max_tasks = scan.spec.options.max_transcripts * len(scan.scanners)
 
                 diagnostics = os.getenv("SCOUT_DIAGNOSTICS", "false").lower() in (
                     "1",
@@ -756,7 +862,14 @@ async def _scan_async_inner(
                         )
                         maybe_start_results_sync()
 
+                    # the store ignores writes once closed (see _Store); this
+                    # guard additionally keeps a late trailing-edge fire away
+                    # from the finished display.
+                    scan_finished = False
+
                     def update_metrics(metrics: ScanMetrics) -> None:
+                        if scan_finished:
+                            return
                         active_store.put_metrics(scan.spec.scan_id, metrics)
                         scan_display.metrics(metrics)
 
@@ -792,6 +905,7 @@ async def _scan_async_inner(
                             await recorder.location(), complete=len(errors) == 0
                         )
                     finally:
+                        scan_finished = True
                         active_store.delete_current()
 
         # report scan complete
@@ -851,8 +965,8 @@ def init_scan_model_context(
     model_config: GenerateConfig | None = None,
     model_base_url: str | None = None,
     model_args: dict[str, Any] | str | None = None,
-    model_roles: Mapping[str, str | Model] | None = None,
-) -> tuple[Model, dict[str, Any], dict[str, Model] | None]:
+    model_roles: ModelRoles | None = None,
+) -> tuple[Model, dict[str, Any], dict[str, Model | list[Model]] | None]:
     # resolve from inspect eval model env var if rquired
     if model is None:
         model = os.getenv("SCOUT_SCAN_MODEL", None)
@@ -878,7 +992,12 @@ def init_scan_model_context(
 async def handle_scan_interrupted(
     message_or_exc: str | Exception, spec: ScanSpec, recorder: ScanRecorder
 ) -> Status:
-    scan_status = await recorder.sync(await recorder.location(), complete=False)
+    # on interrupt this runs inside an already-cancelled scope, where an
+    # unshielded await re-raises the cancellation before the sync can
+    # complete (#578) -- shield it so the interrupted status gets written
+    # and reported rather than tripping the not-None assert upstream
+    with anyio.CancelScope(shield=True):
+        scan_status = await recorder.sync(await recorder.location(), complete=False)
     display().scan_interrupted(message_or_exc, scan_status)
     return scan_status
 
@@ -987,25 +1106,116 @@ async def _scan_dry_run(scan: ScanContext) -> Status:
     )
 
 
+async def _single_item_iter(item: Any) -> AsyncIterator[Any]:
+    """Yield a single item as an async iterator (bypasses the loader)."""
+    yield item
+
+
+def _info_placeholder_transcript(info: TranscriptInfo) -> Transcript:
+    """An empty `Transcript` carrying only `info`'s metadata."""
+    return Transcript.model_construct(
+        **info.model_dump(), messages=[], events=[], timelines=[]
+    )
+
+
+async def _transcript_for_record(handle: TranscriptHandle) -> ReportInput:
+    """Produce the record value for `handle`.
+
+    A spooled handle emits its column strings straight from the spool. Any
+    other handle materializes. Raises if the content can't be read; the caller
+    decides whether that becomes an Error row or brings down the scan.
+    """
+    if isinstance(handle, SpooledTranscriptHandle):
+        parsed = await handle.parsed_result()
+        if parsed is not None:
+            columns = pooled_passthrough(handle.info, parsed)
+            return SerializedTranscript(
+                input_json=columns.input_json,
+                input_data_json=columns.input_data_json,
+            )
+    return await handle.load()
+
+
+def _stream_error_report(job: ScannerJob, ex: Exception) -> ResultReport:
+    """Error report for an exception raised lazily during iteration.
+
+    Call it inside the `except`, so that the traceback is the current one.
+    """
+    union = job.union_transcript
+    report_input: ReportInput
+    if isinstance(union, Transcript):
+        report_input = union
+    else:
+        # The stream raised, so the content is unreadable; record an
+        # info-only placeholder rather than re-reading it. Mirrors the
+        # placeholder built by `_reports_for_parse_error`.
+        report_input = _info_placeholder_transcript(union.info)
+    return ResultReport(
+        input_type="transcript",
+        input_ids=[job.transcript_info.transcript_id],
+        input=report_input,
+        result=None,
+        validation=None,
+        error=Error(
+            transcript_id=job.transcript_info.transcript_id,
+            scanner=job.scanner_name,
+            error=str(ex),
+            traceback=traceback.format_exc(),
+            refusal=False,
+        ),
+        events=[],
+        model_usage={},
+    )
+
+
+async def _ready_report(report: ResultReport) -> ResultReport:
+    return report
+
+
+def _error_item(job: ScannerJob, ex: Exception) -> LoaderItemJob:
+    """An item whose scan returns the error report for `ex`."""
+    return LoaderItemJob(job, partial(_ready_report, _stream_error_report(job, ex)))
+
+
+def _init_item_context() -> tuple["InspectTranscript", dict[str, ModelUsage]]:
+    """Give the next loader item its own Inspect transcript and model usage.
+
+    The report's `events` and `model_usage` then describe that item alone (the
+    loader work that produced it plus its scan). A transcript shared by all
+    items grew the recorded events quadratically in the item count, and
+    shared usage accumulated across items (#586). The item's scan task
+    inherits both from the loader owner's context.
+    """
+    from inspect_ai.log._transcript import Transcript as InspectTranscript
+    from inspect_ai.log._transcript import init_transcript
+
+    inspect_transcript = InspectTranscript()
+    init_transcript(inspect_transcript)
+    usage: dict[str, ModelUsage] = {}
+    init_model_usage(initial_usage=usage)
+    return inspect_transcript, usage
+
+
 async def _scan_one(
     job: ScannerJob,
     *,
     validation: dict[str, ValidationSet] | None = None,
     fail_on_error: bool = False,
-) -> list[ResultReport]:
-    """Run a single scanner against a single transcript.
+) -> AsyncGenerator[LoaderItemJob, None]:
+    """Pull the items of a single scanner's loader over a single transcript.
 
     This is the core dispatch primitive: iterates the scanner's loader over
-    the union transcript, invokes the scanner on each yielded input, and
-    builds a `ResultReport` for each invocation. Captures inspect-side
-    events and model usage per call. Errors are turned into Error records
+    the union transcript and yields one `LoaderItemJob` per item. The item's
+    `scan` invokes the scanner on it and builds its `ResultReport`. The
+    strategy runs each item's `scan` while it pulls the next item, so the
+    items of one job scan in parallel. Errors are turned into Error records
     on the report unless `fail_on_error=True`.
-    """
-    from inspect_ai.log._transcript import (
-        Transcript as InspectTranscript,
-    )
-    from inspect_ai.log._transcript import init_transcript
 
+    A `TranscriptHandle` union transcript is passed straight to a
+    handle-capable scanner (no materialization); errors raised lazily during
+    iteration are contained per-transcript as Error reports. The strategy,
+    not this generator, awaits `job.on_complete`.
+    """
     # the code below might get called many times (e.g. if the scanner
     # task message or event or list[message], list[event] or if it has
     # a custom loader:
@@ -1013,80 +1223,202 @@ async def _scan_one(
     #    scanner inputs.
     # 2) We need to reflect the signature of the scanner fn -- either
     #    by introspecting or by synthesizing a loader
-
-    # initialize model_usage tracking for this scan (force
-    # reset so usage doesn't accumulate across sequential
-    # scans within the same worker task)
-    init_model_usage(initial_usage={})
-
-    inspect_transcript = InspectTranscript()
-    init_transcript(inspect_transcript)
-
-    results: list[ResultReport] = []
-    validation_result: ResultValidation | None = None
+    _init_item_context()
 
     scanner_config = config_for_scanner(job.scanner)
     loader = scanner_config.loader
 
-    async for loader_result in loader(job.union_transcript):
-        result: Result | list[Result] | None = None
-        final_result: Result | None = None
-        error: Error | None = None
+    loader_iterations: AsyncIterator[ScannerInput | TranscriptHandle] | None = None
+    try:
+        if isinstance(job.union_transcript, Transcript):
+            loader_iterations = loader(job.union_transcript)
+        elif scanner_supports_streaming(job.scanner):
+            loader_iterations = _single_item_iter(job.union_transcript)
+        else:
+            # Handle paired with a non-streaming scanner: materialize, then
+            # run the loader. Nothing has reached the model yet, so this
+            # costs no wasted LLM call.
+            try:
+                transcript = await job.union_transcript.load()
+            except PrerequisiteError:
+                raise
+            except Exception as ex:  # pylint: disable=W0718
+                if fail_on_error:
+                    raise
+                yield _error_item(job, ex)
+                return
+            loader_iterations = loader(transcript)
+
+        # Iterate explicitly so a lazy parse error raised by the iteration is
+        # contained per-transcript rather than propagating. PrerequisiteError
+        # still re-raises.
+        it = aiter(loader_iterations)
+        while True:
+            inspect_transcript, usage = _init_item_context()
+            try:
+                loader_result = await anext(it)
+            except StopAsyncIteration:
+                return
+            except PrerequisiteError:
+                raise
+            except Exception as ex:  # pylint: disable=W0718
+                if fail_on_error:
+                    raise
+                yield _error_item(job, ex)
+                return
+
+            yield LoaderItemJob(
+                job,
+                partial(
+                    _scan_item,
+                    job,
+                    loader_result,
+                    inspect_transcript,
+                    usage,
+                    validation=validation,
+                    fail_on_error=fail_on_error,
+                ),
+            )
+    finally:
+        # Close the loader in this task. Otherwise the garbage collector
+        # closes it later, in some other task.
+        if isinstance(loader_iterations, AsyncGenerator):
+            await loader_iterations.aclose()
+
+
+async def _scan_item(
+    job: ScannerJob,
+    loader_result: ScannerInput | TranscriptHandle,
+    inspect_transcript: "InspectTranscript",
+    usage: dict[str, ModelUsage],
+    *,
+    validation: dict[str, ValidationSet] | None,
+    fail_on_error: bool,
+) -> ResultReport | None:
+    """Scan one loader item and build its report. None if it has no input ids.
+
+    All inputs are parameters, so a later pull cannot change what an earlier
+    item scans.
+    """
+    result: Result | list[Result] | None = None
+    final_result: Result | None = None
+    error: Error | None = None
+    # Both set before the `try`: the error path below reads them, so a raise
+    # inside the `try` must not leave them unbound.
+    validation_result: ResultValidation | None = None
+    type_and_ids: tuple[ScannerInputNames, list[str]] | None = None
+
+    # Match the concrete handle classes: TranscriptHandle is a plain
+    # Protocol, and making it runtime-checkable would only test
+    # method presence.
+    handle_input = (
+        loader_result
+        if isinstance(
+            loader_result,
+            (MaterializedTranscriptHandle, SpooledTranscriptHandle),
+        )
+        else None
+    )
+    report_input: ReportInput
+    loader_input: ScannerInput | None = None
+    if handle_input is None:
+        # mypy can't subtract the protocol, so cast the narrowed value.
+        loader_input = cast(ScannerInput, loader_result)
+        report_input = loader_input
+
+    try:
+        if handle_input is not None:
+            # Ids come from info; the transcript itself is materialized
+            # after the scan (below) so streamed content is not retained
+            # while the scanner runs.
+            type_and_ids = (
+                "transcript",
+                [handle_input.info.transcript_id],
+            )
+        else:
+            assert loader_input is not None
+            type_and_ids = get_input_type_and_ids(loader_input)
+        if type_and_ids is None:
+            return None
+
+        # do scan
+        async with span("scan"):
+            result = await job.scanner(loader_result)
+
+        # handle lists
+        final_result = as_resultset(result) if isinstance(result, list) else result
+
+        # do validation if we have one for this scanner/id
+        if validation and job.scanner_name in validation:
+            validation_result = await _validate_scan(
+                validation[job.scanner_name],
+                type_and_ids[1],
+                final_result,
+            )
+
+    # special case for errors that should bring down the scan
+    except PrerequisiteError:
+        raise
+
+    except Exception as ex:  # pylint: disable=W0718
+        if fail_on_error:
+            raise
+        error = Error(
+            transcript_id=job.transcript_info.transcript_id,
+            scanner=job.scanner_name,
+            error=str(ex),
+            traceback=traceback.format_exc(),
+            refusal=isinstance(ex, RefusalError),
+        )
+
+    # Materialize a streamed handle for the record. Results must be
+    # self-contained (readable without the original logs), and a
+    # parquet cell is an atomic value, so the transcript has to exist
+    # in full at write time. Doing it here -- after the scan, success
+    # or error -- keeps it out of memory for the scan itself.
+    if handle_input is not None:
         try:
-            type_and_ids = get_input_type_and_ids(loader_result)
-            if type_and_ids is None:
-                continue
-
-            # do scan
-            async with span("scan"):
-                result = await job.scanner(loader_result)
-
-            # handle lists
-            final_result = as_resultset(result) if isinstance(result, list) else result
-
-            # do validation if we have one for this scanner/id
-            if validation and job.scanner_name in validation:
-                validation_result = await _validate_scan(
-                    validation[job.scanner_name],
-                    type_and_ids[1],
-                    final_result,
-                )
-
-        # special case for errors that should bring down the scan
+            report_input = await _transcript_for_record(handle_input)
         except PrerequisiteError:
             raise
-
         except Exception as ex:  # pylint: disable=W0718
             if fail_on_error:
                 raise
-            error = Error(
-                transcript_id=job.union_transcript.transcript_id,
-                scanner=job.scanner_name,
-                error=str(ex),
-                traceback=traceback.format_exc(),
-                refusal=isinstance(ex, RefusalError),
+            # The scan ran, but its transcript can't be read back for
+            # the record. Keep whatever the scan produced and surface
+            # the read failure as this row's error -- never a clean
+            # result over an info-only placeholder.
+            report_input = _info_placeholder_transcript(handle_input.info)
+            logger.warning(
+                "Unable to read transcript %s for the result record; "
+                "recording metadata only.",
+                job.transcript_info.transcript_id,
+                exc_info=True,
             )
-
-        # always append a result (success or error) if we have type_and_ids
-        if type_and_ids is not None:
-            results.append(
-                # all of this data needs to be pickleable (i.e. no async
-                # functions that capture the task group)
-                ResultReport(
-                    input_type=type_and_ids[0],
-                    input_ids=type_and_ids[1],
-                    input=loader_result,
-                    result=final_result,
-                    validation=validation_result,
-                    error=error,
-                    events=jsonable_python(
-                        resolve_event_attachments(inspect_transcript)
-                    ),
-                    model_usage=model_usage(),
+            if error is None:
+                error = Error(
+                    transcript_id=job.transcript_info.transcript_id,
+                    scanner=job.scanner_name,
+                    error=f"Unable to read transcript for the result record: {ex}",
+                    traceback=traceback.format_exc(),
+                    refusal=False,
                 )
-            )
 
-    return results
+    # always return a result (success or error) if we have type_and_ids
+    if type_and_ids is None:
+        return None
+    # all of this data needs to be pickleable (i.e. no async
+    # functions that capture the task group)
+    return ResultReport(
+        input_type=type_and_ids[0],
+        input_ids=type_and_ids[1],
+        input=report_input,
+        result=final_result,
+        validation=validation_result,
+        error=error,
+        events=jsonable_python(resolve_event_attachments(inspect_transcript)),
+        model_usage=usage,
+    )
 
 
 def _content_for_scanner(scanner: Scanner[Any]) -> TranscriptContent:
@@ -1099,34 +1431,61 @@ def _content_for_scanner(scanner: Scanner[Any]) -> TranscriptContent:
     return config_for_loader(config_for_scanner(scanner).loader).content
 
 
+def _filters_equal(
+    a: MessageFilter | EventFilter, b: MessageFilter | EventFilter
+) -> bool:
+    """Compare two content filters, ignoring order for sequence filters.
+
+    A filter is ``None``, ``"all"``, or a sequence of type strings; the union
+    build produces sequences in arbitrary order, so sequences compare as sets
+    while ``None``/``"all"`` compare exactly.
+    """
+    if (
+        isinstance(a, Sequence)
+        and not isinstance(a, str)
+        and isinstance(b, Sequence)
+        and not isinstance(b, str)
+    ):
+        return set(a) == set(b)
+    return a == b
+
+
+def _streaming_eligible(
+    scanners: list[Scanner[Any]], union_content: TranscriptContent
+) -> bool:
+    """Whether a job's scanners can safely share a union-filtered handle.
+
+    The handle is opened with union content and bypasses the per-scanner
+    loader's `filter_transcript`, so this is only safe when every scanner's
+    filter equals the union; a narrower filter would otherwise see a sibling's
+    broadened content. Messages and events both stream; any `timeline` filter
+    forces materialization (timeline selection needs the full transcript).
+
+    `metadata` is deliberately not compared. A scanner that declined it does
+    not read it, so receiving the union's merged metadata cannot change its
+    output -- while forcing materialization here would defeat the decline for
+    exactly the metadata-heavy sets it exists for.
+
+    Callers must already have checked `scanner_supports_streaming`.
+    """
+    if union_content.timeline is not None:
+        return False
+    for scanner in scanners:
+        content = _content_for_scanner(scanner)
+        if content.timeline is not None:
+            return False
+        if not _filters_equal(content.messages, union_content.messages):
+            return False
+        if not _filters_equal(content.events, union_content.events):
+            return False
+    return True
+
+
 def _reports_for_parse_error(
     job: ParseJob, exception: Exception, scanner_names: list[str]
 ) -> list[ResultReport]:
     # Create placeholder transcript since parse failed
-    placeholder_transcript = Transcript(
-        transcript_id=job.transcript_info.transcript_id,
-        source_type=job.transcript_info.source_type,
-        source_id=job.transcript_info.source_id,
-        source_uri=job.transcript_info.source_uri,
-        date=job.transcript_info.date,
-        task_set=job.transcript_info.task_set,
-        task_id=job.transcript_info.task_id,
-        task_repeat=job.transcript_info.task_repeat,
-        agent=job.transcript_info.agent,
-        agent_args=job.transcript_info.agent_args,
-        model=job.transcript_info.model,
-        model_options=job.transcript_info.model_options,
-        score=job.transcript_info.score,
-        success=job.transcript_info.success,
-        message_count=job.transcript_info.message_count,
-        total_time=job.transcript_info.total_time,
-        total_tokens=job.transcript_info.total_tokens,
-        error=job.transcript_info.error,
-        limit=job.transcript_info.limit,
-        metadata=job.transcript_info.metadata,
-        messages=[],
-        events=[],
-    )
+    placeholder_transcript = _info_placeholder_transcript(job.transcript_info)
     return [
         ResultReport(
             input_type="transcript",

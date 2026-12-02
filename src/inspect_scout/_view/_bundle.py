@@ -15,6 +15,7 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path as PathlibPath
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 from uuid import uuid4
 
 import zstandard
@@ -33,7 +34,7 @@ from .server import _resolve_dist_directory
 from .types import ViewConfig
 
 if TYPE_CHECKING:
-    from .._recorder.recorder import ScanResultsArrow
+    from .._recorder.recorder import ScanResultsArrow, ScanResultsDF
     from .._transcript.database.database import TranscriptsView
     from .._transcript.types import TranscriptInfo
 
@@ -84,11 +85,8 @@ async def bundle_view(
     """
     output_dir = PathlibPath(output_dir).resolve()
     dirs = resolve_data_dirs(config)
-    _check_output_dir(
-        output_dir,
-        force=force,
-        sources=[PathlibPath.cwd(), dirs.transcripts, dirs.scans],
-    )
+    sources = [PathlibPath.cwd(), dirs.transcripts, dirs.scans]
+    _check_output_dir(output_dir, force=force, sources=sources)
 
     display().print(f"Bundling scout view to {output_dir}")
     output_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -98,6 +96,8 @@ async def bundle_view(
         manifest = await _write_bundle(
             config, dirs, staging, shard_size=shard_size, max_details=max_details
         )
+        # Check again: the destination may have appeared during the build.
+        _check_output_dir(output_dir, force=force, sources=sources)
         if output_dir.exists():
             shutil.rmtree(output_dir)
         staging.rename(output_dir)
@@ -213,7 +213,7 @@ def _local_path(location: str | PathlibPath | None) -> PathlibPath | None:
     if location is None:
         return None
     path = UPath(location)
-    if path.protocol not in ("", "file"):
+    if path.protocol not in ("", "file", "local"):
         return None
     return PathlibPath(path.path).resolve()
 
@@ -339,10 +339,9 @@ def _collect_column_values(
     """Precompute sorted distinct scalar values per column.
 
     Used for filter autocomplete; columns whose cardinality exceeds the
-    cap are dropped. Values are distinct in the bundle's value order, so
-    ``True`` and ``1`` stay apart.
+    cap are dropped. ``True``, ``1`` and ``"true"`` stay distinct.
     """
-    distincts: dict[str, dict[tuple[int, float | bytes], Any]] = {}
+    distincts: dict[str, dict[tuple[tuple[int, float | bytes], bool], Any]] = {}
     dropped: set[str] = set()
     for row in rows:
         for column, value in row.items():
@@ -353,7 +352,7 @@ def _collect_column_values(
                 distincts.pop(column, None)
                 continue
             values = distincts.setdefault(column, {})
-            values.setdefault(_sort_key(value), value)
+            values.setdefault((_sort_key(value), isinstance(value, bool)), value)
             if len(values) > MAX_COLUMN_VALUES:
                 dropped.add(column)
                 del distincts[column]
@@ -404,9 +403,6 @@ def _inject_bundle_context(index_path: PathlibPath, policy: str | None) -> None:
     index_path.write_text(html)
 
 
-# ---- trivial endpoints -----------------------------------------------------
-
-
 # ---- transcripts -----------------------------------------------------------
 
 
@@ -439,7 +435,9 @@ async def _bundle_transcripts(
         # bundle holds only the transcripts that pass it.
         query = Query(where=project_filter_conditions())
         infos = [info async for info in view.select(query)]
-        for info in infos:
+        # A log and its retry can hold the same sample, so the same id can
+        # list twice. The viewer opens an id's one item file either way.
+        for info in {i.transcript_id: i for i in reversed(infos)}.values():
             await _write_transcript_item(view, info, api_dir)
     return catalog([_jsonable(info.model_dump()) for info in infos])
 
@@ -455,8 +453,8 @@ async def _write_transcript_item(
     item_path = api_dir / "transcripts" / "items" / f"{safe_id}.json.zst"
     if item_path.exists():
         raise ValueError(
-            f"Transcript {info.transcript_id!r} appears twice in the transcripts, "
-            "or its file name matches another id once '/' and '\\' become '_'"
+            f"Transcript id {info.transcript_id!r} has the same file name as "
+            "another id once '/' and '\\' become '_'"
         )
 
     result = await view.read_messages_events(info)
@@ -514,20 +512,21 @@ async def _bundle_scans(
 ) -> dict[str, Any]:
     """Bake the scans catalog + per-scan status/dataframes/details.
 
-    Item directories are keyed by each scan's path relative to the resolved
-    ``scans_dir``. ``scans_uri`` is that directory as ``config.json`` shows it.
+    ``scans_uri`` is the directory as ``config.json`` shows it; item
+    directories are keyed by each scan's location relative to it.
 
     Returns the CatalogManifest section for the bundle manifest.
     """
     from .._query import Query
     from .._scanjobs import scan_jobs_view
 
-    async with await scan_jobs_view(scans_dir) as view:
+    # The scan index cache is keyed by this string, so make it canonical
+    # ('./scans' would share one cache across projects).
+    async with await scan_jobs_view(str(UPath(scans_dir).resolve())) as view:
         rows = [row async for row in view.select(Query())]
 
-    scans_base = UPath(scans_dir).resolve()
     for row in rows:
-        scan_rel = UPath(row.location).relative_to(scans_base).as_posix()
+        scan_rel = _viewer_relative_path(row.location, scans_uri)
         await _write_scan_item(
             location=row.location,
             item_dir=api_dir / "scans" / "items" / _base64url(scan_rel),
@@ -546,6 +545,23 @@ async def _bundle_scans(
     )
 
 
+def _viewer_relative_path(location: str, base_uri: str) -> str:
+    """The scan path the viewer asks for: ``toRelativePath`` in @tsmono/util.
+
+    Mirrors it exactly, including returning ``location`` whole when it
+    doesn't start with ``base_uri`` (as happens when the base has ``%20``).
+    """
+    base = (base_uri if base_uri.endswith("/") else f"{base_uri}/").replace(
+        "file://", "", 1
+    )
+    path = (
+        unquote(location.replace("file://", "", 1))
+        if location.startswith("file://")
+        else location
+    )
+    return path[len(base) :] if path.startswith(base) else path
+
+
 async def _write_scan_item(
     location: str,
     item_dir: PathlibPath,
@@ -555,12 +571,38 @@ async def _write_scan_item(
 
     item_dir.mkdir(parents=True, exist_ok=True)
 
-    status = await scan_results_df_async(location, rows="transcripts")
-    _write_json(item_dir / "status.json", strip_transcripts_data(status))
+    status = strip_transcripts_data(
+        await scan_results_df_async(location, rows="transcripts")
+    )
+    _write_json(item_dir / "status.json", _without_model_settings(status))
 
     arrow = await scan_results_arrow_async(location)
     for scanner in arrow.scanners:
         _write_scanner(arrow, scanner, item_dir, max_details)
+
+
+def _without_model_settings(status: "ScanResultsDF") -> "ScanResultsDF":
+    """Keep only model names in the scan spec.
+
+    Model args, base URLs and generate config can hold credentials (API keys,
+    auth headers), and a bundle is meant to be published.
+    """
+    from inspect_ai.model._model_config import ModelConfig
+
+    def name_only(config: ModelConfig) -> ModelConfig:
+        return ModelConfig(model=config.model)
+
+    spec = status.spec
+    if spec.model is not None:
+        spec.model = name_only(spec.model)
+    if spec.model_roles is not None:
+        spec.model_roles = {
+            role: [name_only(c) for c in config]
+            if isinstance(config, list)
+            else name_only(config)
+            for role, config in spec.model_roles.items()
+        }
+    return status
 
 
 def _write_scanner(
@@ -569,14 +611,13 @@ def _write_scanner(
     item_dir: PathlibPath,
     max_details: int | None,
 ) -> None:
-    """Write a scanner's dataframe and per-row detail files in one read.
+    """Write a scanner's dataframe and its per-row detail files.
 
     The dataframe mirrors the live /scans/{dir}/{scan}/{scanner} endpoint
     (Arrow IPC, LZ4) without the heavy columns the viewer never fetches in
     grids. Those are served from ``details/<scanner>/<uuid>.json.zst``, as
     the live /scans/{dir}/{scan}/{scanner}/{uuid} endpoint would return them.
     """
-    import pyarrow as pa
     import pyarrow.ipc as pa_ipc
 
     frame_path = item_dir / "scanners" / f"{scanner}.arrow"
@@ -584,45 +625,47 @@ def _write_scanner(
     frame_path.parent.mkdir(parents=True, exist_ok=True)
 
     with arrow.reader(scanner, exclude_columns=[]) as reader:
-        schema = reader.schema
-        frame_columns = [c for c in schema.names if c not in DATAFRAME_EXCLUDE_COLUMNS]
-        frame_schema = pa.schema([schema.field(c) for c in frame_columns])
-        detail_columns = [c for c in DETAIL_COLUMNS if c in schema.names]
-        # Detail files still to write (None: no cap). Scans written before
-        # result rows had a uuid get none, as the live endpoint can't look
-        # their rows up either.
-        remaining = max_details if "uuid" in schema.names else 0
+        all_columns = reader.schema.names
 
-        with (
-            frame_path.open("wb") as sink,
-            pa_ipc.new_stream(
-                sink,
-                frame_schema,
-                options=pa_ipc.IpcWriteOptions(compression="lz4"),
-            ) as writer,
-        ):
-            for batch in reader:
-                writer.write_batch(
-                    pa.RecordBatch.from_arrays(
-                        [batch.column(c) for c in frame_columns], schema=frame_schema
-                    )
-                )
-                if remaining == 0:
+    with (
+        arrow.reader(scanner, exclude_columns=DATAFRAME_EXCLUDE_COLUMNS) as reader,
+        frame_path.open("wb") as sink,
+        pa_ipc.new_stream(
+            sink,
+            reader.schema,
+            options=pa_ipc.IpcWriteOptions(compression="lz4"),
+        ) as writer,
+    ):
+        for batch in reader:
+            writer.write_batch(batch)
+
+    # Scans written before result rows had a uuid get no detail files, as
+    # the live endpoint can't look their rows up either.
+    if "uuid" not in all_columns or max_details == 0:
+        return
+    detail_columns = [c for c in DETAIL_COLUMNS if c in all_columns]
+    remaining = max_details
+    with arrow.reader(
+        scanner,
+        exclude_columns=[c for c in all_columns if c not in ["uuid", *detail_columns]],
+    ) as reader:
+        for batch in reader:
+            part = batch if remaining is None else batch.slice(0, remaining)
+            values = {c: part.column(c).to_pylist() for c in detail_columns}
+            for i, uuid in enumerate(part.column("uuid").to_pylist()):
+                if uuid is None:
                     continue
-                part = batch if remaining is None else batch.slice(0, remaining)
-                values = {c: part.column(c).to_pylist() for c in detail_columns}
-                for i, uuid in enumerate(part.column("uuid").to_pylist()):
-                    if uuid is None:
-                        continue
-                    detail = {
-                        c: values[c][i] if c in values else None for c in DETAIL_COLUMNS
-                    }
-                    _write_bytes_zst(
-                        details_dir / _detail_file_name(uuid),
-                        encode_scan_row_json(detail).encode(),
-                    )
-                if remaining is not None:
-                    remaining -= part.num_rows
+                detail = {
+                    c: values[c][i] if c in values else None for c in DETAIL_COLUMNS
+                }
+                _write_bytes_zst(
+                    details_dir / _detail_file_name(uuid),
+                    encode_scan_row_json(detail).encode(),
+                )
+            if remaining is not None:
+                remaining -= part.num_rows
+                if remaining <= 0:
+                    return
 
 
 def _detail_file_name(uuid: str) -> str:

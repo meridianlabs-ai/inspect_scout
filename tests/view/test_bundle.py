@@ -280,6 +280,43 @@ class TestForce:
         assert sorted(p.name for p in tmp_path.iterdir()) == ["out", "project"]
 
     @pytest.mark.asyncio
+    async def test_refuses_a_destination_created_during_the_build(
+        self, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import inspect_scout._view._bundle as bundle_module
+
+        output = tmp_path / "out"
+        real_write_bundle = bundle_module._write_bundle
+
+        async def racing_write_bundle(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            manifest = await real_write_bundle(*args, **kwargs)
+            output.mkdir()
+            (output / "other.txt").write_text("another build")
+            return manifest
+
+        monkeypatch.setattr(bundle_module, "_write_bundle", racing_write_bundle)
+        with pytest.raises(BundleOutputError, match="already exists"):
+            await self._bundle(project, output, force=False)
+        assert (output / "other.txt").read_text() == "another build"
+
+    @pytest.mark.asyncio
+    async def test_force_protects_sources_given_as_local_uris(
+        self, project: Path, tmp_path: Path
+    ) -> None:
+        output = project
+        (output / "api").mkdir()
+        (output / "api" / "manifest.json").write_text(
+            json.dumps({"format": BUNDLE_FORMAT, "version": BUNDLE_VERSION})
+        )
+        with chdir(str(tmp_path)), pytest.raises(BundleOutputError, match="contains"):
+            await bundle_view(
+                config=ViewConfig(transcripts_cli=f"local://{project / 'transcripts'}"),
+                output_dir=output,
+                force=True,
+            )
+        assert (project / "transcripts").is_dir()
+
+    @pytest.mark.asyncio
     async def test_force_refuses_dir_that_is_not_a_bundle(
         self, project: Path, tmp_path: Path
     ) -> None:
@@ -335,6 +372,9 @@ def recorded_scan(tmp_path_factory: pytest.TempPathFactory) -> Path:
             limit=3,
             max_processes=1,
             display="none",
+            model="mockllm/model",
+            model_base_url="https://scan-secret-proxy.example",
+            model_args={"api_key": "sk-scan-secret"},
         )
     assert status.complete
     return Path(UPath(status.location).path)
@@ -503,9 +543,10 @@ def _all_bundle_text(bundle: Path) -> str:
 
 
 @pytest.mark.asyncio
-async def test_bundle_view_leaves_out_model_credentials(tmp_path: Path) -> None:
-    project_dir = tmp_path / "project"
-    (project_dir / "transcripts").mkdir(parents=True)
+async def test_bundle_view_leaves_out_model_credentials(
+    tmp_path: Path, recorded_scan: Path
+) -> None:
+    project_dir = _scan_project(tmp_path, recorded_scan)
     (project_dir / "scout.yaml").write_text(
         "transcripts: ./transcripts\n"
         "filter: task_set = 'x'\n"
@@ -518,8 +559,15 @@ async def test_bundle_view_leaves_out_model_credentials(tmp_path: Path) -> None:
         await bundle_view(config=ViewConfig(), output_dir=tmp_path / "out")
 
     text = _all_bundle_text(tmp_path / "out")
-    assert "sk-bundle-secret" not in text
-    assert "secret-proxy" not in text
+    assert (
+        json.loads((tmp_path / "out" / "api" / "manifest.json").read_text())["scans"][
+            "row_count"
+        ]
+        == 2
+    )
+    assert "mockllm/model" in text
+    for secret in ["sk-bundle-secret", "secret-proxy", "sk-scan-secret"]:
+        assert secret not in text
     config = json.loads((tmp_path / "out" / "api" / "config.json").read_text())
     assert config["filter"] == "task_set = 'x'"
     assert not (tmp_path / "out" / "api" / "project-config.json").exists()
@@ -537,8 +585,34 @@ async def test_bundle_view_reads_scans_under_a_path_with_spaces(
             output_dir=tmp_path / "out",
         )
 
-    manifest = json.loads((tmp_path / "out" / "api" / "manifest.json").read_text())
-    assert manifest["scans"]["row_count"] == 2
+    # config.json's scans dir is a URI with %20, which the viewer doesn't
+    # decode, so it asks for each scan by its whole location.
+    api = tmp_path / "out" / "api"
+    assert "my%20proj" in json.loads((api / "config.json").read_text())["scans"]["dir"]
+    scans = json.loads((api / "manifest.json").read_text())["scans"]
+    rows = json.loads(_decompress(api / scans["shards"][0]["path"]))
+    assert len(rows) == 2
+    assert sorted(p.name for p in (api / "scans" / "items").iterdir()) == sorted(
+        _key(row["location"]) for row in rows
+    )
+
+
+@pytest.mark.asyncio
+async def test_bundle_view_reads_scans_through_a_symlink(
+    tmp_path: Path, recorded_scan: Path
+) -> None:
+    project = _scan_project(tmp_path, recorded_scan)
+    (project / "scans").rename(tmp_path / "real-scans")
+    (project / "scans").symlink_to(tmp_path / "real-scans")
+
+    with chdir(str(project)):
+        await bundle_view(
+            config=ViewConfig(transcripts_cli="./transcripts", scans_cli="./scans"),
+            output_dir=tmp_path / "out",
+        )
+
+    items = tmp_path / "out" / "api" / "scans" / "items"
+    assert _key(f"group/{recorded_scan.name}") in [p.name for p in items.iterdir()]
 
 
 @pytest.mark.asyncio
@@ -599,21 +673,36 @@ async def test_bundle_view_fails_when_a_transcript_read_fails(
 
 
 @pytest.mark.asyncio
-async def test_bundle_view_reports_duplicate_transcript_ids(tmp_path: Path) -> None:
+async def test_bundle_view_lists_a_repeated_transcript_with_one_item(
+    tmp_path: Path,
+) -> None:
+    """A log and its retry can hold the same sample; both rows list, as live."""
     log = next(LOGS_DIR.glob("*.eval"))
     transcripts = tmp_path / "project" / "transcripts"
     for copy in ["a", "b"]:
         (transcripts / copy).mkdir(parents=True)
         shutil.copy(log, transcripts / copy / log.name)
 
-    with chdir(str(tmp_path / "project")), pytest.raises(ValueError, match="twice"):
+    with chdir(str(tmp_path / "project")):
         await bundle_view(
             config=ViewConfig(transcripts_cli="./transcripts"),
             output_dir=tmp_path / "out",
         )
 
+    api = tmp_path / "out" / "api"
+    catalog = json.loads((api / "manifest.json").read_text())["transcripts"]
+    items = list((api / "transcripts" / "items").iterdir())
+    assert catalog["row_count"] == 2 * len(items) > 0
+
 
 class TestCollectColumnValuesTypes:
     def test_keeps_booleans_apart_from_equal_numbers(self) -> None:
-        rows = [{"score": v} for v in [1, True, 0, False, 1.0]]
-        assert _collect_column_values(rows)["score"] == [0, 1, False, True]
+        rows = [{"score": v} for v in [1, True, 0, False, 1.0, "true", "1"]]
+        assert _collect_column_values(rows)["score"] == [
+            0,
+            1,
+            "1",
+            False,
+            "true",
+            True,
+        ]

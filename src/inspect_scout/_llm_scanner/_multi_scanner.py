@@ -378,13 +378,11 @@ def _panel(
     failures: list[dict[str, Any]] = []
     member_records: list[dict[str, Any]] = []
     for index, (member, outcome) in enumerate(zip(members, outcomes, strict=True)):
-        # A name given as a string is recorded as given: resolving it can fail,
-        # and that failure belongs to the member, which has already had it.
         model = member.model
         record: dict[str, Any] = {
             "model": model
-            if isinstance(model, str)
-            else str(get_model(role=model_role) if model is None else model),
+            if isinstance(model, str) and model_role is None
+            else str(get_model(model, role=model_role)),
             "epoch": member.epoch,
         }
         if isinstance(outcome, Exception):

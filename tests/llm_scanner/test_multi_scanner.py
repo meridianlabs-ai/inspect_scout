@@ -235,10 +235,10 @@ def test_epochs_are_cached_separately_when_the_scanner_does_not_set_cache(
         )
     row = scan_results_df(status.location).scanners["ambient_panel"].iloc[0]
     members = json.loads(row["metadata"])["panel"]["members"]
-    assert [m["result"]["explanation"] for m in members] == [
-        "ambient-0",
-        "ambient-1",
-        "ambient-2",
+    assert [(m["model"], m["result"]["explanation"]) for m in members] == [
+        ("mockllm/ambient", "ambient-0"),
+        ("mockllm/ambient", "ambient-1"),
+        ("mockllm/ambient", "ambient-2"),
     ]
 
 

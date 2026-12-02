@@ -171,6 +171,7 @@ def _results(values: list[JsonValue]) -> list[Result]:
         pytest.param(["A", None], None, id="none_counts_in_total"),
         pytest.param(["A", "A", None], "A", id="majority_despite_none"),
         pytest.param([False, False, True], False, id="falsy_value_wins"),
+        pytest.param([["A", "B"], ["C"], ["B", "A"]], ["A", "B"], id="label_order"),
         pytest.param([None, None], None, id="no_values"),
     ],
 )
@@ -186,10 +187,14 @@ async def test_majority_is_strict(values: list[JsonValue], expected: JsonValue) 
     [
         pytest.param(["A", "B", "B"], "B", id="most_common"),
         pytest.param([3.0, 3.0, 5.0], 3.0, id="numeric"),
+        pytest.param([2.0, 1, 1.0], 1, id="equal_numbers_are_one_vote"),
+        pytest.param([2, "1", "1", 1, 1.0, True], "1", id="types_vote_apart"),
+        pytest.param(
+            [["a", 1], ["b"], [1, "a"]], ["a", 1], id="other_lists_keep_order"
+        ),
         pytest.param(["A", "B"], "A", id="tie_to_first"),
         pytest.param([None, None, "A"], "A", id="none_does_not_vote"),
         pytest.param([True, False, True], True, id="boolean"),
-        pytest.param([["A", "B"], ["C"], ["B", "A"]], ["A", "B"], id="label_order"),
         pytest.param([None, None], None, id="no_values"),
     ],
 )

@@ -8,7 +8,7 @@ dispatch and resultset detection.
 import builtins
 import statistics
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Hashable
 from functools import partial
 from typing import NamedTuple, cast, get_args, get_origin
 
@@ -93,9 +93,19 @@ def _numeric(
     return _Reduced(value=computed, answer=str(computed))
 
 
-def _ballot(value: JsonValue) -> str:
-    """What a value votes for: a list of labels is the same vote in any order."""
-    return str(sorted(map(str, value)) if isinstance(value, list) else value)
+def _ballot(value: JsonValue) -> Hashable:
+    """What a value votes for.
+
+    Equal numbers are the same vote (``1`` and ``1.0``), as is a list of
+    labels in any order. Values of different types are never the same vote.
+    """
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, int | float):
+        return ("number", float(value))
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return ("labels", tuple(sorted(cast(list[str], value))))
+    return (type(value).__name__, str(value))
 
 
 def _vote(results: list[Result], *, strict: bool) -> _Reduced:

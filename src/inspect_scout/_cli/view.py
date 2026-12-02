@@ -28,6 +28,10 @@ class ViewGroup(click.Group):
         then fail to find a subcommand.
       - ``scout view PATH --port 8080`` would stop parsing options at
         PATH (click.Group sets ``allow_interspersed_args=False``).
+
+    A subcommand takes its own PROJECT_DIR and options, so nothing may come
+    before it. Subcommand names are therefore reserved as PROJECT_DIR; view a
+    directory named ``bundle`` as ``./bundle``.
     """
 
     # Let options appear anywhere on the command line — `scout view PATH
@@ -35,12 +39,58 @@ class ViewGroup(click.Group):
     allow_interspersed_args = True
 
     def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
-        for i, a in enumerate(args):
-            if a in self.commands:
-                rest = super().parse_args(ctx, args[:i])
-                ctx._protected_args = args[i:]
-                return rest
-        return super().parse_args(ctx, args)
+        index = self._subcommand_index(ctx, args)
+        if index is None:
+            return super().parse_args(ctx, args)
+        name = args[index]
+        if index > 0:
+            raise click.UsageError(
+                f"Put PROJECT_DIR and options after '{name}': "
+                f"scout view {name} [PROJECT_DIR] [OPTIONS]",
+                ctx,
+            )
+        # Apply the group's defaults, then hand the subcommand its tokens the
+        # way click.Group.parse_args does. Click 8.2+ keeps them in
+        # `_protected_args`; 8.1 has only `protected_args`.
+        super().parse_args(ctx, [])
+        protected = (
+            "_protected_args" if hasattr(ctx, "_protected_args") else "protected_args"
+        )
+        setattr(ctx, protected, [name])
+        ctx.args = args[1:]
+        return ctx.args
+
+    def _subcommand_index(self, ctx: click.Context, args: list[str]) -> int | None:
+        """Index of the first token naming a subcommand, skipping option values."""
+        takes_value = {
+            opt
+            for param in self.get_params(ctx)
+            if isinstance(param, click.Option) and not param.is_flag and not param.count
+            for opt in param.opts
+        }
+        skip_next = False
+        for i, arg in enumerate(args):
+            if skip_next:
+                skip_next = False
+            elif arg == "--":
+                return None
+            elif arg in takes_value:
+                skip_next = True
+            elif arg in self.commands:
+                return i
+        return None
+
+
+class _ProjectDirArgument(click.Argument):
+    """The group's PROJECT_DIR, left out of subcommand usage lines.
+
+    Click builds ``scout view bundle --help``'s usage from the parent's
+    arguments too, which would show ``scout view [PROJECT_DIR] bundle``, a
+    form ViewGroup rejects.
+    """
+
+    def get_usage_pieces(self, ctx: click.Context) -> list[str]:
+        return super().get_usage_pieces(ctx) if ctx.command is view_command else []
 
 
 @click.group(
@@ -48,7 +98,7 @@ class ViewGroup(click.Group):
     cls=ViewGroup,
     invoke_without_command=True,
 )
-@click.argument("project_dir", required=False, default=None)
+@click.argument("project_dir", required=False, default=None, cls=_ProjectDirArgument)
 @click.option(
     "-T",
     "--transcripts",

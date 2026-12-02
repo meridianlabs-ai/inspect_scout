@@ -585,15 +585,10 @@ async def test_bundle_view_reads_scans_under_a_path_with_spaces(
             output_dir=tmp_path / "out",
         )
 
-    # config.json's scans dir is a URI with %20, which the viewer doesn't
-    # decode, so it asks for each scan by its whole location.
-    api = tmp_path / "out" / "api"
-    assert "my%20proj" in json.loads((api / "config.json").read_text())["scans"]["dir"]
-    scans = json.loads((api / "manifest.json").read_text())["scans"]
-    rows = json.loads(_decompress(api / scans["shards"][0]["path"]))
-    assert len(rows) == 2
-    assert sorted(p.name for p in (api / "scans" / "items").iterdir()) == sorted(
-        _key(row["location"]) for row in rows
+    items = tmp_path / "out" / "api" / "scans" / "items"
+    assert sorted(p.name for p in items.iterdir()) == sorted(
+        _key(f"group/{name}")
+        for name in [recorded_scan.name, *(p.name for p in OLD_SCAN_DIR.iterdir())]
     )
 
 

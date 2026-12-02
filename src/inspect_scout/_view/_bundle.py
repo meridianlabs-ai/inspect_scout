@@ -15,7 +15,6 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path as PathlibPath
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote
 from uuid import uuid4
 
 import zstandard
@@ -512,21 +511,23 @@ async def _bundle_scans(
 ) -> dict[str, Any]:
     """Bake the scans catalog + per-scan status/dataframes/details.
 
-    ``scans_uri`` is the directory as ``config.json`` shows it; item
-    directories are keyed by each scan's location relative to it.
+    Item directories are keyed by each scan's path relative to the scans
+    directory. ``scans_uri`` is that directory as ``config.json`` shows it.
 
     Returns the CatalogManifest section for the bundle manifest.
     """
     from .._query import Query
     from .._scanjobs import scan_jobs_view
 
-    # The scan index cache is keyed by this string, so make it canonical
-    # ('./scans' would share one cache across projects).
-    async with await scan_jobs_view(str(UPath(scans_dir).resolve())) as view:
+    # Canonical, because the scan index cache is keyed by this string
+    # ('./scans' would share one cache across projects) and so that scan
+    # locations sit under it even when it is reached through a symlink.
+    scans_base = UPath(scans_dir).resolve()
+    async with await scan_jobs_view(str(scans_base)) as view:
         rows = [row async for row in view.select(Query())]
 
     for row in rows:
-        scan_rel = _viewer_relative_path(row.location, scans_uri)
+        scan_rel = UPath(row.location).relative_to(scans_base).as_posix()
         await _write_scan_item(
             location=row.location,
             item_dir=api_dir / "scans" / "items" / _base64url(scan_rel),
@@ -543,23 +544,6 @@ async def _bundle_scans(
         order_direction="DESC",
         shard_size=shard_size,
     )
-
-
-def _viewer_relative_path(location: str, base_uri: str) -> str:
-    """The scan path the viewer asks for: ``toRelativePath`` in @tsmono/util.
-
-    Mirrors it exactly, including returning ``location`` whole when it
-    doesn't start with ``base_uri`` (as happens when the base has ``%20``).
-    """
-    base = (base_uri if base_uri.endswith("/") else f"{base_uri}/").replace(
-        "file://", "", 1
-    )
-    path = (
-        unquote(location.replace("file://", "", 1))
-        if location.startswith("file://")
-        else location
-    )
-    return path[len(base) :] if path.startswith(base) else path
 
 
 async def _write_scan_item(

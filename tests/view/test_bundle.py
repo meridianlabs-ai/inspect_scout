@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+import click
 import pytest
 import zstandard
 from inspect_ai._util.path import chdir
@@ -158,3 +159,76 @@ async def test_bundle_view_end_to_end(tmp_path: Path) -> None:
 
     # scans section present (empty for this fixture project)
     assert manifest["scans"]["row_count"] == 0
+
+
+class TestForce:
+    async def _bundle(self, project: Path, output: Path, force: bool) -> None:
+        with chdir(str(project)):
+            await bundle_view(
+                config=ViewConfig(transcripts_cli=str(project / "transcripts")),
+                output_dir=output,
+                force=force,
+            )
+
+    @pytest.fixture
+    def project(self, tmp_path: Path) -> Path:
+        project = tmp_path / "project"
+        (project / "transcripts").mkdir(parents=True)
+        return project
+
+    @pytest.mark.asyncio
+    async def test_existing_dir_needs_force(
+        self, project: Path, tmp_path: Path
+    ) -> None:
+        output = tmp_path / "out"
+        output.mkdir()
+        with pytest.raises(click.UsageError, match="--force"):
+            await self._bundle(project, output, force=False)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("existing", ["empty", "bundle"])
+    async def test_force_replaces_empty_dir_or_previous_bundle(
+        self, project: Path, tmp_path: Path, existing: str
+    ) -> None:
+        output = tmp_path / "out"
+        output.mkdir()
+        if existing == "bundle":
+            await self._bundle(project, output, force=True)
+            (output / "stale.txt").write_text("old")
+
+        await self._bundle(project, output, force=True)
+
+        assert (output / "api" / "manifest.json").exists()
+        assert not (output / "stale.txt").exists()
+
+    @pytest.mark.asyncio
+    async def test_force_refuses_dir_that_is_not_a_bundle(
+        self, project: Path, tmp_path: Path
+    ) -> None:
+        output = tmp_path / "home"
+        output.mkdir()
+        (output / "notes.txt").write_text("keep me")
+
+        with pytest.raises(click.UsageError, match="not a Scout bundle"):
+            await self._bundle(project, output, force=True)
+        assert (output / "notes.txt").read_text() == "keep me"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("target", ["project", "transcripts", "parent"])
+    async def test_force_refuses_dir_holding_bundle_sources(
+        self, project: Path, tmp_path: Path, target: str
+    ) -> None:
+        output = {
+            "project": project,
+            "transcripts": project / "transcripts",
+            "parent": tmp_path,
+        }[target]
+        # Even a directory that looks like a previous bundle is kept.
+        (output / "api").mkdir()
+        (output / "api" / "manifest.json").write_text(
+            json.dumps({"format": BUNDLE_FORMAT, "version": BUNDLE_VERSION})
+        )
+
+        with pytest.raises(click.UsageError, match="contains"):
+            await self._bundle(project, output, force=True)
+        assert (project / "transcripts").is_dir()

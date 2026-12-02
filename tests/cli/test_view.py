@@ -190,3 +190,20 @@ def test_view_arguments_before_bundle_are_rejected(
     assert "after 'bundle'" in str(result.exception)
     assert view_calls == []
     assert bundle_calls == []
+
+
+@pytest.mark.parametrize(
+    "option", [["--shard-size", "0"], ["--shard-size", "-1"], ["--max-details", "-1"]]
+)
+def test_view_bundle_rejects_invalid_limits(
+    tmp_path: Path, option: list[str], bundle_calls: list[dict[str, Any]]
+) -> None:
+    result = CliRunner().invoke(
+        view_cli.view_command,
+        ["bundle", "-o", str(tmp_path / "out"), *option],
+        standalone_mode=False,
+    )
+
+    assert isinstance(result.exception, click.BadParameter)
+    assert bundle_calls == []
+    assert not (tmp_path / "out").exists()

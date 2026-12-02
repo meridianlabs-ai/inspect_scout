@@ -2,7 +2,6 @@
 
 from logging import getLogger
 from pathlib import Path
-from typing import Any
 
 import anyio
 import click
@@ -46,13 +45,13 @@ logger = getLogger(__name__)
 )
 @click.option(
     "--shard-size",
-    type=int,
+    type=click.IntRange(min=1),
     default=DEFAULT_SHARD_SIZE,
     help="Rows per catalog shard.",
 )
 @click.option(
     "--max-details",
-    type=int,
+    type=click.IntRange(min=0),
     default=None,
     help=(
         "Maximum number of scanner detail rows to pre-bake per scanner. "
@@ -113,7 +112,7 @@ async def _run_bundle(
     shard_size: int,
     max_details: int | None,
     force: bool,
-) -> Any:
+) -> None:
     await bundle_view(
         config=config,
         output_dir=output_dir,

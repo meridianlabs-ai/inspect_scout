@@ -66,24 +66,21 @@ async def bundle_view(
     """
     output_dir = PathlibPath(output_dir).resolve()
 
-    if output_dir.exists():
-        if not force:
-            raise click_usage_error(
-                f"Output directory already exists: {output_dir} "
-                "(use --force to overwrite)"
-            )
-        shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True)
+    # Resolve target directories from the view config (mirrors view server).
+    project = config.project or read_project()
+    transcripts_path = config.transcripts_cli or project.transcripts
+    scans_path = config.scans_cli or project.scans or DEFAULT_SCANS_DIR
+
+    _prepare_output_dir(
+        output_dir,
+        force=force,
+        sources=[PathlibPath.cwd(), transcripts_path, scans_path],
+    )
 
     api_dir = output_dir / "api"
     api_dir.mkdir()
 
     display().print(f"Bundling scout view to {output_dir}")
-
-    # Resolve target directories from the view config (mirrors view server).
-    project = config.project or read_project()
-    transcripts_path = config.transcripts_cli or project.transcripts
-    scans_path = config.scans_cli or project.scans or DEFAULT_SCANS_DIR
 
     # 1. Copy the frontend dist and inject the scout_context boot tag.
     dist_dir = _resolve_dist_directory()
@@ -139,6 +136,58 @@ def click_usage_error(message: str) -> Exception:
     import click
 
     return click.UsageError(message)
+
+
+def _prepare_output_dir(
+    output_dir: PathlibPath,
+    force: bool,
+    sources: list[PathlibPath | str | None],
+) -> None:
+    """Create an empty ``output_dir``, replacing it only when that is safe.
+
+    ``--force`` deletes an existing directory only if it is empty or a
+    previous bundle, and never one that holds the project or the
+    transcripts or scans being bundled.
+    """
+    if output_dir.exists():
+        if not force:
+            raise click_usage_error(
+                f"Output directory already exists: {output_dir} "
+                "(use --force to overwrite)"
+            )
+        for source in sources:
+            source_path = _local_path(source)
+            if source_path is not None and (
+                source_path == output_dir or output_dir in source_path.parents
+            ):
+                raise click_usage_error(
+                    f"Refusing to replace {output_dir}: it contains {source_path}"
+                )
+        if any(output_dir.iterdir()) and not _is_bundle(output_dir):
+            raise click_usage_error(
+                f"Refusing to replace {output_dir}: it is not empty and is not "
+                "a Scout bundle"
+            )
+        shutil.rmtree(output_dir)
+    output_dir.mkdir(parents=True)
+
+
+def _local_path(location: PathlibPath | str | None) -> PathlibPath | None:
+    """Resolve a local directory location; None for remote or missing ones."""
+    if location is None:
+        return None
+    path = UPath(location)
+    if path.protocol not in ("", "file"):
+        return None
+    return PathlibPath(path.path).resolve()
+
+
+def _is_bundle(directory: PathlibPath) -> bool:
+    try:
+        manifest = json.loads((directory / "api" / "manifest.json").read_bytes())
+    except (OSError, ValueError):
+        return False
+    return isinstance(manifest, dict) and manifest.get("format") == BUNDLE_FORMAT
 
 
 # ---- output helpers --------------------------------------------------------

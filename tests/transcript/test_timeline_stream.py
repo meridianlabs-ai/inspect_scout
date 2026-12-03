@@ -12,7 +12,11 @@ from inspect_ai.model import ChatMessageSystem
 from inspect_scout._transcript.timeline import TimelineSpan, _walk_spans
 from inspect_scout._transcript.types import Transcript, TranscriptInfo
 
-from tests.transcript.fixtures_agentic import agentic_events, agentic_transcript
+from tests.transcript.fixtures_agentic import (
+    agentic_events,
+    agentic_transcript,
+    trailing_tool_result_events,
+)
 
 
 def _classify(name: str, event: ModelEvent) -> object:
@@ -160,7 +164,7 @@ def test_selection_uuidless_raises() -> None:
     """
     from inspect_scout._transcript.timeline_stream import (
         _StubSkeletonUnsupported,
-        needed_model_event_uuids,
+        needed_event_uuids,
     )
 
     events = agentic_events()
@@ -168,7 +172,7 @@ def test_selection_uuidless_raises() -> None:
     events = [e.model_copy(update={"uuid": None}) if e is target else e for e in events]
     tree = timeline_build(events)
     with pytest.raises(_StubSkeletonUnsupported):
-        needed_model_event_uuids(tree.root, compaction="last", depth=None)
+        needed_event_uuids(tree.root, compaction="last", depth=None)
 
 
 def _info(transcript: Transcript) -> TranscriptInfo:
@@ -254,6 +258,70 @@ async def test_stream_equals_materialized_segments(
         assert _scrub_agent_result(s_seg.span.model_dump()) == _scrub_agent_result(
             m_seg.span.model_dump()
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compaction", ["all", "last", 2])
+@pytest.mark.parametrize("depth", [None, 1])
+async def test_stream_equals_materialized_segments_trailing_tool_results(
+    compaction: Literal["all", "last"] | int, depth: int | None
+) -> None:
+    """A tool result after a conversation's last call reads the same streamed.
+
+    `span_messages` rebuilds such a result from its `ToolEvent`, which pass 1
+    stubs to an empty result, so the streamed path must substitute the full
+    event back in for the root conversation and for a tool-spawned sub-agent's
+    (which `depth=1` leaves out on both paths).
+    """
+    from inspect_scout._scanner.extract import message_numbering
+    from inspect_scout._transcript.handle import MaterializedTranscriptHandle
+    from inspect_scout._transcript.messages import transcript_messages
+    from inspect_scout._transcript.timeline import TimelineMessages
+    from inspect_scout._transcript.timeline_stream import stream_timeline_messages
+
+    payload = "trailing-result-" + "x" * 200
+    transcript = Transcript.model_construct(
+        transcript_id="trailing-1",
+        messages=[],
+        events=trailing_tool_result_events(big_payload=payload),
+        timelines=[],
+        metadata={},
+    )
+
+    async def load() -> Transcript:
+        return transcript
+
+    handle = MaterializedTranscriptHandle(load, _info(transcript))
+
+    def numbering() -> Any:  # fresh numbering scope per path
+        return message_numbering()[0]
+
+    streamed = [
+        (seg.span.id, seg.messages_str)
+        async for seg in stream_timeline_messages(
+            handle,
+            messages_as_str=numbering(),
+            model="mockllm/model",
+            compaction=compaction,
+            depth=depth,
+        )
+    ]
+    materialized: list[tuple[str, str]] = []
+    async for seg in transcript_messages(
+        transcript,
+        messages_as_str=numbering(),
+        model="mockllm/model",
+        compaction=compaction,
+        depth=depth,
+    ):
+        assert isinstance(seg, TimelineMessages)
+        materialized.append((seg.span.id, seg.messages_str))
+
+    # Non-vacuous: each scanned conversation's trailing result reaches
+    # scanner input (the sub-agent's only when depth admits it).
+    expected_results = 1 if depth == 1 else 2
+    assert sum(text.count(payload) for _, text in materialized) == expected_results
+    assert streamed == materialized
 
 
 LOGS_DIR = Path(__file__).parent.parent / "recorder" / "logs"

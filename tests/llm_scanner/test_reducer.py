@@ -1,5 +1,6 @@
 """Tests for ResultReducer and reducer dispatch."""
 
+from collections.abc import Awaitable, Callable
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
@@ -62,18 +63,6 @@ class TestMedian:
         ]
         r = await ResultReducer.median(results)
         assert r.value == 4.0
-
-
-class TestMode:
-    @pytest.mark.anyio
-    async def test_mode(self) -> None:
-        results = [
-            Result(value=3.0, answer="3"),
-            Result(value=3.0, answer="3"),
-            Result(value=5.0, answer="5"),
-        ]
-        r = await ResultReducer.mode(results)
-        assert r.value == 3.0
 
 
 class TestMax:
@@ -236,102 +225,99 @@ class TestUnion:
 
 
 # ---------------------------------------------------------------------------
-# Last reducer
+# Voting and set reducers
 # ---------------------------------------------------------------------------
 
 
-class TestMajority:
-    @pytest.mark.anyio
-    async def test_clear_winner(self) -> None:
-        results = [
-            Result(value="A", answer="A"),
-            Result(value="A", answer="A"),
-            Result(value="B", answer="B"),
-        ]
-        r = await ResultReducer.majority(results)
-        assert r.value == "A"
-        assert r.answer == "A"
+def _results(values: list[JsonValue]) -> list[Result]:
+    return [Result(value=v, answer=None if v is None else str(v)) for v in values]
 
-    @pytest.mark.anyio
-    async def test_tie_broken_by_last(self) -> None:
-        results = [
-            Result(value="A", answer="A"),
-            Result(value="B", answer="B"),
-        ]
-        r = await ResultReducer.majority(results)
-        assert r.value == "B"
-        assert r.answer == "B"
 
-    @pytest.mark.anyio
-    async def test_all_different(self) -> None:
-        results = [
-            Result(value="A", answer="A"),
-            Result(value="B", answer="B"),
-            Result(value="C", answer="C"),
-        ]
-        r = await ResultReducer.majority(results)
-        assert r.value == "C"
-        assert r.answer == "C"
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        pytest.param(["A", "A", "B"], "A", id="two_of_three"),
+        pytest.param(["A", "B"], None, id="one_of_two"),
+        pytest.param(["A", "A", "B", "B", "C"], None, id="tie"),
+        pytest.param(["A", None], None, id="none_counts_in_total"),
+        pytest.param(["A", "A", None], "A", id="majority_despite_none"),
+        pytest.param([False, False, True], False, id="falsy_value_wins"),
+        pytest.param([["A", "B"], ["C"], ["B", "A"]], ["A", "B"], id="label_order"),
+        pytest.param([None, None], None, id="no_values"),
+    ],
+)
+async def test_majority_is_strict(values: list[JsonValue], expected: JsonValue) -> None:
+    r = await ResultReducer.majority(_results(values))
+    assert r.value == expected
+    assert r.answer == (None if expected is None else str(expected))
 
-    @pytest.mark.anyio
-    async def test_tie_last_result_not_in_winners(self) -> None:
-        """When last result isn't among tied winners, pick last tied winner."""
-        results = [
-            Result(value="A", answer="A"),
-            Result(value="A", answer="A"),
-            Result(value="B", answer="B"),
-            Result(value="B", answer="B"),
-            Result(value="C", answer="C"),
-        ]
-        r = await ResultReducer.majority(results)
-        # A and B are tied; last tied winner is B (index 3), not C (index 4)
-        assert r.value == "B"
-        assert r.answer == "B"
 
-    @pytest.mark.anyio
-    @pytest.mark.parametrize(
-        ("values", "expected"),
-        [
-            pytest.param(["A", None, None], "A", id="unparsed_outnumber_label"),
-            pytest.param(["A", "A", None, None, "B"], "A", id="unparsed_tie_label"),
-            pytest.param(["A", None], "A", id="unparsed_last"),
-            pytest.param(["A", "B", None], "B", id="tie_broken_by_last_parsed"),
-        ],
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        pytest.param(["A", "B", "B"], "B", id="most_common"),
+        pytest.param([3.0, 3.0, 5.0], 3.0, id="numeric"),
+        pytest.param([2.0, 1, 1.0], 1, id="equal_numbers_are_one_vote"),
+        pytest.param([2, "1", "1", 1, 1.0, True], "1", id="types_vote_apart"),
+        pytest.param(
+            [["a", 1], ["b"], [1, "a"]], ["a", 1], id="other_lists_keep_order"
+        ),
+        pytest.param(["A", "B"], "A", id="tie_to_first"),
+        pytest.param([None, None, "A"], "A", id="none_does_not_vote"),
+        pytest.param([True, False, True], True, id="boolean"),
+        pytest.param([None, None], None, id="no_values"),
+    ],
+)
+async def test_mode_any_value(values: list[JsonValue], expected: JsonValue) -> None:
+    r = await ResultReducer.mode(_results(values))
+    assert r.value == expected
+
+
+@pytest.mark.anyio
+async def test_mode_answer_is_from_first_winner() -> None:
+    r = await ResultReducer.mode(
+        [Result(value="A", answer="first"), Result(value="A", answer="second")]
     )
-    async def test_unparsed_segments_do_not_vote(
-        self, values: list[str | None], expected: str
-    ) -> None:
-        """A segment whose answer failed to parse (value None) is not a vote."""
-        results = [Result(value=v, answer=v) for v in values]
-        r = await ResultReducer.majority(results)
-        assert r.value == expected
-        assert r.answer == expected
+    assert r.answer == "first"
 
-    @pytest.mark.anyio
-    async def test_all_unparsed_returns_last(self) -> None:
-        results = [
-            Result(value=None, answer=None, explanation="first"),
-            Result(value=None, answer=None, explanation="second"),
-        ]
-        r = await ResultReducer.majority(results)
-        assert r.value is None
-        assert r.explanation == "second"
 
-    @pytest.mark.anyio
-    @pytest.mark.parametrize(
-        ("value", "answer"),
-        [
-            pytest.param(False, "No", id="false"),
-            pytest.param(0, "0", id="zero"),
-            pytest.param("", "", id="empty_string"),
-        ],
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("values", "expected", "answer"),
+    [
+        pytest.param(
+            [["b", "a", "c"], ["a", "b"], None, ["b", "a", "d"]],
+            ["b", "a"],
+            "b, a",
+            id="common_items_in_first_order",
+        ),
+        pytest.param([["a"], ["b"]], [], None, id="nothing_in_common"),
+        pytest.param([None, "x"], [], None, id="no_lists"),
+    ],
+)
+async def test_intersection(
+    values: list[JsonValue], expected: list[str], answer: str | None
+) -> None:
+    r = await ResultReducer.intersection(_results(values))
+    assert r.value == expected
+    assert r.answer == answer
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "reducer",
+    [ResultReducer.mean, ResultReducer.median, ResultReducer.max, ResultReducer.min],
+)
+async def test_numeric_reducers_without_numbers_are_none(
+    reducer: Callable[[list[Result]], Awaitable[Result]],
+) -> None:
+    r = await reducer(
+        [Result(value=None, explanation="a"), Result(value="x", explanation="b")]
     )
-    async def test_falsy_values_still_vote(self, value: JsonValue, answer: str) -> None:
-        """Only ``None`` means unparsed; a falsy value is a real vote."""
-        results = [Result(value=value, answer=answer), Result(value=None, answer=None)]
-        r = await ResultReducer.majority(results)
-        assert r.value == value
-        assert r.answer == answer
+    assert r.value is None
+    assert r.explanation == "[Segment 1]\na\n\n[Segment 2]\nb"
 
 
 # ---------------------------------------------------------------------------
@@ -434,7 +420,7 @@ class TestDefaultReducer:
         assert reducer is not ResultReducer.last
 
     def test_labels(self) -> None:
-        assert default_reducer(["A", "B", "C"]) is ResultReducer.majority
+        assert default_reducer(["A", "B", "C"]) is ResultReducer.mode
 
     def test_multi_label(self) -> None:
         assert (

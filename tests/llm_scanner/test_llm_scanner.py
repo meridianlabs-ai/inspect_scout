@@ -1,5 +1,6 @@
 """Tests for llm_scanner: content attr, integration."""
 
+from functools import wraps
 from unittest.mock import patch
 
 import pytest
@@ -13,8 +14,11 @@ from inspect_ai.model import (
 )
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.tool import ToolChoice, ToolInfo
-from inspect_scout import Result, llm_scanner
-from inspect_scout._llm_scanner._llm_scanner import render_scanner_prompt
+from inspect_scout import Result, Scanner, llm_scanner, scanner
+from inspect_scout._llm_scanner._llm_scanner import (
+    llm_scanner_args,
+    render_scanner_prompt,
+)
 from inspect_scout._llm_scanner.answer import answer_from_argument
 from inspect_scout._llm_scanner.prompt import DEFAULT_SCANNER_TEMPLATE
 from inspect_scout._scanner.scanner import SCANNER_CONTENT_ATTR, scanner_create
@@ -436,3 +440,31 @@ def test_invalid_preprocessor_options_fail_when_built(
             "inspect_scout/llm_scanner",
             {"question": "q?", "answer": "boolean", "preprocessor": preprocessor},
         )
+
+
+# ---------------------------------------------------------------------------
+# recorded arguments
+# ---------------------------------------------------------------------------
+
+
+def test_recorded_args_follow_the_scan_function_only() -> None:
+    """Raw arguments survive a pass-through wrapper but not one that adds logic."""
+
+    @scanner(messages="all")
+    def passes_through() -> Scanner[Transcript]:
+        return llm_scanner(question="q?", answer="boolean", retry_refusals=True)
+
+    @scanner(messages="all")
+    def adds_logic() -> Scanner[Transcript]:
+        inner = llm_scanner(question="q?", answer="boolean")
+
+        @wraps(inner)
+        async def scan(transcript: Transcript) -> Result:
+            return Result(value=None)
+
+        return scan
+
+    args = llm_scanner_args(passes_through())
+    assert args is not None
+    assert args["retry_refusals"] is True
+    assert llm_scanner_args(adds_logic()) is None

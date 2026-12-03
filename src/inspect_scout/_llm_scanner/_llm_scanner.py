@@ -1,3 +1,4 @@
+import weakref
 from logging import getLogger
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, cast, overload
 
@@ -112,6 +113,20 @@ async def _scan_segments_bounded(
 
     # Reduction is order-sensitive, so undo the completion-order interleaving.
     return [(span_id, r) for _, span_id, r in sorted(indexed, key=lambda t: t[0])]
+
+
+# The arguments each `llm_scanner` scan function was built with, so that
+# `multi_scanner` can build variations of it. Keyed by identity rather than
+# stored on the function: `functools.wraps` copies `__dict__`, so an attribute
+# would leak onto a wrapper that adds its own logic, which a rebuild would drop.
+_LLM_SCANNER_ARGS: "weakref.WeakKeyDictionary[Callable[..., Any], dict[str, Any]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def llm_scanner_args(scanner: Callable[..., Any]) -> dict[str, Any] | None:
+    """The arguments `scanner` was built with, or None if `llm_scanner` did not build it."""
+    return _LLM_SCANNER_ARGS.get(scanner)
 
 
 def _must_materialize(handle: TranscriptHandle, full_transcript_needed: bool) -> bool:
@@ -253,10 +268,11 @@ def llm_scanner(
             When set, the model is resolved via ``get_model(model, role=model_role)``
             at scan time, allowing deferred role resolution when roles are not yet
             available at scanner construction time.
-        cache: Response caching policy for the judge model call. Pass
-            ``True`` for default caching, a :class:`CachePolicy` for explicit
-            expiry/scope, or ``None`` (default) for no caching. Threaded
-            through to ``model.generate()`` via ``GenerateConfig.cache``.
+        cache: Response caching policy for the judge model call, and for
+            the default synthesis call that combines a segmented ``"string"``
+            answer. Pass ``True`` for default caching, a :class:`CachePolicy`
+            for explicit expiry/scope, or ``None`` (default) for no caching.
+            Threaded through to ``model.generate()`` via ``GenerateConfig.cache``.
         retry_refusals: Retry model refusals. Pass an ``int`` for number of retries (defaults to 3). Pass ``True`` to use the default or ``False`` to not retry refusals. If the limit of refusals is exceeded then a ``RuntimeError`` is raised.
         name: Scanner name.
             Use this to assign a name when passing ``llm_scanner()`` directly to ``scan()`` rather than delegating to it from another scanner.
@@ -312,6 +328,9 @@ def llm_scanner(
         A ``Scanner`` function that analyzes Transcript instances and returns
         ``Result`` (single segment) or ``list[Result]`` (multiple segments).
     """
+    # Must stay first: locals() is exactly the arguments here, un-normalized.
+    args = dict(locals())
+
     check_nonce(nonce)
     preprocessor = as_messages_preprocessor(preprocessor)
 
@@ -488,6 +507,7 @@ def llm_scanner(
                 timeline=bool(source_transcript.timelines),
                 answer=answer,
                 reducer=reducer,
+                cache=cache,
             )
 
         if handle is not None:
@@ -536,6 +556,7 @@ def llm_scanner(
                 timeline=False,
                 answer=answer,
                 reducer=reducer,
+                cache=cache,
             )
 
         return await scan_materialized(info_transcript)
@@ -556,6 +577,8 @@ def llm_scanner(
     # Vouch either way: a callable template or a timeline request needs the
     # whole transcript, and "unsafe" must be a recorded verdict, not silence.
     mark_streaming_support(scan, not full_transcript_needed)
+
+    _LLM_SCANNER_ARGS[scan] = args
 
     return scan
 

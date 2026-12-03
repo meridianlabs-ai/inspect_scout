@@ -89,17 +89,21 @@ async def bundle_view(
 
     display().print(f"Bundling scout view to {output_dir}")
     output_dir.parent.mkdir(parents=True, exist_ok=True)
+    claimed = _claim_output_dir(output_dir)
     staging = output_dir.with_name(f".{output_dir.name}.partial-{uuid4().hex[:8]}")
     staging.mkdir()
     try:
         manifest = await _write_bundle(
             config, dirs, staging, shard_size=shard_size, max_details=max_details
         )
-        # Check again: the destination may have appeared during the build.
-        _check_output_dir(output_dir, force=force, sources=sources)
-        if output_dir.exists():
-            shutil.rmtree(output_dir)
-        staging.rename(output_dir)
+        if not claimed:
+            # --force: check again in case the destination changed meanwhile.
+            _check_output_dir(output_dir, force=force, sources=sources)
+        _swap_in(staging, output_dir)
+    except BaseException:
+        if claimed and output_dir.is_dir() and not any(output_dir.iterdir()):
+            output_dir.rmdir()
+        raise
     finally:
         if staging.exists():
             shutil.rmtree(staging)
@@ -140,6 +144,9 @@ async def _write_bundle(
     if dirs.transcripts is not None:
         manifest["transcripts"] = await _bundle_transcripts(
             transcripts_dir=dirs.transcripts,
+            transcripts_uri=app_config.transcripts.dir
+            if app_config.transcripts
+            else dirs.transcripts,
             api_dir=api_dir,
             shard_size=shard_size,
         )
@@ -205,6 +212,35 @@ def _check_output_dir(
             f"Refusing to replace {output_dir}: it is not empty and is not "
             "a Scout bundle"
         )
+
+
+def _claim_output_dir(output_dir: PathlibPath) -> bool:
+    """Create ``output_dir`` if it doesn't exist; return whether this run did.
+
+    Claiming a new destination up front means two runs can't both write to
+    it without ``--force``.
+    """
+    if output_dir.exists():
+        return False
+    try:
+        output_dir.mkdir()
+    except FileExistsError as ex:
+        raise BundleOutputError(
+            f"Output directory already exists: {output_dir} (use --force to overwrite)"
+        ) from ex
+    return True
+
+
+def _swap_in(staging: PathlibPath, output_dir: PathlibPath) -> None:
+    """Replace ``output_dir`` with ``staging``, keeping it if the move fails."""
+    previous = output_dir.with_name(f".{output_dir.name}.old-{uuid4().hex[:8]}")
+    output_dir.rename(previous)
+    try:
+        staging.rename(output_dir)
+    except BaseException:
+        previous.rename(output_dir)
+        raise
+    shutil.rmtree(previous)
 
 
 def _local_path(location: str | PathlibPath | None) -> PathlibPath | None:
@@ -297,10 +333,14 @@ def _write_catalog(
     """Shard catalog rows and return the CatalogManifest section.
 
     Rows are written globally sorted ascending by ``order_column`` (nulls
-    first) so the viewer can serve default-order pages from a subset of
-    shards using the recorded per-shard min/max.
+    first), then by ``id_column``, so the viewer can serve default-order
+    pages from a subset of shards using the recorded per-shard min/max, and
+    the same input always gives the same shards.
     """
-    rows = sorted(rows, key=lambda r: _sort_key(r.get(order_column)))
+    rows = sorted(
+        rows,
+        key=lambda r: (_sort_key(r.get(order_column)), _sort_key(r.get(id_column))),
+    )
 
     shards: list[dict[str, Any]] = []
     for i in range(0, len(rows), shard_size):
@@ -406,10 +446,13 @@ def _inject_bundle_context(index_path: PathlibPath, policy: str | None) -> None:
 
 async def _bundle_transcripts(
     transcripts_dir: str,
+    transcripts_uri: str,
     api_dir: PathlibPath,
     shard_size: int,
 ) -> dict[str, Any]:
     """Bake the transcripts catalog + per-transcript item files.
+
+    ``transcripts_uri`` is the directory as ``config.json`` shows it.
 
     Returns the CatalogManifest section for the bundle manifest.
     """
@@ -421,7 +464,7 @@ async def _bundle_transcripts(
             rows,
             api_dir=api_dir,
             section="transcripts",
-            dir_uri=transcripts_dir,
+            dir_uri=transcripts_uri,
             id_column="transcript_id",
             order_column="date",
             order_direction="DESC",

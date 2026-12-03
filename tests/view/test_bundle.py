@@ -97,6 +97,21 @@ class TestSortKey:
 
 
 class TestWriteCatalog:
+    def test_orders_ties_by_id(self, tmp_path: Path) -> None:
+        rows = [{"transcript_id": tid, "date": "2026-01-01"} for tid in ["c", "a", "b"]]
+        manifest = _write_catalog(
+            rows,
+            api_dir=tmp_path,
+            section="transcripts",
+            dir_uri="/transcripts",
+            id_column="transcript_id",
+            order_column="date",
+            order_direction="DESC",
+            shard_size=10,
+        )
+        shard = json.loads(_decompress(tmp_path / manifest["shards"][0]["path"]))
+        assert [r["transcript_id"] for r in shard] == ["a", "b", "c"]
+
     def test_shards_sorted_with_stats(self, tmp_path: Path) -> None:
         rows = [
             {"transcript_id": f"t{i}", "date": f"2026-01-{i + 1:02d}", "model": "m"}
@@ -175,6 +190,7 @@ async def test_bundle_view_end_to_end(tmp_path: Path) -> None:
     assert manifest["version"] == BUNDLE_VERSION
 
     transcripts = manifest["transcripts"]
+    assert transcripts["dir"] == LOGS_DIR.resolve().as_uri()
     assert transcripts["id_column"] == "transcript_id"
     assert transcripts["default_order"] == {"column": "date", "direction": "DESC"}
     assert transcripts["row_count"] > 0
@@ -284,24 +300,51 @@ class TestForce:
         assert sorted(p.name for p in tmp_path.iterdir()) == ["out", "project"]
 
     @pytest.mark.asyncio
-    async def test_refuses_a_destination_created_during_the_build(
+    async def test_a_concurrent_build_cannot_take_the_destination(
         self, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import inspect_scout._view._bundle as bundle_module
 
         output = tmp_path / "out"
         real_write_bundle = bundle_module._write_bundle
+        second_build: list[BaseException] = []
 
         async def racing_write_bundle(*args: Any, **kwargs: Any) -> dict[str, Any]:
             manifest = await real_write_bundle(*args, **kwargs)
-            output.mkdir()
-            (output / "other.txt").write_text("another build")
+            monkeypatch.setattr(bundle_module, "_write_bundle", real_write_bundle)
+            try:
+                await self._bundle(project, output, force=False)
+            except BundleOutputError as ex:
+                second_build.append(ex)
             return manifest
 
         monkeypatch.setattr(bundle_module, "_write_bundle", racing_write_bundle)
-        with pytest.raises(BundleOutputError, match="already exists"):
-            await self._bundle(project, output, force=False)
-        assert (output / "other.txt").read_text() == "another build"
+        await self._bundle(project, output, force=False)
+
+        assert len(second_build) == 1
+        assert (output / "api" / "manifest.json").exists()
+
+    @pytest.mark.asyncio
+    async def test_failed_swap_keeps_the_previous_bundle(
+        self, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        output = tmp_path / "out"
+        await self._bundle(project, output, force=False)
+        manifest = (output / "api" / "manifest.json").read_text()
+
+        real_rename = Path.rename
+
+        def failing_rename(self: Path, target: Any) -> Path:
+            if self.name.startswith(".out.partial-"):
+                raise OSError("cross-device link")
+            return real_rename(self, target)
+
+        monkeypatch.setattr(Path, "rename", failing_rename)
+        with pytest.raises(OSError, match="cross-device"):
+            await self._bundle(project, output, force=True)
+
+        assert (output / "api" / "manifest.json").read_text() == manifest
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["out", "project"]
 
     @pytest.mark.asyncio
     async def test_force_protects_sources_given_as_local_uris(

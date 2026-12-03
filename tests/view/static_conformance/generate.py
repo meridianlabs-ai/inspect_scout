@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import anyio
 import zstandard
@@ -229,9 +230,10 @@ def _copy_catalogs(src: Path, dst: Path, work_root: str) -> None:
         data = path.read_bytes()
         if path.suffix == ".zst":
             data = _decompress(data)
-        text = PARQUET_FILE_NAME.sub(
-            "transcripts_fixture.parquet", data.decode().replace(work_root, ROOT)
-        )
+        text = data.decode()
+        for spelling in (work_root, quote(work_root)):
+            text = text.replace(spelling, ROOT)
+        text = PARQUET_FILE_NAME.sub("transcripts_fixture.parquet", text)
         if rel.as_posix() == "manifest.json":
             manifest = json.loads(text)
             manifest["generated_at"] = GENERATED_AT

@@ -1516,9 +1516,11 @@ async def _resolve_worklist(
         with open(worklist, "r") as f:
             contents = f.read().strip()
 
-        if contents.startswith("["):
+        # try JSON first so JSON files keep JSON semantics, then fall back to
+        # YAML (e.g. a flow sequence with single-quoted strings starts with "[")
+        try:
             data = json.loads(contents)
-        else:
+        except json.JSONDecodeError:
             data = yaml.safe_load(contents)
 
         if not isinstance(data, list):

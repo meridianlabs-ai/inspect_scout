@@ -67,6 +67,8 @@ class _Reduced(NamedTuple):
     answer: str | None
     winner: int | None = None
     """Index of the input whose value won, for reducers that pick one."""
+    parsed: bool | None = None
+    """The boolean answer behind a converted ``value``, if there was one."""
 
 
 def _build_result(results: list[Result], reduced: _Reduced) -> Result:
@@ -74,6 +76,7 @@ def _build_result(results: list[Result], reduced: _Reduced) -> Result:
     return Result(
         value=reduced.value,
         answer=reduced.answer,
+        parsed=reduced.parsed,
         explanation=_merge_explanations(results),
         metadata=_merge_metadata(results),
         references=_merge_references(results),
@@ -154,8 +157,26 @@ def _intersection(results: list[Result]) -> _Reduced:
 
 
 def _any(results: list[Result]) -> _Reduced:
-    value = builtins.any(r.value is True for r in results)
-    return _Reduced(value=value, answer="Yes" if value else "No")
+    selected: Result | None = None
+    value = False
+    for result in results:
+        # Conversion can map True to any float, including zero. Use the
+        # parsed answer when available rather than the converted score.
+        boolean = result.parsed if isinstance(result.parsed, bool) else result.value
+        if isinstance(boolean, bool):
+            # A failed parse's fallback must not replace a converted No.
+            if boolean or selected is None or isinstance(result.parsed, bool):
+                selected = result
+            value = boolean
+            if value:
+                break
+    return _Reduced(
+        value=selected.value if selected is not None else False,
+        answer="Yes" if value else "No",
+        parsed=value
+        if selected is not None and isinstance(selected.parsed, bool)
+        else None,
+    )
 
 
 PANEL_REDUCERS: dict[str, Callable[[list[Result]], _Reduced]] = {
@@ -212,7 +233,7 @@ class ResultReducer:
 
     @staticmethod
     async def any(results: list[Result]) -> Result:
-        """Boolean OR — True if any result is True."""
+        """Boolean OR, preserving the selected answer's numeric conversion."""
         return _build_result(results, _any(results))
 
     @staticmethod

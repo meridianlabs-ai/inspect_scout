@@ -1,0 +1,51 @@
+{
+  "format": "scout-static-bundle",
+  "version": 1,
+  "generated_at": "2026-01-01T00:00:00+00:00",
+  "transcripts": {
+    "dir": "./transcripts",
+    "id_column": "transcript_id",
+    "row_count": 60,
+    "default_order": {
+      "column": "date",
+      "direction": "DESC"
+    },
+    "shards": [
+      {
+        "path": "transcripts/catalog/shard-0000.json.zst",
+        "row_count": 16,
+        "min": null,
+        "max": "2025-01-01 00:00:00+00:00"
+      },
+      {
+        "path": "transcripts/catalog/shard-0001.json.zst",
+        "row_count": 16,
+        "min": "2025-01-01 00:00:00+00:00",
+        "max": "2025-01-01T00:00:00.000Z"
+      },
+      {
+        "path": "transcripts/catalog/shard-0002.json.zst",
+        "row_count": 16,
+        "min": "2025-01-01T00:00:00.000Z",
+        "max": "2025-01-01T05:00:00+05:00"
+      },
+      {
+        "path": "transcripts/catalog/shard-0003.json.zst",
+        "row_count": 12,
+        "min": "2025-01-01T05:00:00+05:00",
+        "max": "2025-06-15T12:30:00+00:00"
+      }
+    ],
+    "column_values": "transcripts/columns.json"
+  },
+  "scans": {
+    "dir": "file:///scout-conformance/parquet/project/scans",
+    "id_column": "scan_id",
+    "row_count": 0,
+    "default_order": {
+      "column": "timestamp",
+      "direction": "DESC"
+    },
+    "shards": []
+  }
+}

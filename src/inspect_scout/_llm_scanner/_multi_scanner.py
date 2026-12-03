@@ -231,6 +231,7 @@ def multi_scanner(
             result = Result(
                 value=reduced.value,
                 answer=reduced.answer,
+                parsed=reduced.parsed,
                 explanation=_merge_explanations(results, heading="Member"),
                 references=_merge_references(results),
             )

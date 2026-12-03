@@ -141,6 +141,35 @@ async def test_two_members_disagree(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "true_score", "false_score"),
+    [
+        pytest.param("yes", 1.0, 0.0, id="yes_scores_high"),
+        pytest.param("yes", 0.0, 1.0, id="yes_scores_low"),
+        pytest.param("no", -2.0, 3.0, id="no_scores_high"),
+    ],
+)
+async def test_any_panel_of_scored_booleans_survives_a_later_any(
+    answer: str, true_score: float, false_score: float
+) -> None:
+    result = await multi_scanner(
+        llm_scanner(
+            question="Is it?",
+            answer="boolean",
+            model=_judge("j", answer),
+            value_to_float=lambda value: true_score if value else false_score,
+        ),
+        epochs=2,
+        reducer="any",
+    )(TRANSCRIPT)
+    assert isinstance(result, Result)
+
+    reduced = await ResultReducer.any([result])
+
+    assert (reduced.value, reduced.answer) == (result.value, result.answer)
+
+
+@pytest.mark.asyncio
 async def test_reducer_function_gets_one_result_per_member() -> None:
     seen: list[list[Any]] = []
 

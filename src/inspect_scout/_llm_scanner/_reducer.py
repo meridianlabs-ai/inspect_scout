@@ -12,7 +12,14 @@ from collections.abc import Awaitable, Callable, Hashable
 from functools import partial
 from typing import NamedTuple, cast, get_args, get_origin
 
-from inspect_ai.model import ChatMessage, ChatMessageSystem, ChatMessageUser, Model
+from inspect_ai.model import (
+    CachePolicy,
+    ChatMessage,
+    ChatMessageSystem,
+    ChatMessageUser,
+    GenerateConfig,
+    Model,
+)
 from pydantic import BaseModel, JsonValue
 
 from .._scanner.result import Reference, Result, as_resultset
@@ -286,36 +293,46 @@ class ResultReducer:
         Returns:
             An async reducer function.
         """
+        return _llm_reducer(model, prompt, cache=None)
 
-        async def reducer(results: list[Result]) -> Result:
-            segments_text = _format_segments_for_llm(results)
-            synthesis_prompt = prompt or _DEFAULT_SYNTHESIS_PROMPT
 
-            messages: list[ChatMessage] = [
-                ChatMessageSystem(content=_SYNTHESIS_SYSTEM_PROMPT),
-                ChatMessageUser(content=f"{synthesis_prompt}\n\n{segments_text}"),
-            ]
+def _llm_reducer(
+    model: str | Model | None,
+    prompt: str | None,
+    cache: bool | CachePolicy | None,
+) -> Callable[[list[Result]], Awaitable[Result]]:
+    """:meth:`ResultReducer.llm`, with the scanner's response cache policy."""
 
-            result = await generate_answer(
-                messages,
-                answer="string",
-                model=model,
-            )
+    async def reducer(results: list[Result]) -> Result:
+        segments_text = _format_segments_for_llm(results)
+        synthesis_prompt = prompt or _DEFAULT_SYNTHESIS_PROMPT
 
-            # Prefer the synthesized reasoning (everything before "ANSWER:"
-            # in the LLM's completion) over a raw concat of segment
-            # explanations — the LLM was explicitly asked for it. Fall back
-            # to the concat only if the synthesis didn't produce reasoning
-            # (e.g. a custom `prompt=` that doesn't elicit one).
-            return Result(
-                value=result.value,
-                answer=result.answer,
-                explanation=result.explanation or _merge_explanations(results),
-                metadata=_merge_metadata(results),
-                references=_merge_references(results),
-            )
+        messages: list[ChatMessage] = [
+            ChatMessageSystem(content=_SYNTHESIS_SYSTEM_PROMPT),
+            ChatMessageUser(content=f"{synthesis_prompt}\n\n{segments_text}"),
+        ]
 
-        return reducer
+        result = await generate_answer(
+            messages,
+            answer="string",
+            model=model,
+            config=GenerateConfig(cache=cache) if cache is not None else None,
+        )
+
+        # Prefer the synthesized reasoning (everything before "ANSWER:"
+        # in the LLM's completion) over a raw concat of segment
+        # explanations — the LLM was explicitly asked for it. Fall back
+        # to the concat only if the synthesis didn't produce reasoning
+        # (e.g. a custom `prompt=` that doesn't elicit one).
+        return Result(
+            value=result.value,
+            answer=result.answer,
+            explanation=result.explanation or _merge_explanations(results),
+            metadata=_merge_metadata(results),
+            references=_merge_references(results),
+        )
+
+    return reducer
 
 
 _SYNTHESIS_SYSTEM_PROMPT = """\
@@ -396,6 +413,7 @@ async def aggregate_results(
     timeline: bool,
     answer: AnswerSpec,
     reducer: Callable[[list[Result]], Awaitable[Result]] | None,
+    cache: bool | CachePolicy | None = None,
 ) -> Result:
     """Aggregate per-segment scanner results into one final Result.
 
@@ -418,6 +436,7 @@ async def aggregate_results(
             and to detect resultset-shaped answers.
         reducer: Optional caller-supplied reducer. When ``None``,
             :func:`default_reducer` is used.
+        cache: The scanner's response cache policy, for the default reducer.
     """
     if len(results) == 1:
         return results[0][1]
@@ -425,7 +444,7 @@ async def aggregate_results(
     flat = [r for _, r in results]
 
     if timeline and not is_resultset_answer(answer):
-        effective_reducer = reducer or default_reducer(answer)
+        effective_reducer = reducer or default_reducer(answer, cache)
         return await reduce_timeline_results(
             cast(list[tuple[str, Result]], results),
             effective_reducer,
@@ -434,17 +453,19 @@ async def aggregate_results(
     if is_resultset_answer(answer):
         return as_resultset(flat)
 
-    effective_reducer = reducer or default_reducer(answer)
+    effective_reducer = reducer or default_reducer(answer, cache)
     return await effective_reducer(flat)
 
 
 def default_reducer(
     answer: AnswerSpec,
+    cache: bool | CachePolicy | None = None,
 ) -> Callable[[list[Result]], Awaitable[Result]]:
     """Return the default reducer for the given answer spec.
 
     Args:
         answer: The answer specification.
+        cache: Response cache policy for the synthesis call of a string answer.
 
     Returns:
         An async reducer function.
@@ -455,7 +476,7 @@ def default_reducer(
         case "numeric":
             return ResultReducer.mean
         case "string":
-            return ResultReducer.llm()
+            return _llm_reducer(None, None, cache)
         case list():
             return ResultReducer.mode
         case AnswerMultiLabel():

@@ -506,6 +506,7 @@ def llm_scanner(
                 timeline=bool(source_transcript.timelines),
                 answer=answer,
                 reducer=reducer,
+                cache=cache,
             )
 
         if handle is not None:
@@ -554,6 +555,7 @@ def llm_scanner(
                 timeline=False,
                 answer=answer,
                 reducer=reducer,
+                cache=cache,
             )
 
         return await scan_materialized(info_transcript)

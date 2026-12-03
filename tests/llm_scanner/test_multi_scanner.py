@@ -31,6 +31,7 @@ from inspect_scout import (
     multi_scanner,
     scan,
     scanner,
+    transcripts_db,
 )
 from inspect_scout._scanner.scanner import config_for_scanner, scanner_create
 from inspect_scout._scanresults import scan_results_df
@@ -239,6 +240,64 @@ def test_epochs_are_cached_separately_when_the_scanner_does_not_set_cache(
         ("mockllm/ambient", "ambient-0"),
         ("mockllm/ambient", "ambient-1"),
         ("mockllm/ambient", "ambient-2"),
+    ]
+
+
+def test_epochs_synthesize_segments_separately_when_cached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path / "cache"))
+    db_path = tmp_path / "db"
+
+    async def insert() -> None:
+        async with transcripts_db(str(db_path)) as db:
+            await db.insert(
+                [
+                    Transcript(
+                        transcript_id="long",
+                        source_type="test",
+                        source_id="source",
+                        source_uri="test://long",
+                        messages=[
+                            ChatMessageUser(content="word " * 200) for _ in range(2)
+                        ],
+                    )
+                ]
+            )
+
+    anyio.run(insert)
+
+    # Every segment gets the same answer, so each repetition sends the same
+    # synthesis prompt to the scan's model.
+    judge = get_model(
+        "mockllm/judge",
+        custom_outputs=lambda *args: ModelOutput.from_content(
+            "mockllm/judge", "ANSWER: correct"
+        ),
+        memoize=False,
+    )
+    member = llm_scanner(question="Which?", answer="string", context_window=300)
+
+    @scanner(name="segmented_panel", messages="all")
+    def segmented_panel() -> Scanner[Transcript]:
+        return multi_scanner(member, model=judge, epochs=3, reducer="mode")
+
+    with temp_active_scans_store():
+        status = scan(
+            scanners=[segmented_panel()],
+            transcripts=transcripts_from(str(db_path)),
+            scans=str(tmp_path / "scans"),
+            max_processes=1,
+            display="none",
+            model=_judge("synthesis", "correct"),
+            model_config=GenerateConfig(cache=True),
+        )
+    row = scan_results_df(status.location).scanners["segmented_panel"].iloc[0]
+    members = json.loads(row["metadata"])["panel"]["members"]
+    assert [m["result"]["explanation"] for m in members] == [
+        "synthesis-0",
+        "synthesis-1",
+        "synthesis-2",
     ]
 
 

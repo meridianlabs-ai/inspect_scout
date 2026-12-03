@@ -8,7 +8,7 @@
 Each engine directory contains:
 
 - `api/`: the bundle's `manifest.json`, `config.json`, catalog shards and `columns.json`, without per-item files or `scanners.json`. Build and home paths are rewritten under `/scout-conformance`.
-- `cases.json.zst`: the requests. A listing case is `{"id", "kind": "transcripts" | "scans", "request": <POST body: filter, order_by, pagination>}`. A distinct case is `{"id", "kind", "distinct": {"column", "filter"}}`.
+- `cases.json.zst`: the requests. A listing case is `{"id", "kind": "transcripts" | "scans", "request": <POST body: filter, order_by, pagination>}`. Every listing case is paginated, as the viewer's grids are: without pagination the server applies no order at all, so results would depend on the filesystem. A distinct case is `{"id", "kind", "distinct": {"column", "filter"}}`.
 - `expected.json.zst`: results by case id. A listing case has `{"pages": [[id, ...], ...], "total_count"}`, following `next_cursor` from the first page until it is null. A distinct case has `{"values": [...]}`.
 
 Requests the live API rejects (a non-200 response) are left out. The generator prints them.

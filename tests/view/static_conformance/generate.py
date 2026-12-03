@@ -54,6 +54,7 @@ PARQUET_FILE_NAME = re.compile(r"transcripts_\d{8}T\d{6}_[0-9a-f]+\.parquet")
 # Small shards, so default-order paging crosses shard boundaries.
 SHARD_SIZE = 16
 PAGE_LIMIT = 7
+ALL_ROWS = 10_000  # one page holding every row
 
 Case = dict[str, Any]
 
@@ -266,13 +267,14 @@ def _decompress(data: bytes) -> bytes:
 
 def _cases(kind: Kind, rows: list[dict[str, Any]]) -> Iterator[Case]:
     """The request matrix for one catalog, built from its own values."""
-    yield {"kind": kind.name, "request": {}}
+    # Every listing is paginated, as the viewer's grids are: without
+    # pagination the server applies no order at all, not even order_by.
+    yield {"kind": kind.name, "request": {"pagination": _page(ALL_ROWS)}}
     yield {"kind": kind.name, "request": {"pagination": _page()}}
 
     for column in kind.order_columns:
         for direction in ("ASC", "DESC"):
             order = [{"column": column, "direction": direction}]
-            yield {"kind": kind.name, "request": {"order_by": order}}
             yield {
                 "kind": kind.name,
                 "request": {"order_by": order, "pagination": _page()},
@@ -281,7 +283,10 @@ def _cases(kind: Kind, rows: list[dict[str, Any]]) -> Iterator[Case]:
     for column in kind.columns:
         values = _operands(rows, column)
         for condition in _conditions(column, values):
-            yield {"kind": kind.name, "request": {"filter": condition}}
+            yield {
+                "kind": kind.name,
+                "request": {"filter": condition, "pagination": _page(ALL_ROWS)},
+            }
         yield {"kind": kind.name, "distinct": {"column": column, "filter": None}}
 
     # Filters combined with paging, and with distinct values.
@@ -299,8 +304,8 @@ def _cases(kind: Kind, rows: list[dict[str, Any]]) -> Iterator[Case]:
                 }
 
 
-def _page() -> dict[str, Any]:
-    return {"limit": PAGE_LIMIT, "cursor": None, "direction": "forward"}
+def _page(limit: int = PAGE_LIMIT) -> dict[str, Any]:
+    return {"limit": limit, "cursor": None, "direction": "forward"}
 
 
 def _operands(rows: list[dict[str, Any]], column: str) -> list[Any]:
@@ -377,7 +382,7 @@ def _run_live(
         total_count = body["total_count"]
         pages.append([item[kind.id_column] for item in body["items"]])
         cursor = body.get("next_cursor")
-        if cursor is None or request.get("pagination") is None:
+        if cursor is None:
             break
         request["pagination"] = {**request["pagination"], "cursor": cursor}
     return {"pages": pages, "total_count": total_count}

@@ -8,9 +8,8 @@ from typing import Any, Literal, NamedTuple, cast
 
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai.model import CachePolicy, Model, get_model
+from inspect_ai.model import CachePolicy, Model, get_model, model_roles
 from inspect_ai.model._generate_config import active_generate_config
-from inspect_ai.model._model import model_roles
 
 from .._scanner.loader import Loader
 from .._scanner.result import Result, as_resultset

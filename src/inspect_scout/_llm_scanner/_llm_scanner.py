@@ -268,10 +268,11 @@ def llm_scanner(
             When set, the model is resolved via ``get_model(model, role=model_role)``
             at scan time, allowing deferred role resolution when roles are not yet
             available at scanner construction time.
-        cache: Response caching policy for the judge model call. Pass
-            ``True`` for default caching, a :class:`CachePolicy` for explicit
-            expiry/scope, or ``None`` (default) for no caching. Threaded
-            through to ``model.generate()`` via ``GenerateConfig.cache``.
+        cache: Response caching policy for the judge model call, and for
+            the default synthesis call that combines a segmented ``"string"``
+            answer. Pass ``True`` for default caching, a :class:`CachePolicy`
+            for explicit expiry/scope, or ``None`` (default) for no caching.
+            Threaded through to ``model.generate()`` via ``GenerateConfig.cache``.
         retry_refusals: Retry model refusals. Pass an ``int`` for number of retries (defaults to 3). Pass ``True`` to use the default or ``False`` to not retry refusals. If the limit of refusals is exceeded then a ``RuntimeError`` is raised.
         name: Scanner name.
             Use this to assign a name when passing ``llm_scanner()`` directly to ``scan()`` rather than delegating to it from another scanner.

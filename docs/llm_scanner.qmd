@@ -399,6 +399,8 @@ The default reducer is selected based on the answer type:
 | `AnswerStructured` | `ResultReducer.last` |
 | `list[AnswerStructured]` | `ResultReducer.union` |
 
+For `"string"` answers, the scanner's `cache` setting also applies to the default synthesis call; a `ResultReducer.llm()` passed as `reducer` does not use it.
+
 You can override the reducer with a custom function or use `ResultReducer.llm()` for LLM-based synthesis of multi-segment results.
 
 Note that if you have a structured scanner that returns a `list[BaseModel]` then those results will be auto‑combined via union so there is no need to specify a reducer.

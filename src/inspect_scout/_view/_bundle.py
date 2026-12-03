@@ -27,7 +27,7 @@ from ._api_v2_config import DataDirs, build_app_config, resolve_data_dirs
 from ._api_v2_scanners import build_scanners_response
 from ._api_v2_scans import encode_scan_row_json, strip_transcripts_data
 from ._api_v2_transcripts import project_filter_conditions
-from ._api_v2_types import AppConfig
+from ._api_v2_types import AppConfig, ScanRow
 from ._csp import insert_content_security_policy, read_content_security_policy
 from .server import _resolve_dist_directory
 from .types import ViewConfig
@@ -264,24 +264,23 @@ def _base64url(value: str) -> str:
 # ---- catalog sharding ------------------------------------------------------
 
 
-def _sort_key(value: object) -> tuple[int, float | bytes]:
+def _sort_key(value: object) -> tuple[int, float | str]:
     """The bundle's value order (docs/static-bundle-format.md, "Value order").
 
-    Nulls and NaN first, then numbers, then everything else by its text:
-    strings as they are, booleans as ``true``/``false``, objects and arrays
-    as compact JSON. Text compares by UTF-16 code unit, as JavaScript does.
+    Nulls and NaN first, then numbers, then everything else by its text in
+    code point order: strings as they are, booleans as ``true``/``false``,
+    objects and arrays as ``json.dumps`` text, which is how the server's
+    stores hold them.
     """
     if value is None or (isinstance(value, float) and math.isnan(value)):
         return (0, 0.0)
     if isinstance(value, bool):
-        text = "true" if value else "false"
-    elif isinstance(value, (int, float)):
+        return (2, "true" if value else "false")
+    if isinstance(value, (int, float)):
         return (1, float(value))
-    elif isinstance(value, str):
-        text = value
-    else:
-        text = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
-    return (2, text.encode("utf-16-be", "surrogatepass"))
+    if isinstance(value, str):
+        return (2, value)
+    return (2, json.dumps(value))
 
 
 def _write_catalog(
@@ -340,7 +339,7 @@ def _collect_column_values(
     Used for filter autocomplete; columns whose cardinality exceeds the
     cap are dropped. ``True``, ``1`` and ``"true"`` stay distinct.
     """
-    distincts: dict[str, dict[tuple[tuple[int, float | bytes], bool], Any]] = {}
+    distincts: dict[str, dict[tuple[tuple[int, float | str], bool], Any]] = {}
     dropped: set[str] = set()
     for row in rows:
         for column, value in row.items():
@@ -535,7 +534,7 @@ async def _bundle_scans(
         )
 
     return _write_catalog(
-        [_jsonable(row.model_dump()) for row in rows],
+        [_scan_catalog_row(row) for row in rows],
         api_dir=api_dir,
         section="scans",
         dir_uri=scans_uri,
@@ -544,6 +543,18 @@ async def _bundle_scans(
         order_direction="DESC",
         shard_size=shard_size,
     )
+
+
+def _scan_catalog_row(row: ScanRow) -> dict[str, Any]:
+    """A scans catalog row, with ``timestamp`` as the scan store's text.
+
+    The store keeps ``isoformat()`` text (``+00:00``, where JSON encoding
+    writes ``Z``), and filters and sorting compare that text.
+    """
+    catalog_row: dict[str, Any] = _jsonable(row.model_dump())
+    if row.timestamp is not None:
+        catalog_row["timestamp"] = row.timestamp.isoformat()
+    return catalog_row
 
 
 async def _write_scan_item(

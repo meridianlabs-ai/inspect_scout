@@ -57,11 +57,14 @@ class TestMergeInfoIntoPayload:
 
 class TestSortKey:
     def test_follows_the_bundle_value_order(self) -> None:
-        # nulls and NaN, then numbers, then text: strings as-is, booleans as
-        # true/false, objects and arrays as compact JSON.
+        # nulls and NaN, then numbers, then text by code point: strings as-is,
+        # booleans as true/false, objects and arrays as json.dumps text.
         values: list[object] = [
             "b",
             {"k": "\u00e9"},
+            '{"k": "z"}',
+            {"k": 1},
+            '{"k":0}',
             True,
             2,
             float("nan"),
@@ -79,16 +82,17 @@ class TestSortKey:
         assert ordered[2:] == [
             1.5,
             2,
-            [1, 2],
+            [1, 2],  # "[1, 2]"
             "a",
             "b",
             False,
             True,
-            {"k": "\u00e9"},
-            # JavaScript compares UTF-16 code units: a surrogate pair
-            # (0xD83D...) sorts before U+FF5E.
+            {"k": "\u00e9"},  # '{"k": "\\u00e9"}'
+            '{"k": "z"}',
+            {"k": 1},  # '{"k": 1}'
+            '{"k":0}',
+            "\uff5e",  # code point order: U+FF5E before U+1F600
             "\U0001f600",
-            "\uff5e",
         ]
 
 
@@ -454,6 +458,28 @@ class TestScans:
         assert (item / "status.json").exists()
         assert _read_arrow(item / "scanners" / "word_counter.arrow").num_rows == 216
         assert not (item / "details").exists()
+
+    @pytest.mark.asyncio
+    async def test_scan_timestamps_keep_the_scan_store_text(
+        self, tmp_path: Path, recorded_scan: Path
+    ) -> None:
+        project = _scan_project(tmp_path, recorded_scan)
+        old = next((project / "scans" / "group").glob("scan_id=Jzv*")) / "_scan.json"
+        spec = json.loads(old.read_text())
+        spec["timestamp"] = "2025-01-01T00:00:00+00:00"
+        old.write_text(json.dumps(spec))
+
+        with chdir(str(project)):
+            await bundle_view(
+                config=ViewConfig(transcripts_cli="./transcripts", scans_cli="./scans"),
+                output_dir=tmp_path / "out",
+            )
+
+        api = tmp_path / "out" / "api"
+        scans = json.loads((api / "manifest.json").read_text())["scans"]
+        rows = json.loads(_decompress(api / scans["shards"][0]["path"]))
+        assert "2025-01-01T00:00:00+00:00" in [row["timestamp"] for row in rows]
+        assert scans["shards"][0]["min"] == "2025-01-01T00:00:00+00:00"
 
     @pytest.mark.asyncio
     async def test_max_details_caps_details_per_scanner(

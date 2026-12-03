@@ -82,8 +82,12 @@ class TestExtractInputMessages:
         self,
         system: str,
         instrumentor: Instrumentor,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Extract a tool round trip from gen_ai.input.messages (semconv v2)."""
+        if instrumentor == Instrumentor.ANTHROPIC:
+            # Anthropic spans must import without the OpenAI SDK installed
+            monkeypatch.setitem(sys.modules, "openai", None)
         input_messages = [
             {"role": "user", "parts": [{"type": "text", "content": "Weather?"}]},
             {
@@ -124,31 +128,6 @@ class TestExtractInputMessages:
         assert isinstance(tool, ChatMessageTool)
         assert tool.tool_call_id == "toolu_1"
         assert tool.text == "Sunny"
-
-    @pytest.mark.asyncio
-    async def test_extract_anthropic_text_input_messages_without_openai(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A text-only Anthropic span (semconv v2) imports without openai."""
-        monkeypatch.setitem(sys.modules, "openai", None)
-        input_messages = [
-            {"role": "system", "parts": [{"type": "text", "content": "Be brief."}]},
-            {"role": "user", "parts": [{"type": "text", "content": "Hi"}]},
-        ]
-        span: dict[str, Any] = {
-            "attributes": {
-                "gen_ai.system": "anthropic",
-                "request_data": {"model": "test-model"},
-                "gen_ai.input.messages": json.dumps(input_messages),
-            },
-            "otel_events": [],
-        }
-        messages = await extract_input_messages(span, Instrumentor.ANTHROPIC)
-
-        assert [(m.role, m.text) for m in messages] == [
-            ("system", "Be brief."),
-            ("user", "Hi"),
-        ]
 
     @pytest.mark.asyncio
     async def test_empty_span_returns_empty_list(self) -> None:

@@ -155,6 +155,19 @@ def process_common_options(
         display().print("Debugger attached")
 
 
+trust_content_option = click.option(
+    "--trust-content/--no-trust-content",
+    default=None,
+    envvar="SCOUT_VIEW_TRUST_CONTENT",
+    help="Whether model output may be rendered richly (markdown, syntax highlighting, "
+    "ANSI colors, media, links). --no-trust-content shows all model output as plain "
+    "text, whatever the project or each transcript's own setting. --trust-content, "
+    "like leaving the option unset, defers to them; it never shows untrusted content "
+    "richly.",
+)
+"""The viewer-wide content trust cap, for `scout view` and its bundles."""
+
+
 def view_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
     @click.option(
         "--host",

@@ -1,0 +1,13 @@
+{
+  "transcripts": {
+    "dir": "file:///scout-conformance/eval-logs/project/transcripts",
+    "source": "project"
+  },
+  "filter": [],
+  "scans": {
+    "dir": "file:///scout-conformance/eval-logs/project/scans",
+    "source": "project"
+  },
+  "home_dir": "file:///scout-conformance/home",
+  "project_dir": "file:///scout-conformance/eval-logs/project"
+}

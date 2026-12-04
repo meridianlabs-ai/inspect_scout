@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.1](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.0...0.7.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* `scout scan --response-schema` now reaches the scan's model calls ([#888](https://github.com/meridianlabs-ai/inspect_scout/issues/888)) ([0089a7c](https://github.com/meridianlabs-ai/inspect_scout/commit/0089a7c02afad7c1f131dbf9f10b43623d96da92))
+* boolean multi_scanner(reducer="any") keeps a Yes from members that reduce segments with majority, mode or last ([#915](https://github.com/meridianlabs-ai/inspect_scout/issues/915)) ([6afd8d3](https://github.com/meridianlabs-ai/inspect_scout/commit/6afd8d3c1028656ae1b95a3439984acde40f0c8c))
+* Logfire import keeps Anthropic traces with tool calls recorded in logfire's default format ([#879](https://github.com/meridianlabs-ai/inspect_scout/issues/879)) ([70fabfc](https://github.com/meridianlabs-ai/inspect_scout/commit/70fabfcd6881e3826a10ff92b11494cfc445e337))
+* preserve boolean scores after transcript segmentation ([#771](https://github.com/meridianlabs-ai/inspect_scout/issues/771)) ([b7a5de9](https://github.com/meridianlabs-ai/inspect_scout/commit/b7a5de96903da309122ef177b65dea48f6dc5527))
+* resume keeps provider args from a prebuilt model ([#896](https://github.com/meridianlabs-ai/inspect_scout/issues/896)) ([e116576](https://github.com/meridianlabs-ai/inspect_scout/commit/e116576c1b8d00865c8a2e760feeb6bce3e3cfef))
+* scan reads YAML worklist files written as a flow sequence with single quotes ([#889](https://github.com/meridianlabs-ai/inspect_scout/issues/889)) ([abbe085](https://github.com/meridianlabs-ai/inspect_scout/commit/abbe085d9462c15dcde60f7352d5cf58e99c258b))
+
 ## [0.7.0](https://github.com/meridianlabs-ai/inspect_scout/compare/0.6.4...0.7.0) (2026-12-01)
 
 

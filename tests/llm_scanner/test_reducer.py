@@ -162,6 +162,20 @@ class TestAny:
         assert result.answer == "Yes"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "first",
+        [ResultReducer.majority, ResultReducer.mode, ResultReducer.last],
+    )
+    async def test_converted_boolean_survives_a_picking_reducer(
+        self, first: Callable[[list[Result]], Awaitable[Result]]
+    ) -> None:
+        positive = Result(value=0.0, parsed=True, answer="Yes")
+        result = await ResultReducer.any([await first([positive, positive])])
+        assert result.value == 0.0
+        assert result.parsed is True
+        assert result.answer == "Yes"
+
+    @pytest.mark.asyncio
     async def test_unparsed_numeric_values_are_not_boolean_answers(self) -> None:
         result = await ResultReducer.any([Result(value=1.0), Result(value=None)])
         assert result.value is False

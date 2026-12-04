@@ -1,7 +1,7 @@
 """Tests for multi_scanner: one llm_scanner run as a panel of models and epochs."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -46,6 +46,18 @@ TRANSCRIPT = Transcript(
     transcript_id="t",
     messages=[ChatMessageUser(content="hi"), ChatMessageAssistant(content="hello")],
 )
+LONG_TRANSCRIPT = Transcript(
+    transcript_id="long",
+    messages=[
+        message
+        for _ in range(40)
+        for message in (
+            ChatMessageUser(content="word " * 300),
+            ChatMessageAssistant(content="word " * 300),
+        )
+    ],
+)
+"""Too long for a context window of 8000, so the scanner splits it into segments."""
 
 
 _REFUSES = ModelOutput.from_content("mockllm", "", stop_reason="content_filter")
@@ -149,24 +161,40 @@ async def test_two_members_disagree(
         pytest.param("no", -2.0, 3.0, id="no_scores_high"),
     ],
 )
+@pytest.mark.parametrize(
+    "segment_reducer",
+    [
+        pytest.param(None, id="segments_any"),
+        pytest.param(ResultReducer.majority, id="segments_majority"),
+        pytest.param(ResultReducer.mode, id="segments_mode"),
+        pytest.param(ResultReducer.last, id="segments_last"),
+    ],
+)
 async def test_any_panel_of_scored_booleans_survives_a_later_any(
-    answer: str, true_score: float, false_score: float
+    answer: str,
+    true_score: float,
+    false_score: float,
+    segment_reducer: Callable[[list[Result]], Awaitable[Result]] | None,
 ) -> None:
     result = await multi_scanner(
         llm_scanner(
             question="Is it?",
             answer="boolean",
             model=_judge("j", answer),
+            context_window=8000,
+            reducer=segment_reducer,
             value_to_float=lambda value: true_score if value else false_score,
         ),
         epochs=2,
         reducer="any",
-    )(TRANSCRIPT)
+    )(LONG_TRANSCRIPT)
     assert isinstance(result, Result)
+    expected = (true_score, "Yes") if answer == "yes" else (false_score, "No")
+    assert (result.value, result.answer) == expected
 
     reduced = await ResultReducer.any([result])
 
-    assert (reduced.value, reduced.answer) == (result.value, result.answer)
+    assert (reduced.value, reduced.answer) == expected
 
 
 @pytest.mark.asyncio

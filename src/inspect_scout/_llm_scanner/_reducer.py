@@ -137,8 +137,12 @@ def _vote(results: list[Result], *, strict: bool) -> _Reduced:
         for i, r in enumerate(results)
         if r.value is not None and counts[_ballot(r.value)] == top
     )
+    selected = results[winner]
     return _Reduced(
-        value=results[winner].value, answer=results[winner].answer, winner=winner
+        value=selected.value,
+        answer=selected.answer,
+        winner=winner,
+        parsed=selected.parsed if isinstance(selected.parsed, bool) else None,
     )
 
 
@@ -270,8 +274,14 @@ class ResultReducer:
     @staticmethod
     async def last(results: list[Result]) -> Result:
         """Return the last result with merged auxiliary fields."""
+        last = results[-1]
         return _build_result(
-            results, _Reduced(value=results[-1].value, answer=results[-1].answer)
+            results,
+            _Reduced(
+                value=last.value,
+                answer=last.answer,
+                parsed=last.parsed if isinstance(last.parsed, bool) else None,
+            ),
         )
 
     @staticmethod

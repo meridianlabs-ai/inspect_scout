@@ -309,15 +309,6 @@ jobs:
         working-directory: src/inspect_scout/_view/ts-mono
         run: pnpm build
 
-      - name: Upload built dist
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: viewer-dist
-          path: src/inspect_scout/_view/dist
-          if-no-files-found: error
-          overwrite: true
-
       - name: Check dist is up-to-date
         run: |
           if ! git diff --exit-code src/inspect_scout/_view/dist

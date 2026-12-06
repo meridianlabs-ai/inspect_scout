@@ -7,6 +7,7 @@ from pathlib import Path
 import anyio
 import click
 from typing_extensions import Unpack
+from upath import UPath
 
 from inspect_scout._cli.common import (
     CommonOptions,
@@ -31,6 +32,15 @@ def _local_output_dir(_ctx: click.Context, param: click.Parameter, value: Path) 
             param=param,
         )
     return value
+
+
+def _check_data_dir(location: str | None, option: str) -> None:
+    """Reject a local data dir that doesn't exist, rather than bundle nothing."""
+    if location is None:
+        return
+    path = UPath(location)
+    if path.protocol in ("", "file", "local") and not path.exists():
+        raise click.BadParameter(f"{location} does not exist", param_hint=option)
 
 
 @click.command("bundle")
@@ -111,6 +121,8 @@ def bundle_command(
 
     with chdir(project_dir or "."):
         process_common_options(ctx, common, init_logging=False)
+        _check_data_dir(transcripts, "-T/--transcripts")
+        _check_data_dir(scans, "--scans")
 
         from inspect_scout._project._project import read_project
 

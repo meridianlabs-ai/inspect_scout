@@ -274,12 +274,12 @@ class TestForce:
         output.mkdir()
         if existing == "bundle":
             await self._bundle(project, output, force=True)
-            (output / "stale.txt").write_text("old")
+            (output / "api" / "stale.json").write_text("old")
 
         await self._bundle(project, output, force=True)
 
         assert (output / "api" / "manifest.json").exists()
-        assert not (output / "stale.txt").exists()
+        assert not (output / "api" / "stale.json").exists()
 
     @pytest.mark.asyncio
     async def test_failed_rebundle_keeps_the_previous_bundle(
@@ -347,6 +347,39 @@ class TestForce:
 
         assert (output / "api" / "manifest.json").read_text() == manifest
         assert sorted(p.name for p in tmp_path.iterdir()) == ["out", "project"]
+
+    @pytest.mark.asyncio
+    async def test_keeps_files_written_into_a_claimed_destination(
+        self, project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import inspect_scout._view._bundle as bundle_module
+
+        output = tmp_path / "out"
+        real_write_bundle = bundle_module._write_bundle
+
+        async def racing_write_bundle(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            manifest = await real_write_bundle(*args, **kwargs)
+            (output / "other.txt").write_text("another process")
+            return manifest
+
+        monkeypatch.setattr(bundle_module, "_write_bundle", racing_write_bundle)
+        with pytest.raises(BundleOutputError, match="not empty"):
+            await self._bundle(project, output, force=False)
+        assert (output / "other.txt").read_text() == "another process"
+
+    @pytest.mark.asyncio
+    async def test_force_keeps_files_a_bundle_does_not_write(
+        self, project: Path, tmp_path: Path
+    ) -> None:
+        output = tmp_path / "pages"
+        await self._bundle(project, output, force=False)
+        (output / ".git").mkdir()
+        (output / "CNAME").write_text("scout.example")
+
+        with pytest.raises(BundleOutputError, match="CNAME"):
+            await self._bundle(project, output, force=True)
+        assert (output / "CNAME").read_text() == "scout.example"
+        assert (output / ".git").is_dir()
 
     @pytest.mark.asyncio
     async def test_force_protects_sources_given_as_local_uris(
@@ -863,3 +896,79 @@ async def test_bundle_view_leaves_out_build_machine_paths(
     for row in rows:
         assert row["location"].startswith(base)
         assert _key(row["location"][len(base) :]) in items
+
+
+class TestPathRewriter:
+    @pytest.fixture
+    def paths(self, tmp_path: Path) -> tuple[Any, str]:
+        from inspect_scout._view._bundle import _PathRewriter
+
+        home = tmp_path / "home dir"
+        project = home / "proj"
+        return (
+            _PathRewriter(
+                [
+                    (project / "scans", "/scans"),
+                    (project / "transcripts", "/transcripts"),
+                    (project, "/project"),
+                    (home, "/home"),
+                ]
+            ),
+            str(home.resolve()),
+        )
+
+    @pytest.mark.parametrize(
+        "value,expected",
+        [
+            ("{h}/proj/scans/group/scan_id=x", "/scans/group/scan_id=x"),
+            ("file://{q}/proj/transcripts/a.eval", "file:///transcripts/a.eval"),
+            ("{h}/proj", "/project"),
+            ("{h}/project-2/a b.eval", "/home/project-2/a b.eval"),
+            ("file://{q}/project-2/a%20b.eval", "file:///home/project-2/a%20b.eval"),
+            ("/elsewhere/logs/a.eval", "/external/a.eval"),
+            ("file:///elsewhere/logs/a.eval", "file:///external/a.eval"),
+            ("s3://bucket{h}/proj/a.eval", "s3://bucket{h}/proj/a.eval"),
+            ("scanners/rubric.py", "scanners/rubric.py"),
+        ],
+    )
+    def test_location(self, paths: tuple[Any, str], value: str, expected: str) -> None:
+        rewriter, home = paths
+        quoted = quote(home)
+        assert rewriter.location(value.format(h=home, q=quoted)) == expected.format(
+            h=home, q=quoted
+        )
+
+    @pytest.mark.parametrize(
+        "value,expected",
+        [
+            (
+                'File "{h}/proj/scanners.py", line 3',
+                'File "/project/scanners.py", line 3',
+            ),
+            ("see file://{q}/proj/a.py:4", "see file:///project/a.py:4"),
+            ("s3://bucket{h}/proj/x", "s3://bucket{h}/proj/x"),
+            ("/mnt/backup{h}/notes.txt", "/mnt/backup{h}/notes.txt"),
+            ("cwd is /tmp", "cwd is /tmp"),
+        ],
+    )
+    def test_text(self, paths: tuple[Any, str], value: str, expected: str) -> None:
+        rewriter, home = paths
+        quoted = quote(home)
+        assert rewriter.text(value.format(h=home, q=quoted)) == expected.format(
+            h=home, q=quoted
+        )
+
+    def test_only_transcript_inputs_are_rewritten(self, paths: tuple[Any, str]) -> None:
+        rewriter, home = paths
+        message = json.dumps({"role": "tool", "content": f"{home}/proj"})
+        assert rewriter.transcript_input("message", message) == message
+        transcript = json.dumps(
+            {
+                "source_uri": f"{home}/proj/transcripts/a.eval",
+                "messages": [{"content": f"{home}/proj"}],
+            }
+        )
+        assert json.loads(rewriter.transcript_input("transcript", transcript)) == {
+            "source_uri": "/transcripts/a.eval",
+            "messages": [{"content": f"{home}/proj"}],
+        }

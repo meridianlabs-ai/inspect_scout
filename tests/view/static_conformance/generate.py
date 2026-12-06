@@ -141,6 +141,8 @@ LIKE_PATTERNS = [
 
 def main() -> None:
     out = Path(sys.argv[1]) if len(sys.argv) > 1 else FIXTURE_DIR
+    if out.exists() and out.resolve() != FIXTURE_DIR.resolve() and any(out.iterdir()):
+        sys.exit(f"{out} is not empty; pass a new or empty directory")
     if out.exists():
         shutil.rmtree(out)
     with tempfile.TemporaryDirectory() as work:

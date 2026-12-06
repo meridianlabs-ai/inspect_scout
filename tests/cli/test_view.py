@@ -246,3 +246,19 @@ def test_view_bundle_takes_the_viewer_trust_cap(
 
     assert result.exit_code == 0, result.output
     assert bundle_calls[0]["config"].trust_content_cli is expected
+
+
+@pytest.mark.parametrize("option", ["-T", "--scans"])
+def test_view_bundle_rejects_a_missing_local_data_dir(
+    tmp_path: Path, option: str, bundle_calls: list[dict[str, Any]]
+) -> None:
+    result = CliRunner().invoke(
+        view_cli.view_command,
+        ["bundle", str(tmp_path), option, "./nope", "-o", str(tmp_path / "out")],
+        standalone_mode=False,
+    )
+
+    assert isinstance(result.exception, click.BadParameter)
+    assert "nope" in str(result.exception)
+    assert bundle_calls == []
+    assert not (tmp_path / "nope").exists()

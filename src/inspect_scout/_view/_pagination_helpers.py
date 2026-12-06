@@ -7,7 +7,7 @@ from typing import Any, Literal
 from .._query import Operator
 from .._query.column import Column
 from .._query.condition import Condition
-from .._query.order_by import EngineNullOrder, OrderBy, OrderByNulls
+from .._query.order_by import OrderBy, OrderByNulls
 from ._api_v2_types import PaginatedRequest
 
 
@@ -28,19 +28,15 @@ def ensure_tiebreaker(
     return columns + [OrderBy(tiebreaker_col, "ASC")]
 
 
-def pin_nulls(
-    order_columns: list[OrderBy], null_order: EngineNullOrder
-) -> list[OrderByNulls]:
-    """Make the engine's default NULL placement explicit on each column.
+def pin_nulls(order_columns: list[OrderBy]) -> list[OrderByNulls]:
+    """Sort NULL below every value (first ASC, last DESC) on every engine.
 
-    Keyset predicates and reversed (backward) queries both need to know where
-    NULL sorts; pinning it keeps the engine's order while making it reversible.
+    Engines disagree by default (DuckDB puts NULL last both ways); keyset
+    predicates and reversed (backward) queries need one known placement.
     """
     return [
         OrderByNulls(
-            ob.column,
-            ob.direction,
-            "LAST" if null_order == "last" or ob.direction == "DESC" else "FIRST",
+            ob.column, ob.direction, "FIRST" if ob.direction == "ASC" else "LAST"
         )
         for ob in order_columns
     ]
@@ -119,7 +115,6 @@ class PaginationContext:
 def build_pagination_context(
     body: PaginatedRequest | None,
     tiebreaker_col: str,
-    null_order: EngineNullOrder,
     global_filters: list[Condition] | None = None,
 ) -> PaginationContext:
     """Build pagination context from request body."""
@@ -139,9 +134,7 @@ def build_pagination_context(
         pagination = body.pagination
 
         order_by = body.order_by or OrderBy(column=tiebreaker_col, direction="ASC")
-        order_columns = pin_nulls(
-            ensure_tiebreaker(order_by, tiebreaker_col), null_order
-        )
+        order_columns = pin_nulls(ensure_tiebreaker(order_by, tiebreaker_col))
 
         db_order_columns = [*order_columns]
         if pagination.direction == "backward":
@@ -160,7 +153,7 @@ def build_pagination_context(
         order_bys = (
             body.order_by if isinstance(body.order_by, list) else [body.order_by]
         )
-        db_order_columns = [OrderBy(ob.column, ob.direction) for ob in order_bys]
+        db_order_columns = [*pin_nulls(order_bys)]
 
     return PaginationContext(
         filter_conditions=filter_conditions,

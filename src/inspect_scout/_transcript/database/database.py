@@ -1,6 +1,6 @@
 import abc
 from types import TracebackType
-from typing import AsyncIterable, AsyncIterator, ClassVar, Iterable, Type
+from typing import AsyncIterable, AsyncIterator, Iterable, Type
 
 import pyarrow as pa
 from typing_extensions import Self
@@ -9,7 +9,6 @@ from inspect_scout._transcript.transcripts import Transcripts
 
 from ..._query import Query
 from ..._query.condition import Condition, ScalarValue
-from ..._query.order_by import EngineNullOrder
 from ..handle import MaterializedTranscriptHandle, TranscriptHandle
 from ..types import (
     Transcript,
@@ -21,9 +20,6 @@ from ..types import (
 
 class TranscriptsView(abc.ABC):
     """Read-only view of transcripts database."""
-
-    null_order: ClassVar[EngineNullOrder]
-    """Where the backing engine sorts NULL by default."""
 
     @abc.abstractmethod
     async def connect(self) -> None:

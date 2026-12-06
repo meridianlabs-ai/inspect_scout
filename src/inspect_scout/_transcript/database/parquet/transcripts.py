@@ -228,8 +228,6 @@ class ParquetTranscriptsDB(TranscriptsDB):
     S3 storage with hybrid caching strategy.
     """
 
-    null_order = "last"
-
     def __init__(
         self,
         location: str,

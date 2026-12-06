@@ -108,8 +108,9 @@ def create_scans_router(
         """Filter scan jobs from the scans directory."""
         scans_dir = decode_base64url(dir)
 
+        ctx = build_pagination_context(body, "scan_id")
+
         async with await scan_jobs_view(scans_dir) as view:
-            ctx = build_pagination_context(body, "scan_id", view.null_order)
             count = await view.count(Query(where=ctx.filter_conditions or []))
             results = [
                 scan_row

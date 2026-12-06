@@ -1,7 +1,8 @@
 """Cursor paging must not lose rows whose sort value is null.
 
-Scans are listed from SQLite (nulls sort first ASC, last DESC); transcripts
-from a parquet DB through DuckDB (nulls sort last in both directions).
+Scans are listed from SQLite and transcripts from a parquet DB through DuckDB.
+The engines place NULL differently by default; listings sort it as the lowest
+value on both.
 """
 
 import base64
@@ -62,6 +63,11 @@ def _walk(
         if cursor is None:
             return ids
     raise AssertionError(f"paging did not terminate: {ids}")
+
+
+def _assert_nulls_lowest(ids: list[str], null_ids: set[str], sort: SortDir) -> None:
+    edge = ids[: len(null_ids)] if sort == "ASC" else ids[-len(null_ids) :]
+    assert set(edge) == null_ids, ids
 
 
 def _unpaged(
@@ -131,6 +137,7 @@ def test_scans_paging_keeps_null_sort_values(
 
     expected = _unpaged(client, url, "scan_id", body)
     assert len(expected) == 8
+    _assert_nulls_lowest(expected, {"scan-001", "scan-004", "scan-006"}, sort)
     assert _walk(client, url, "scan_id", body, direction, limit) == expected
 
 
@@ -150,6 +157,7 @@ async def test_transcripts_paging_keeps_null_sort_values(
 
     expected = _unpaged(client, url, "transcript_id", body)
     assert len(expected) == 8
+    _assert_nulls_lowest(expected, {"t001", "t004", "t006"}, sort)
     assert _walk(client, url, "transcript_id", body, direction, limit) == expected
 
 

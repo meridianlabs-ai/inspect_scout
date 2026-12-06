@@ -58,10 +58,11 @@ def create_transcripts_router() -> APIRouter:
         transcripts_dir = decode_base64url(dir)
 
         try:
+            ctx = build_pagination_context(
+                body, "transcript_id", _get_project_filters()
+            )
+
             async with transcripts_view(transcripts_dir) as view:
-                ctx = build_pagination_context(
-                    body, "transcript_id", view.null_order, _get_project_filters()
-                )
                 count = await view.count(Query(where=ctx.filter_conditions or []))
                 results = [
                     t

@@ -254,8 +254,6 @@ class EvalLogTranscriptsView(TranscriptsView):
     connections to the same logs reuse the existing database.
     """
 
-    null_order = "low"
-
     @staticmethod
     def clear_cache() -> None:
         _sqlite_cache.clear()

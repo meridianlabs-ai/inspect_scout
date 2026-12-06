@@ -27,7 +27,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import anyio
 import zstandard
@@ -45,9 +44,6 @@ from inspect_scout._view.types import ViewConfig
 FIXTURE_DIR = Path(__file__).parent / "fixture"
 LOGS_DIR = Path(__file__).parent.parent.parent / "recorder" / "logs"
 
-# Paths inside the fixture are written under this root, so the fixture
-# doesn't depend on where it was built.
-ROOT = "/scout-conformance"
 GENERATED_AT = "2026-01-01T00:00:00+00:00"
 PARQUET_FILE_NAME = re.compile(r"transcripts_\d{8}T\d{6}_[0-9a-f]+\.parquet")
 
@@ -167,17 +163,13 @@ async def build_fixture(out: Path, work: Path, sample: int = 1) -> None:
     for name, populate in ENGINES.items():
         project = work / name / "project"
         await populate(project)
-        await _build_engine(
-            project, work / name / "bundle", out / name, str(work), sample
-        )
+        await _build_engine(project, work / name / "bundle", out / name, sample)
 
 
-async def _build_engine(
-    project: Path, bundle: Path, out: Path, work_root: str, sample: int
-) -> None:
+async def _build_engine(project: Path, bundle: Path, out: Path, sample: int) -> None:
     with chdir(str(project)):
         await bundle_view(config=ViewConfig(), output_dir=bundle, shard_size=SHARD_SIZE)
-        _copy_catalogs(bundle / "api", out / "api", work_root)
+        _copy_catalogs(bundle / "api", out / "api")
 
         manifest = json.loads((bundle / "api" / "manifest.json").read_text())
         client = TestClient(v2_api_app(), raise_server_exceptions=False)
@@ -216,12 +208,10 @@ def _local_dir(project: Path, kind: Kind) -> str:
 # ---- catalogs --------------------------------------------------------------
 
 
-def _copy_catalogs(src: Path, dst: Path, work_root: str) -> None:
+def _copy_catalogs(src: Path, dst: Path) -> None:
     """Copy a bundle's catalogs, leaving out per-item files.
 
-    Paths under the build directory and the home directory are rewritten
-    under ``ROOT``, and parquet file names (which carry the write time) to
-    one fixed name.
+    Parquet file names, which carry the write time, become one fixed name.
     """
     for path in sorted(src.rglob("*")):
         rel = path.relative_to(src)
@@ -231,18 +221,11 @@ def _copy_catalogs(src: Path, dst: Path, work_root: str) -> None:
         data = path.read_bytes()
         if path.suffix == ".zst":
             data = _decompress(data)
-        text = data.decode()
-        for spelling in (work_root, quote(work_root)):
-            text = text.replace(spelling, ROOT)
-        text = PARQUET_FILE_NAME.sub("transcripts_fixture.parquet", text)
+        text = PARQUET_FILE_NAME.sub("transcripts_fixture.parquet", data.decode())
         if rel.as_posix() == "manifest.json":
             manifest = json.loads(text)
             manifest["generated_at"] = GENERATED_AT
             text = json.dumps(manifest, indent=2)
-        elif rel.as_posix() == "config.json":
-            config = json.loads(text)
-            config["home_dir"] = f"file://{ROOT}/home"
-            text = json.dumps(config, indent=2)
         target = dst / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         if path.suffix == ".zst":

@@ -5,8 +5,10 @@ import html
 import json
 import re
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
@@ -190,7 +192,7 @@ async def test_bundle_view_end_to_end(tmp_path: Path) -> None:
     assert manifest["version"] == BUNDLE_VERSION
 
     transcripts = manifest["transcripts"]
-    assert transcripts["dir"] == LOGS_DIR.resolve().as_uri()
+    assert transcripts["dir"] == "file:///transcripts"
     assert transcripts["id_column"] == "transcript_id"
     assert transcripts["default_order"] == {"column": "date", "direction": "DESC"}
     assert transcripts["row_count"] > 0
@@ -770,3 +772,94 @@ class TestCollectColumnValuesTypes:
             "true",
             True,
         ]
+
+
+# Detail-file `input` keys holding transcript content, which isn't rewritten.
+_CONTENT_KEYS = {"messages", "events", "timelines"}
+
+
+def _bundle_strings(api: Path) -> Iterator[tuple[str, str]]:
+    """(file, value) for every string a bundle publishes outside content."""
+
+    def walk(file: str, value: object) -> Iterator[tuple[str, str]]:
+        if isinstance(value, dict):
+            for v in value.values():
+                yield from walk(file, v)
+        elif isinstance(value, list):
+            for v in value:
+                yield from walk(file, v)
+        elif isinstance(value, str):
+            yield file, value
+
+    for path in sorted(api.rglob("*")):
+        rel = str(path.relative_to(api))
+        if path.suffix == ".arrow":
+            table = _read_arrow(path)
+            for name in table.column_names:
+                yield from walk(f"{rel}:{name}", table.column(name).to_pylist())
+        elif path.is_file():
+            data = path.read_bytes()
+            value = json.loads(_decompress(path) if path.suffix == ".zst" else data)
+            if "/transcripts/items/" in f"/{rel}":
+                value = value["info"]
+            elif "/details/" in rel:
+                value = {
+                    **value,
+                    "input": {
+                        k: v
+                        for k, v in value["input"].items()
+                        if k not in _CONTENT_KEYS
+                    },
+                }
+            yield from walk(rel, value)
+
+
+@pytest.mark.asyncio
+async def test_bundle_view_leaves_out_build_machine_paths(
+    tmp_path: Path, recorded_scan: Path
+) -> None:
+    project = _scan_project(tmp_path / "my proj", recorded_scan)
+    shutil.rmtree(project / "transcripts")
+    shutil.copytree(LOGS_DIR, project / "transcripts")
+
+    with chdir(str(project)):
+        await bundle_view(config=ViewConfig(), output_dir=tmp_path / "out")
+
+    api = tmp_path / "out" / "api"
+    # The recorded scan's scanner file and transcripts live in this repo,
+    # outside the project.
+    repo = str(Path(__file__).resolve().parents[2])
+    leaks = {
+        str(tmp_path),
+        str(tmp_path.resolve()),
+        str(Path.home()),
+        quote(str(tmp_path.resolve())),
+        repo,
+    }
+    found = [
+        (file, value)
+        for file, value in _bundle_strings(api)
+        if any(leak in value for leak in leaks)
+    ]
+    assert found == []
+
+    config = json.loads((api / "config.json").read_text())
+    assert config["project_dir"] == "file:///project"
+    assert config["home_dir"] == "file:///home"
+    assert config["transcripts"]["dir"] == "file:///transcripts"
+    assert config["scans"]["dir"] == "file:///scans"
+    # The recorded scan read transcripts from this repo, outside every root.
+    detail = next((api / "scans" / "items").glob("*/details/*/*.json.zst"))
+    source_uri = json.loads(_decompress(detail))["input"]["source_uri"]
+    assert re.fullmatch(r"/external/[^/]+\.eval", source_uri), source_uri
+
+    # Each scan opens: the viewer keys an item by toRelativePath(location,
+    # scans.dir), which strips the dir's file:// and the dir itself.
+    scans = json.loads((api / "manifest.json").read_text())["scans"]
+    rows = json.loads(_decompress(api / scans["shards"][0]["path"]))
+    base = config["scans"]["dir"].removeprefix("file://") + "/"
+    items = {p.name for p in (api / "scans" / "items").iterdir()}
+    assert len(rows) == 2
+    for row in rows:
+        assert row["location"].startswith(base)
+        assert _key(row["location"][len(base) :]) in items

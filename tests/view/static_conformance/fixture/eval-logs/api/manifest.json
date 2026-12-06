@@ -3,7 +3,7 @@
   "version": 1,
   "generated_at": "2026-01-01T00:00:00+00:00",
   "transcripts": {
-    "dir": "file:///scout-conformance/eval-logs/project/transcripts",
+    "dir": "file:///transcripts",
     "id_column": "transcript_id",
     "row_count": 217,
     "default_order": {
@@ -99,7 +99,7 @@
     "column_values": "transcripts/columns.json"
   },
   "scans": {
-    "dir": "file:///scout-conformance/eval-logs/project/scans",
+    "dir": "file:///scans",
     "id_column": "scan_id",
     "row_count": 12,
     "default_order": {

@@ -37,18 +37,18 @@
     null
   ],
   "location": [
-    "/scout-conformance/eval-logs/project/scans/nested/scan_id=scan-001",
-    "/scout-conformance/eval-logs/project/scans/nested/scan_id=scan-003",
-    "/scout-conformance/eval-logs/project/scans/nested/scan_id=scan-005",
-    "/scout-conformance/eval-logs/project/scans/nested/scan_id=scan-007",
-    "/scout-conformance/eval-logs/project/scans/nested/scan_id=scan-009",
-    "/scout-conformance/eval-logs/project/scans/nested/scan_id=scan-011",
-    "/scout-conformance/eval-logs/project/scans/scan_id=scan-000",
-    "/scout-conformance/eval-logs/project/scans/scan_id=scan-002",
-    "/scout-conformance/eval-logs/project/scans/scan_id=scan-004",
-    "/scout-conformance/eval-logs/project/scans/scan_id=scan-006",
-    "/scout-conformance/eval-logs/project/scans/scan_id=scan-008",
-    "/scout-conformance/eval-logs/project/scans/scan_id=scan-010"
+    "/scans/nested/scan_id=scan-001",
+    "/scans/nested/scan_id=scan-003",
+    "/scans/nested/scan_id=scan-005",
+    "/scans/nested/scan_id=scan-007",
+    "/scans/nested/scan_id=scan-009",
+    "/scans/nested/scan_id=scan-011",
+    "/scans/scan_id=scan-000",
+    "/scans/scan_id=scan-002",
+    "/scans/scan_id=scan-004",
+    "/scans/scan_id=scan-006",
+    "/scans/scan_id=scan-008",
+    "/scans/scan_id=scan-010"
   ],
   "status": [
     "complete",

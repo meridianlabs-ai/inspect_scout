@@ -11,10 +11,14 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
+import re
 import shutil
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path as PathlibPath
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, unquote
 from uuid import uuid4
 
 import zstandard
@@ -33,6 +37,8 @@ from .server import _resolve_dist_directory
 from .types import ViewConfig
 
 if TYPE_CHECKING:
+    import pyarrow as pa
+
     from .._recorder.recorder import ScanResultsArrow, ScanResultsDF
     from .._transcript.database.database import TranscriptsView
     from .._transcript.types import TranscriptInfo
@@ -132,8 +138,16 @@ async def _write_bundle(
         output_dir / "index.html", read_content_security_policy(dist_dir)
     )
 
+    paths = _PathRewriter(
+        [
+            (dirs.scans, "/scans"),
+            (dirs.transcripts, "/transcripts"),
+            (PathlibPath.cwd(), "/project"),
+            (PathlibPath.home(), "/home"),
+        ]
+    )
     app_config = _published_app_config(build_app_config(config))
-    _write_json(api_dir / "config.json", app_config)
+    _write_json(api_dir / "config.json", paths.json(_jsonable(app_config)))
     _write_json(api_dir / "scanners.json", build_scanners_response())
 
     manifest: dict[str, Any] = {
@@ -144,16 +158,20 @@ async def _write_bundle(
     if dirs.transcripts is not None:
         manifest["transcripts"] = await _bundle_transcripts(
             transcripts_dir=dirs.transcripts,
-            transcripts_uri=app_config.transcripts.dir
-            if app_config.transcripts
-            else dirs.transcripts,
+            transcripts_uri=paths.text(
+                app_config.transcripts.dir
+                if app_config.transcripts
+                else dirs.transcripts
+            ),
             api_dir=api_dir,
+            paths=paths,
             shard_size=shard_size,
         )
     manifest["scans"] = await _bundle_scans(
         scans_dir=dirs.scans,
-        scans_uri=app_config.scans.dir,
+        scans_uri=paths.text(app_config.scans.dir),
         api_dir=api_dir,
+        paths=paths,
         shard_size=shard_size,
         max_details=max_details,
     )
@@ -259,6 +277,133 @@ def _is_bundle(directory: PathlibPath) -> bool:
     except (OSError, ValueError):
         return False
     return isinstance(manifest, dict) and manifest.get("format") == BUNDLE_FORMAT
+
+
+class _PathRewriter:
+    """Rewrites the build machine's local paths under fixed placeholder roots.
+
+    A bundle is meant to be published, so paths under each root (and the
+    same paths as ``file:`` URIs) are written relative to its placeholder:
+    the scans, transcripts and project directories become ``/scans``,
+    ``/transcripts`` and ``/project``, anything else in the home directory
+    ``/home``. The longest root wins. A string that is in its entirety some
+    other path that exists on this machine becomes ``/external/<name>``.
+    Remote locations aren't changed.
+    """
+
+    # Detail-file input keys holding transcript content, which is published
+    # as recorded.
+    _CONTENT_KEYS = frozenset({"messages", "events", "timelines"})
+
+    # Scanner dataframe columns holding locations or location-bearing JSON.
+    _PATH_COLUMN_SUFFIXES = ("_uri", "_file", "_metadata", "location")
+
+    def __init__(self, roots: list[tuple[str | PathlibPath | None, str]]) -> None:
+        self._placeholders: dict[str, str] = {}
+        for location, placeholder in roots:
+            resolved = _local_path(location)
+            # Skip remote locations, and "/", which would match everything.
+            if location is None or resolved is None or resolved == resolved.parent:
+                continue
+            absolute = os.path.abspath(UPath(location).path)
+            for path in (str(resolved), absolute):
+                for spelling in (path, quote(path)):
+                    self._placeholders.setdefault(spelling, placeholder)
+        self._roots = tuple({*self._placeholders.values()})
+        spellings = sorted(self._placeholders, key=len, reverse=True)
+        self._pattern = re.compile(
+            "(" + "|".join(re.escape(s) for s in spellings) + ")"
+            r"(?=[/\\\s\"':;,)\]}]|$)"
+        )
+
+    def text(self, value: str) -> str:
+        if self._placeholders:
+            value = self._pattern.sub(lambda m: self._placeholders[m.group(1)], value)
+        return self._external(value)
+
+    def _external(self, value: str) -> str:
+        scheme = "file://" if value.startswith("file://") else ""
+        path = unquote(value[len(scheme) :]) if scheme else value
+        if (
+            not path.startswith("/")
+            or path.startswith(self._roots)
+            or "\n" in path
+            or len(path) > 4096
+            or not os.path.exists(path)
+        ):
+            return value
+        return f"{scheme}/external/{PathlibPath(path).name}"
+
+    def json(self, value: Any) -> Any:
+        """Rewrite every string in a JSON-able value."""
+        if isinstance(value, str):
+            return self.text(value)
+        if isinstance(value, dict):
+            return {k: self.json(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.json(v) for v in value]
+        return value
+
+    def json_text(self, value: str) -> str:
+        """Rewrite a string, or the strings inside it when it is JSON text.
+
+        JSON text keeps its recorded formatting: only the encoded strings
+        that change are replaced.
+        """
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return self.text(value)
+        if not isinstance(parsed, (dict, list)):
+            return self.text(value)
+        for original in _strings(parsed):
+            rewritten = self.text(original)
+            if rewritten != original:
+                for ascii_only in (True, False):
+                    value = value.replace(
+                        json.dumps(original, ensure_ascii=ascii_only),
+                        json.dumps(rewritten, ensure_ascii=ascii_only),
+                    )
+        return value
+
+    def transcript_input(self, value: Any) -> Any:
+        """Rewrite a detail file's transcript input, except its content."""
+        parsed = json.loads(value) if isinstance(value, str) and value else value
+        if not isinstance(parsed, dict):
+            return value
+        rewritten = {
+            k: v if k in self._CONTENT_KEYS else self.json(v) for k, v in parsed.items()
+        }
+        return json.dumps(rewritten) if isinstance(value, str) else rewritten
+
+    def batch(self, batch: "pa.RecordBatch") -> "pa.RecordBatch":
+        """Rewrite a scanner dataframe batch's location columns."""
+        import pyarrow as pa
+
+        columns = []
+        for field, column in zip(batch.schema, batch.columns, strict=True):
+            if pa.types.is_string(field.type) or pa.types.is_large_string(field.type):
+                if field.name.endswith(self._PATH_COLUMN_SUFFIXES):
+                    column = pa.array(
+                        [
+                            None if v is None else self.json_text(v)
+                            for v in column.to_pylist()
+                        ],
+                        type=field.type,
+                    )
+            columns.append(column)
+        return pa.RecordBatch.from_arrays(columns, schema=batch.schema)
+
+
+def _strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from _strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _strings(v)
 
 
 # ---- output helpers --------------------------------------------------------
@@ -449,6 +594,7 @@ async def _bundle_transcripts(
     transcripts_uri: str,
     api_dir: PathlibPath,
     shard_size: int,
+    paths: _PathRewriter,
 ) -> dict[str, Any]:
     """Bake the transcripts catalog + per-transcript item files.
 
@@ -478,17 +624,26 @@ async def _bundle_transcripts(
         infos = [info async for info in view.select(query)]
         # A log and its retry can hold the same sample, so the same id can
         # list twice. The viewer opens an id's one item file either way.
-        for info in {i.transcript_id: i for i in reversed(infos)}.values():
-            await _write_transcript_item(view, info, api_dir)
-    return catalog([_jsonable(info.model_dump()) for info in infos])
+        rows = [paths.json(_jsonable(info.model_dump())) for info in infos]
+        firsts = {
+            info.transcript_id: (info, row)
+            for info, row in reversed(list(zip(infos, rows, strict=True)))
+        }
+        for info, row in firsts.values():
+            await _write_transcript_item(view, info, row, api_dir)
+    return catalog(rows)
 
 
 async def _write_transcript_item(
     view: "TranscriptsView",
     info: "TranscriptInfo",
+    row: dict[str, Any],
     api_dir: PathlibPath,
 ) -> None:
-    """Write the combined info + messages-events item for one transcript."""
+    """Write the combined info + messages-events item for one transcript.
+
+    ``row`` is the transcript's catalog row, written as the item's ``info``.
+    """
     # Slashes are valid in transcript_id strings — make a filesystem-safe name.
     safe_id = info.transcript_id.replace("/", "_").replace("\\", "_")
     item_path = api_dir / "transcripts" / "items" / f"{safe_id}.json.zst"
@@ -506,7 +661,7 @@ async def _write_transcript_item(
     raw = b"".join(raw_chunks)
 
     payload = _decompress_payload(raw, result.compression_method)
-    merged = _merge_info_into_payload(to_json_safe(info.model_dump()), payload)
+    merged = _merge_info_into_payload(_json_bytes(row), payload)
     _write_bytes_zst(item_path, merged)
 
 
@@ -550,6 +705,7 @@ async def _bundle_scans(
     api_dir: PathlibPath,
     shard_size: int,
     max_details: int | None,
+    paths: _PathRewriter,
 ) -> dict[str, Any]:
     """Bake the scans catalog + per-scan status/dataframes/details.
 
@@ -574,10 +730,11 @@ async def _bundle_scans(
             location=row.location,
             item_dir=api_dir / "scans" / "items" / _base64url(scan_rel),
             max_details=max_details,
+            paths=paths,
         )
 
     return _write_catalog(
-        [_scan_catalog_row(row) for row in rows],
+        [paths.json(_scan_catalog_row(row)) for row in rows],
         api_dir=api_dir,
         section="scans",
         dir_uri=scans_uri,
@@ -604,6 +761,7 @@ async def _write_scan_item(
     location: str,
     item_dir: PathlibPath,
     max_details: int | None,
+    paths: _PathRewriter,
 ) -> None:
     from .._scanresults import scan_results_arrow_async, scan_results_df_async
 
@@ -612,11 +770,13 @@ async def _write_scan_item(
     status = strip_transcripts_data(
         await scan_results_df_async(location, rows="transcripts")
     )
-    _write_json(item_dir / "status.json", _without_model_settings(status))
+    _write_json(
+        item_dir / "status.json", paths.json(_jsonable(_without_model_settings(status)))
+    )
 
     arrow = await scan_results_arrow_async(location)
     for scanner in arrow.scanners:
-        _write_scanner(arrow, scanner, item_dir, max_details)
+        _write_scanner(arrow, scanner, item_dir, max_details, paths)
 
 
 def _without_model_settings(status: "ScanResultsDF") -> "ScanResultsDF":
@@ -648,6 +808,7 @@ def _write_scanner(
     scanner: str,
     item_dir: PathlibPath,
     max_details: int | None,
+    paths: _PathRewriter,
 ) -> None:
     """Write a scanner's dataframe and its per-row detail files.
 
@@ -675,7 +836,7 @@ def _write_scanner(
         ) as writer,
     ):
         for batch in reader:
-            writer.write_batch(batch)
+            writer.write_batch(paths.batch(batch))
 
     # Scans written before result rows had a uuid get no detail files, as
     # the live endpoint can't look their rows up either.
@@ -696,6 +857,7 @@ def _write_scanner(
                 detail = {
                     c: values[c][i] if c in values else None for c in DETAIL_COLUMNS
                 }
+                detail["input"] = paths.transcript_input(detail["input"])
                 _write_bytes_zst(
                     details_dir / _detail_file_name(uuid),
                     encode_scan_row_json(detail).encode(),

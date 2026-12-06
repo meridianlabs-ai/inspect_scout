@@ -8882,6 +8882,16 @@
       "ScanSpec": {
         "description": "Scan specification (scanners, transcripts, config).",
         "properties": {
+          "generate_config": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GenerateConfig-Output"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "metadata": {
             "anyOf": [
               {

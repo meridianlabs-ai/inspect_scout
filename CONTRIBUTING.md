@@ -24,6 +24,10 @@ Whatever your path, check for an existing open PR addressing the same
 problem before opening yours: duplicates are closed in favor of the earlier
 PR unless a maintainer has asked for an alternative.
 
+Every PR must state that you ran the tests that cover your change, including
+any opt-in suites (slow, API-key, Docker) that cover it, name them, and give
+their results. A PR without that statement is not ready for review.
+
 Issues a maintainer has labeled `deferred` are decisions not to prioritize
 that work right now. PRs against a deferred issue are closed —
 comment on the issue with new evidence or demand if you think it should be

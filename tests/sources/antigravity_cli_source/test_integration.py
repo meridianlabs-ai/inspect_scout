@@ -29,6 +29,7 @@ from inspect_ai.model import (
 )
 from inspect_scout import MessagesPreprocessor, Transcript
 from inspect_scout._scanner.extract import message_numbering
+from inspect_scout._transcript.message_record import recorded_message
 from inspect_scout._transcript.messages import (
     MessagesSegment,
     span_messages,
@@ -282,8 +283,8 @@ async def test_subagent_steps_after_final_planner_survive(fixtures_dir: Path) ->
 
     They follow the child's last planner step, so no completed ModelEvent's
     input holds them and the child's own message list is not kept. The tool
-    span, the failed ModelEvent the stream error records, and the user
-    turn's InfoEvent keep them.
+    span, the failed ModelEvent the stream error records, and the message
+    records of the error text and the user turn keep them.
     """
     transcripts = [
         t async for t in antigravity_cli(path=fixtures_dir, conversation_id=PARENT_ID)
@@ -321,12 +322,20 @@ async def test_subagent_steps_after_final_planner_survive(fixtures_dir: Path) ->
     ]
     assert isinstance(failed.input[-1], ChatMessageTool)
 
-    # the user turn after it appears in no ModelEvent input: an InfoEvent
-    # keeps it in the timeline
-    trailing = agent.children[-1]
-    assert isinstance(trailing, InfoEvent)
-    assert trailing.data == "Any update?"
-    assert trailing.metadata == {"step_type": "USER_INPUT"}
+    # the error text and the user turn after it appear in no ModelEvent
+    # input: message records in the child's span keep them, in order
+    message_events = [n for n in agent.children if isinstance(n, InfoEvent)]
+    assert agent.children[-2:] == message_events
+    assert [e.metadata for e in message_events] == [
+        {"step_type": "ERROR_MESSAGE"},
+        {"step_type": "USER_INPUT"},
+    ]
+    error_text, user_turn = (recorded_message(e) for e in message_events)
+    assert isinstance(error_text, ChatMessageSystem)
+    assert error_text.text == STREAM_ERROR
+    assert isinstance(user_turn, ChatMessageUser)
+    assert user_turn.text == "Any update?"
+    assert user_turn.id is not None
 
     # the parent's own spawn call is a tool span at the root, before the agent span
     [spawn] = [n for n in tree if isinstance(n, EventTreeSpan) and n.type == "tool"]
@@ -335,14 +344,14 @@ async def test_subagent_steps_after_final_planner_survive(fixtures_dir: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_subagent_trailing_tool_result_reaches_scanner_input(
+async def test_subagent_trailing_messages_reach_scanner_input(
     fixtures_dir: Path,
 ) -> None:
-    """transcript_messages() (what scanners read) includes a child's trailing tool result.
+    """transcript_messages() (what scanners read) includes a child's trailing messages.
 
     span_messages() reconstructs from the last ModelEvent's input: the failed
-    call's, which holds the result. The error text itself is that event's
-    ``error`` and the user turn after it an InfoEvent; neither is a message.
+    call's, which holds the tool result. The error text and the user turn
+    after it follow from their message records.
     """
     transcripts = [
         t async for t in antigravity_cli(path=fixtures_dir, conversation_id=PARENT_ID)
@@ -361,16 +370,21 @@ async def test_subagent_trailing_tool_result_reaches_scanner_input(
         "tool",
         "assistant",
         "tool",
+        "system",
+        "user",
     ]
-    assert child.messages[-1].text.endswith("Message delivered")
-    # the child's tool events name the messages the segment shows, though
+    assert child.messages[-3].text.endswith("Message delivered")
+    assert child.messages[-2].text == STREAM_ERROR
+    assert child.messages[-1].text == "Any update?"
+    # the child's events name or carry the messages the segment shows, though
     # sub-agent messages are not kept in Transcript.messages
     [send_message_event] = [
         e
         for e in transcripts[0].events
         if isinstance(e, ToolEvent) and e.function == "send_message"
     ]
-    assert send_message_event.message_id == child.messages[-1].id
+    assert send_message_event.message_id == child.messages[-3].id
+    assert all(m.id is not None for m in child.messages[-2:])
 
 
 @pytest.mark.asyncio
@@ -756,8 +770,8 @@ async def test_token_counting(fixtures_dir: Path, tmp_path: Path) -> None:
 async def test_top_level_trailing_user_turn_is_kept(tmp_path: Path) -> None:
     """A conversation that ends on a user turn keeps it, with no call after it.
 
-    Transcript.messages and an InfoEvent carry the turn; no ModelEvent input
-    does, so scanner input ends at the last reply.
+    Transcript.messages and a message record carry the turn (no ModelEvent
+    input does), so scanner input ends on it too.
     """
     cid = "55555555-0000-0000-0000-000000000005"
     root = tmp_path / "root"
@@ -777,26 +791,99 @@ async def test_top_level_trailing_user_turn_is_kept(tmp_path: Path) -> None:
     [transcript] = [t async for t in antigravity_cli(path=root)]
     assert [m.role for m in transcript.messages] == ["user", "assistant", "user"]
     assert [e.event for e in transcript.events] == ["model", "info"]
-    [info] = [e for e in transcript.events if isinstance(e, InfoEvent)]
-    assert info.data == "are you there?"
+    [message_event] = [e for e in transcript.events if isinstance(e, InfoEvent)]
+    assert recorded_message(message_event) == transcript.messages[-1]
+    assert transcript.messages[-1].id is not None
+
+    segments = await _scanner_segments(transcript)
+    assert [[m.text for m in s.messages] for s in segments] == [
+        ["hi", "hello", "are you there?"]
+    ]
 
 
 @pytest.mark.asyncio
-async def test_user_only_recording_has_no_events(fixtures_dir: Path) -> None:
+async def test_user_only_recording_records_its_prompt(fixtures_dir: Path) -> None:
     """A recording with only a prompt holds no model call to report, failed or not.
 
-    With no events, transcript_messages() reads Transcript.messages, so the
-    prompt still reaches scanners.
+    The prompt's message record is its only event, and scanner input is the
+    prompt alone.
     """
     [transcript] = [
         t
         async for t in antigravity_cli(path=fixtures_dir, conversation_id=USER_ONLY_ID)
     ]
-    assert transcript.events == []
+    assert [e.event for e in transcript.events] == ["info"]
     assert [m.role for m in transcript.messages] == ["user"]
+    [message_event] = transcript.events
+    assert recorded_message(message_event) == transcript.messages[0]
 
     segments = await _scanner_segments(transcript)
     assert [[m.text for m in s.messages] for s in segments] == [["Is anyone there?"]]
+
+
+@pytest.mark.asyncio
+async def test_user_only_child_prompt_reaches_scanner_input(tmp_path: Path) -> None:
+    """A sub-agent that never answered its prompt still has the prompt scanned.
+
+    Only the parent's messages are kept, so the child's prompt survives
+    import only as a message record in its agent span; extraction reads a
+    span with no model call as its recorded messages.
+    """
+    parent_id = "33333333-0000-0000-0000-000000000003"
+    child_id = "44444444-0000-0000-0000-000000000004"
+    root = tmp_path / "root"
+    _write_transcript(
+        root,
+        parent_id,
+        [
+            '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT",'
+            '"created_at":"2026-08-25T10:00:00Z","content":"Delegate it"}',
+            '{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE",'
+            '"created_at":"2026-08-25T10:00:01Z","content":"","tool_calls":'
+            '[{"name":"invoke_subagent","args":{"Subagents":'
+            '[{"Role":"Reader","Prompt":"Read the docs"}]}}]}',
+            '{"step_index":2,"source":"MODEL","type":"GENERIC",'
+            '"created_at":"2026-08-25T10:00:02Z","content":'
+            '"Created the following subagents:\\n{\\"conversationId\\": \\"'
+            + child_id
+            + '\\"}"}',
+            '{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE",'
+            '"created_at":"2026-08-25T10:00:03Z","content":"Delegated."}',
+        ],
+    )
+    _write_transcript(
+        root,
+        child_id,
+        [
+            '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT",'
+            '"created_at":"2026-08-25T10:00:02Z","content":'
+            '"<USER_REQUEST>\\nRead the docs\\n</USER_REQUEST>"}',
+        ],
+    )
+
+    [transcript] = [t async for t in antigravity_cli(path=root)]
+    tree = event_tree(transcript.events)
+    [agent] = [n for n in tree if isinstance(n, EventTreeSpan) and n.type == "agent"]
+    assert agent.name == "Reader"
+    [message_event] = agent.children
+    assert isinstance(message_event, InfoEvent)
+    prompt = recorded_message(message_event)
+    assert isinstance(prompt, ChatMessageUser)
+    assert prompt.text == "Read the docs"
+    assert prompt.id is not None
+
+    segments = await _scanner_segments(transcript)
+    assert all(isinstance(s, TimelineMessages) for s in segments)
+    # timeline_build() names the root "main" and lower-cases span names
+    assert [
+        (s.span.name, [m.role for m in s.messages])
+        for s in segments
+        if isinstance(s, TimelineMessages)
+    ] == [
+        ("main", ["user", "assistant", "tool", "assistant"]),
+        ("reader", ["user"]),
+    ]
+    assert segments[-1].messages[0] == prompt
 
 
 @pytest.mark.asyncio

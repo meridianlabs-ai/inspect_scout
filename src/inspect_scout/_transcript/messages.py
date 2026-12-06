@@ -26,6 +26,7 @@ from inspect_ai.model._model_info import get_model_info
 from inspect_ai.tool import ToolInfo, ToolResult
 
 from inspect_scout._scanner.extract import MessagesAsStr
+from inspect_scout._transcript.message_record import recorded_message
 
 if TYPE_CHECKING:
     from inspect_scout._transcript.types import Transcript
@@ -498,7 +499,8 @@ def span_messages(
     Filters for ``ModelEvent`` and ``CompactionEvent``, then merges
     messages into a single list based on the ``compaction`` strategy.
     Tool results that followed the last model call are appended from
-    their ``ToolEvent``s (see ``_trailing_tool_messages``).
+    their ``ToolEvent``s, and messages recorded after it from their
+    message records (see ``_trailing_messages``).
 
     Args:
         source: A ``Timeline`` (extracts ``.root``), ``TimelineSpan``
@@ -521,7 +523,9 @@ def span_messages(
     Returns:
         When ``split_compactions`` is ``False`` (default): merged message
         list. When ``True``: one ``list[ChatMessage]`` per kept region.
-        Empty list if no ``ModelEvent`` is found.
+        Empty list if no ``ModelEvent`` is found and no message is
+        recorded; a span with recorded messages but no model call is
+        one region of those messages.
     """
     if not split_compactions:
         return span_conversation(source, compaction=compaction).messages
@@ -529,7 +533,8 @@ def span_messages(
     span_events = _span_events(source)
     events = _compaction_regions(span_events, compaction)
     if events is None:
-        return []
+        recorded = _trailing_messages(span_events, [])
+        return [recorded] if recorded else []
 
     # One list per compaction region
     regions: list[list[ChatMessage]] = []
@@ -547,7 +552,7 @@ def span_messages(
         regions.append(_segment_messages(current_model_events[-1]))
 
     if regions:
-        regions[-1].extend(_trailing_tool_messages(span_events, regions[-1]))
+        regions[-1].extend(_trailing_messages(span_events, regions[-1]))
 
     return regions
 
@@ -572,13 +577,15 @@ def span_conversation(
 
     Same merge as `span_messages()` (see there for `source` and
     `compaction`), also returning the model events whose input and output
-    the messages were taken from. Tool results appended after the last call
-    (see `_trailing_tool_messages`) come from no model event.
+    the messages were taken from. The messages appended after the last call
+    (see `_trailing_messages`) come from no model event.
     """
     span_events = _span_events(source)
     events = _compaction_regions(span_events, compaction)
     if events is None:
-        return SpanConversation(messages=[], model_events=[])
+        return SpanConversation(
+            messages=_trailing_messages(span_events, []), model_events=[]
+        )
 
     merged: list[ChatMessage] = []
     sources: list[ModelEvent] = []
@@ -621,51 +628,59 @@ def span_conversation(
         merged.extend(_segment_messages(current_model_events_merge[-1]))
         sources.append(current_model_events_merge[-1])
 
-    merged.extend(_trailing_tool_messages(span_events, merged))
+    merged.extend(_trailing_messages(span_events, merged))
 
     return SpanConversation(messages=merged, model_events=sources)
 
 
-def _trailing_tool_messages(
+def _trailing_messages(
     events: list[Event], conversation: list[ChatMessage]
 ) -> list[ChatMessage]:
-    """Rebuild the tool messages for results that followed the last model call.
+    """Rebuild the messages that entered the conversation after the last model call.
 
-    A conversation is taken from model events' input and output, so a tool
-    result that no later call saw (the final call's tools, or a run cut off
-    after a result) is in it only if rebuilt from its `ToolEvent`. The event
-    carries the fields inspect_ai builds the message from, and `message_id`
-    names the message that held the result; an event without one is left
-    out, as the result never became a message (a call that got no result,
-    or a producer that doesn't link the two). Events answering a call the
-    conversation already has a message for are skipped.
+    A conversation is taken from model events' input and output, so what
+    came after the last call -- the final call's tool results, a user turn
+    that got no reply, the text of the error that ended the run -- is in it
+    only if rebuilt from the events that carry it, in event order:
+
+    - A `ToolEvent` carries the fields inspect_ai builds the tool message
+      from, and `message_id` names the message that held the result; an
+      event without one is left out, as the result never became a message
+      (a call that got no result, or a producer that doesn't link the two).
+      Events answering a call the conversation already has a message for
+      are skipped.
+    - A message record (see `inspect_scout._transcript.message_record`)
+      carries the message itself.
+
+    A span that made no model call has nothing for a tool result to answer,
+    so its conversation is its recorded messages alone (a prompt that was
+    never answered).
     """
     last_call_index = next(
         (i for i, e in reversed(list(enumerate(events))) if isinstance(e, ModelEvent)),
         None,
     )
     if last_call_index is None:
-        return []
+        return [m for e in events if (m := recorded_message(e)) is not None]
     seen_tool_call_ids = {
         m.tool_call_id for m in conversation if isinstance(m, ChatMessageTool)
     }
     messages: list[ChatMessage] = []
     for event in events[last_call_index + 1 :]:
-        if (
-            isinstance(event, ToolEvent)
-            and event.message_id is not None
-            and event.id not in seen_tool_call_ids
-        ):
-            messages.append(
-                ChatMessageTool(
-                    id=event.message_id,
-                    tool_call_id=event.id,
-                    function=event.function,
-                    content=_tool_result_content(event.result),
-                    error=event.error,
+        if isinstance(event, ToolEvent):
+            if event.message_id is not None and event.id not in seen_tool_call_ids:
+                messages.append(
+                    ChatMessageTool(
+                        id=event.message_id,
+                        tool_call_id=event.id,
+                        function=event.function,
+                        content=_tool_result_content(event.result),
+                        error=event.error,
+                    )
                 )
-            )
-            seen_tool_call_ids.add(event.id)
+                seen_tool_call_ids.add(event.id)
+        elif (message := recorded_message(event)) is not None:
+            messages.append(message)
     return messages
 
 

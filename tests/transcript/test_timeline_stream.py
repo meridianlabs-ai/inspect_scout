@@ -13,9 +13,10 @@ from inspect_scout._transcript.timeline import TimelineSpan, _walk_spans
 from inspect_scout._transcript.types import Transcript, TranscriptInfo
 
 from tests.transcript.fixtures_agentic import (
+    TRAILING_USER_TEXT,
     agentic_events,
     agentic_transcript,
-    trailing_tool_result_events,
+    trailing_message_events,
 )
 
 
@@ -263,15 +264,16 @@ async def test_stream_equals_materialized_segments(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("compaction", ["all", "last", 2])
 @pytest.mark.parametrize("depth", [None, 1])
-async def test_stream_equals_materialized_segments_trailing_tool_results(
+async def test_stream_equals_materialized_segments_trailing_messages(
     compaction: Literal["all", "last"] | int, depth: int | None
 ) -> None:
-    """A tool result after a conversation's last call reads the same streamed.
+    """A conversation's tail after its last call reads the same streamed.
 
-    `span_messages` rebuilds such a result from its `ToolEvent`, which pass 1
-    stubs to an empty result, so the streamed path must substitute the full
-    event back in for the root conversation and for a tool-spawned sub-agent's
-    (which `depth=1` leaves out on both paths).
+    `span_messages` rebuilds a trailing tool result from its `ToolEvent`,
+    which pass 1 stubs to an empty result, so the streamed path must
+    substitute the full event back in for the root conversation and for a
+    tool-spawned sub-agent's (which `depth=1` leaves out on both paths). The
+    user turn recorded after each result must read the same too.
     """
     from inspect_scout._scanner.extract import message_numbering
     from inspect_scout._transcript.handle import MaterializedTranscriptHandle
@@ -283,7 +285,7 @@ async def test_stream_equals_materialized_segments_trailing_tool_results(
     transcript = Transcript.model_construct(
         transcript_id="trailing-1",
         messages=[],
-        events=trailing_tool_result_events(big_payload=payload),
+        events=trailing_message_events(big_payload=payload),
         timelines=[],
         metadata={},
     )
@@ -317,10 +319,14 @@ async def test_stream_equals_materialized_segments_trailing_tool_results(
         assert isinstance(seg, TimelineMessages)
         materialized.append((seg.span.id, seg.messages_str))
 
-    # Non-vacuous: each scanned conversation's trailing result reaches
-    # scanner input (the sub-agent's only when depth admits it).
-    expected_results = 1 if depth == 1 else 2
-    assert sum(text.count(payload) for _, text in materialized) == expected_results
+    # Non-vacuous: each scanned conversation's trailing result and recorded
+    # user turn reach scanner input (the sub-agent's only when depth admits it).
+    expected_tails = 1 if depth == 1 else 2
+    assert sum(text.count(payload) for _, text in materialized) == expected_tails
+    assert (
+        sum(text.count(TRAILING_USER_TEXT) for _, text in materialized)
+        == expected_tails
+    )
     assert streamed == materialized
 
 

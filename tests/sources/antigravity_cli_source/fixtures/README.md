@@ -23,7 +23,7 @@ embed prompts, paths, and account details.
   `send_message` result, a stream-error `ERROR_MESSAGE`, and a user turn
   that never got a response (exercises trailing-step preservation inside
   the agent span: the tool span, the failed `ModelEvent` the error
-  records, and the user turn's `InfoEvent`).
+  records, and the message records of the error text and the user turn).
 - `eeeeeeee-…0005` — typed tool results (`RUN_COMMAND`, `VIEW_FILE`,
   `INVOKE_SUBAGENT`), which third-party parsers document for agy versions
   outside the corpus (the corpus records every result as `GENERIC`); the
@@ -32,7 +32,7 @@ embed prompts, paths, and account details.
   prompt + `send_message` report).
 - `77777777-…0007` — a user-only recording: prompt + `{{ CHECKPOINT 0 }}`
   and no planner step (exercises that no model call, failed or not, is
-  invented for it).
+  invented for it: the prompt's message record is its only event).
 - `88888888-…0008` — a recording that ends on a successful tool result
   (exercises that no model call is added after it).
 

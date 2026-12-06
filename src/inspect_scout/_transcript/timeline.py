@@ -34,6 +34,8 @@ from inspect_ai.event._timeline import (
 )
 from inspect_ai.model import ChatMessage, Model
 
+from inspect_scout._transcript.message_record import is_message_record
+
 # Re-export everything that moved to inspect_ai.event
 __all__ = [
     # Types
@@ -176,9 +178,9 @@ async def timeline_messages(
     """Yield pre-rendered message segments from timeline spans.
 
     Walks the span tree, passes each non-utility span with direct
-    ``ModelEvent`` content to ``segment_messages()`` for message
-    extraction and context window segmentation. Each yielded item
-    includes the span context alongside the pre-rendered text.
+    ``ModelEvent`` or message-record content to ``segment_messages()``
+    for message extraction and context window segmentation. Each yielded
+    item includes the span context alongside the pre-rendered text.
 
     To filter which spans are processed, use ``filter_timeline()``
     before calling this function.
@@ -198,10 +200,11 @@ async def timeline_messages(
             messages from span events.
         depth: Maximum nesting level of *scannable* spans to process. A
             scannable span is a non-utility span containing at least
-            one direct ``ModelEvent``; pure container spans (such as
-            the synthetic root produced by ``timeline_build``) and
-            utility spans are transparent and do not consume a depth
-            level. ``1`` processes only the outermost scannable span on
+            one direct ``ModelEvent`` or message record (see
+            ``inspect_scout._transcript.message_record``); pure
+            container spans (such as the synthetic root produced by
+            ``timeline_build``) and utility spans are transparent and
+            do not consume a depth level. ``1`` processes only the outermost scannable span on
             each branch (typically top-level agents/solvers); ``N``
             allows up to N nested scannable layers. ``None`` (default)
             recurses without limit. ``0`` yields nothing.
@@ -247,11 +250,12 @@ def _walk_spans(
     """Walk the span tree depth-first, yielding scannable spans.
 
     A span is "scannable" when it is not a utility span and contains at
-    least one direct ``ModelEvent``. Non-scannable spans (utility spans
-    and pure container spans, including the synthetic root from
-    ``timeline_build``) are transparent: traversed so their scannable
-    descendants are reached, but they do not consume a level of
-    ``depth``.
+    least one direct ``ModelEvent`` or message record (a conversation of
+    recorded messages alone, such as a prompt that was never answered).
+    Non-scannable spans (utility spans and pure container spans,
+    including the synthetic root from ``timeline_build``) are
+    transparent: traversed so their scannable descendants are reached,
+    but they do not consume a level of ``depth``.
 
     ``depth`` therefore counts levels of *scannable* spans:
 
@@ -273,7 +277,8 @@ def _walk_spans(
         return
 
     is_scannable = not span.utility and any(
-        isinstance(item, TimelineEvent) and isinstance(item.event, ModelEvent)
+        isinstance(item, TimelineEvent)
+        and (isinstance(item.event, ModelEvent) or is_message_record(item.event))
         for item in span.content
     )
 

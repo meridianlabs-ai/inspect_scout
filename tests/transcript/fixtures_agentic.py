@@ -34,9 +34,13 @@ from inspect_ai.model import (
     ModelOutput,
 )
 from inspect_ai.tool import ToolCall
+from inspect_scout._transcript.message_record import message_record_event
 from inspect_scout._transcript.types import Transcript
 
 _T0 = datetime(2025, 1, 1, 0, 0, 0)
+
+TRAILING_USER_TEXT = "trailing-user-turn"
+"""Content of the user turn `trailing_message_events` records after each tail."""
 
 # Monotonically increasing counter so every event/timestamp/uuid is distinct
 # and deterministic across calls.
@@ -500,8 +504,8 @@ def agentic_events(*, big_payload: str = "x" * 200) -> list[Event]:
     return events
 
 
-def trailing_tool_result_events(*, big_payload: str = "x" * 200) -> list[Event]:
-    """Build an agent run whose conversations end in a tool result.
+def trailing_message_events(*, big_payload: str = "x" * 200) -> list[Event]:
+    """Build an agent run whose conversations end in a tool result and a user turn.
 
     Structure:
 
@@ -510,14 +514,17 @@ def trailing_tool_result_events(*, big_payload: str = "x" * 200) -> list[Event]:
         calls a tool, so every ``compaction`` mode slices differently.
       - A tool-spawned sub-agent ``ToolEvent`` ("subagent-tool",
         ``agent="subagent"``) whose nested events are a ModelEvent calling a
-        tool and that call's ``ToolEvent``, result ``big_payload``,
-        ``message_id`` set.
+        tool, that call's ``ToolEvent`` (result ``big_payload``,
+        ``message_id`` set), and a message record of a user turn
+        (`TRAILING_USER_TEXT`).
       - The main call's ``ToolEvent``, result ``big_payload``, ``message_id``
-        set, after the last ModelEvent of "main".
+        set, after the last ModelEvent of "main", then a message record of a
+        user turn (`TRAILING_USER_TEXT`).
 
-    Each trailing ``ToolEvent`` is the last event of its conversation, so
-    ``span_messages`` rebuilds its result from the event alone; nothing else
-    in the run carries ``big_payload``.
+    Each conversation's tail (tool result, then recorded user turn) follows
+    its last ModelEvent, so ``span_messages`` rebuilds it from those events
+    alone; nothing else in the run carries ``big_payload`` or
+    `TRAILING_USER_TEXT`.
     """
     events: list[Event] = []
     events.append(
@@ -563,6 +570,11 @@ def trailing_tool_result_events(*, big_payload: str = "x" * 200) -> list[Event]:
             span_id="main",
             message_id="msg-trail-subagent",
         ),
+        message_record_event(
+            ChatMessageUser(content=TRAILING_USER_TEXT, id="msg-user-subagent"),
+            timestamp=_next_ts(),
+            span_id="main",
+        ),
     ]
     events.append(
         _tool_event(
@@ -581,6 +593,13 @@ def trailing_tool_result_events(*, big_payload: str = "x" * 200) -> list[Event]:
             payload=big_payload,
             span_id="main",
             message_id="msg-trail-main",
+        )
+    )
+    events.append(
+        message_record_event(
+            ChatMessageUser(content=TRAILING_USER_TEXT, id="msg-user-main"),
+            timestamp=_next_ts(),
+            span_id="main",
         )
     )
     events.append(_span_end(span_id="main"))

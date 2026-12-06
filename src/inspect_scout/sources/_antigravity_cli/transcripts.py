@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, NamedTuple
 
 from inspect_ai.event import (
     Event,
+    InfoEvent,
     ModelEvent,
     SpanBeginEvent,
     SpanEndEvent,
@@ -39,6 +40,7 @@ from inspect_ai.model import (
 )
 from inspect_ai.tool import ToolCall
 
+from ..._transcript.message_record import message_record_data
 from .._util import apply_working_start, parse_timestamp, utcnow
 from .client import (
     ANTIGRAVITY_CLI_SOURCE_TYPE,
@@ -61,6 +63,7 @@ from .events import (
     to_compaction_event,
     to_error_model_event,
     to_info_event,
+    to_message_event,
     to_model_event,
     unknown_tool_call,
 )
@@ -229,7 +232,7 @@ def _create_transcript(
     # child conversation id -> role name, filled in from spawn calls as
     # _convert_steps encounters them
     roles: dict[str, str] = {}
-    unlinked_results: list[_UnlinkedResult] = []
+    unlinked_messages: list[_UnlinkedMessage] = []
 
     messages, events, info = _convert_steps(
         steps,
@@ -237,7 +240,7 @@ def _create_transcript(
         conversation_id=record.conversation_id,
         records_by_id=records_by_id,
         roles=roles,
-        unlinked_results=unlinked_results,
+        unlinked_messages=unlinked_messages,
         depth=0,
         inlining=frozenset({record.conversation_id}),
     )
@@ -252,12 +255,15 @@ def _create_transcript(
         if isinstance(evt, ModelEvent):
             apply_ids(evt)
     apply_ids(messages)
-    for tool_event, tool_message in unlinked_results:
-        if tool_message.id is None:
-            # A sub-agent's result that no later call saw is in no
+    for event, message in unlinked_messages:
+        if message.id is None:
+            # A sub-agent's message that no later call saw is in no
             # ModelEvent, and sub-agent messages are not kept
-            apply_ids([tool_message])
-        tool_event.message_id = tool_message.id
+            apply_ids([message])
+        if isinstance(event, ToolEvent):
+            event.message_id = message.id
+        else:
+            event.data = message_record_data(message)
 
     metadata: dict[str, Any] = {}
     if record.title:
@@ -316,16 +322,18 @@ class _ConversionInfo:
     first_timestamp: str | None = None
 
 
-class _UnlinkedResult(NamedTuple):
-    """A tool result whose event does not yet name its message.
+class _UnlinkedMessage(NamedTuple):
+    """A message whose event does not yet carry its identity.
 
-    Collected so that, once message IDs are assigned, the event can name its
-    message (`ToolEvent.message_id`); extraction rebuilds from the event the
-    results that followed a conversation's last model call.
+    Collected so that, once message IDs are assigned, a tool result's event
+    can name its message (`ToolEvent.message_id`) and a message record can
+    carry the message with its id (`InfoEvent.data`); extraction rebuilds
+    from these events the messages that followed a conversation's last
+    model call.
     """
 
-    event: ToolEvent
-    message: ChatMessageTool
+    event: ToolEvent | InfoEvent
+    message: ChatMessage
 
 
 def _convert_steps(
@@ -335,7 +343,7 @@ def _convert_steps(
     conversation_id: str,
     records_by_id: dict[str, ConversationRecord],
     roles: dict[str, str],
-    unlinked_results: list[_UnlinkedResult],
+    unlinked_messages: list[_UnlinkedMessage],
     depth: int,
     inlining: frozenset[str],
 ) -> tuple[list[ChatMessage], list[Event], _ConversionInfo]:
@@ -345,8 +353,8 @@ def _convert_steps(
     result. ``inlining`` holds the conversation ids on the current inlining
     path (the root plus every enclosing sub-agent), so a spawn result naming
     an ancestor is skipped rather than nested into a cycle; ``depth`` bounds
-    legitimate nesting. ``roles`` and ``unlinked_results`` are shared with the
-    inlined sub-agents' conversions.
+    legitimate nesting. ``roles`` and ``unlinked_messages`` are shared with
+    the inlined sub-agents' conversions.
     """
     # `messages` is the complete transcript history; `context` is what the
     # model currently sees, which a compaction replaces with the checkpoint
@@ -368,8 +376,8 @@ def _convert_steps(
     # steps and the ordinals stay valid.
     generation_ordinal = 0
     planner_count = sum(1 for step in steps if step.type == "PLANNER_RESPONSE")
-    # User turns after the last model call (completed or failed) appear in
-    # no ModelEvent's input, so they get InfoEvents (see to_info_event).
+    # Messages after the last model call (completed or failed) appear in no
+    # ModelEvent's input, so they get message records (see to_message_event).
     last_call = next(
         (s for s in reversed(steps) if s.type in ("PLANNER_RESPONSE", "ERROR_MESSAGE")),
         None,
@@ -474,19 +482,25 @@ def _convert_steps(
             events.extend(span_events)
             [tool_event] = [e for e in span_events if isinstance(e, ToolEvent)]
             [tool_message] = [m for m in new_messages if isinstance(m, ChatMessageTool)]
-            unlinked_results.append(
-                _UnlinkedResult(event=tool_event, message=tool_message)
+            unlinked_messages.append(
+                _UnlinkedMessage(event=tool_event, message=tool_message)
             )
-        elif step.type == "ERROR_MESSAGE":
-            events.append(
-                to_error_model_event(step, context, current_model or "unknown")
-            )
-        elif step.type == "SYSTEM_MESSAGE" or (
-            step.type == "USER_INPUT"
-            and last_call is not None
-            and step.step_index > last_call.step_index
-        ):
-            events.append(to_info_event(step))
+        else:
+            if step.type == "ERROR_MESSAGE":
+                events.append(
+                    to_error_model_event(step, context, current_model or "unknown")
+                )
+            # An ERROR_MESSAGE step is itself the last call when it ends the
+            # run, and its text (fed back to the model) follows that call.
+            if last_call is None or step.step_index >= last_call.step_index:
+                for message in new_messages:
+                    message_event = to_message_event(step, message)
+                    events.append(message_event)
+                    unlinked_messages.append(
+                        _UnlinkedMessage(event=message_event, message=message)
+                    )
+            elif step.type == "SYSTEM_MESSAGE":
+                events.append(to_info_event(step))
 
         messages.extend(new_messages)
         context.extend(new_messages)
@@ -509,7 +523,7 @@ def _convert_steps(
                         child_id,
                         records_by_id=records_by_id,
                         roles=roles,
-                        unlinked_results=unlinked_results,
+                        unlinked_messages=unlinked_messages,
                         depth=depth,
                         inlining=inlining,
                     )
@@ -581,7 +595,7 @@ def _create_subagent_span_events(
     *,
     records_by_id: dict[str, ConversationRecord],
     roles: dict[str, str],
-    unlinked_results: list[_UnlinkedResult],
+    unlinked_messages: list[_UnlinkedMessage],
     depth: int,
     inlining: frozenset[str],
 ) -> list[Event]:
@@ -615,7 +629,7 @@ def _create_subagent_span_events(
         conversation_id=child_id,
         records_by_id=records_by_id,
         roles=roles,
-        unlinked_results=unlinked_results,
+        unlinked_messages=unlinked_messages,
         depth=depth + 1,
         inlining=inlining | {child_id},
     )

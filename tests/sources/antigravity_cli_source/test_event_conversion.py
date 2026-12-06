@@ -16,6 +16,10 @@ from inspect_ai.model import (
     ContentText,
     ModelUsage,
 )
+from inspect_scout._transcript.message_record import (
+    MESSAGE_RECORD_SOURCE,
+    recorded_message,
+)
 from inspect_scout.sources._antigravity_cli.client import GenerationInfo
 from inspect_scout.sources._antigravity_cli.events import (
     Step,
@@ -86,7 +90,7 @@ def _convert(
         conversation_id="root",
         records_by_id={},
         roles=roles if roles is not None else {},
-        unlinked_results=[],
+        unlinked_messages=[],
         depth=0,
         inlining=frozenset(),
     )
@@ -400,7 +404,7 @@ class TestCreateSubagentSpanEvents:
                 "dddddddd-0000-0000-0000-000000000004",
                 records_by_id={},
                 roles={},
-                unlinked_results=[],
+                unlinked_messages=[],
                 depth=0,
                 inlining=frozenset(),
             )
@@ -413,7 +417,7 @@ class TestCreateSubagentSpanEvents:
             "dddddddd-0000-0000-0000-000000000004",
             records_by_id={},
             roles={},
-            unlinked_results=[],
+            unlinked_messages=[],
             depth=_MAX_SUBAGENT_DEPTH,
             inlining=frozenset(),
         )
@@ -429,7 +433,7 @@ class TestCreateSubagentSpanEvents:
                 child_id,
                 records_by_id={},
                 roles={},
-                unlinked_results=[],
+                unlinked_messages=[],
                 depth=0,
                 inlining=frozenset({child_id}),
             )
@@ -578,8 +582,26 @@ class TestConvertSteps:
         assert tool_event.result == ""
         assert tool_event.completed == tool_event.timestamp
 
-    def test_system_text_yields_info_event(self) -> None:
-        """SYSTEM_MESSAGE steps are kept in the timeline as InfoEvents."""
+    def test_system_text_before_last_call_yields_text_info_event(self) -> None:
+        """A SYSTEM_MESSAGE the next call's input carries is a plain-text marker."""
+        steps = [
+            Step(
+                step_index=1,
+                source="SYSTEM",
+                type="SYSTEM_MESSAGE",
+                content="Subagent finished.",
+            ),
+            _planner(2, content="Working."),
+        ]
+        messages, events, _ = _convert(steps)
+        [info_event] = [e for e in events if isinstance(e, InfoEvent)]
+        assert info_event.source == "antigravity_cli"
+        assert info_event.data == "Subagent finished."
+        assert info_event.metadata == {"step_type": "SYSTEM_MESSAGE"}
+        assert isinstance(messages[0], ChatMessageSystem)
+
+    def test_system_text_after_last_call_is_recorded(self) -> None:
+        """A SYSTEM_MESSAGE no call's input carries is a message record."""
         steps = [
             _planner(1, content="Working."),
             Step(
@@ -590,11 +612,10 @@ class TestConvertSteps:
             ),
         ]
         messages, events, _ = _convert(steps)
-        [info_event] = [e for e in events if isinstance(e, InfoEvent)]
-        assert info_event.source == "antigravity_cli"
-        assert info_event.data == "Subagent finished."
-        assert info_event.metadata == {"step_type": "SYSTEM_MESSAGE"}
-        assert isinstance(messages[-1], ChatMessageSystem)
+        [message_event] = [e for e in events if isinstance(e, InfoEvent)]
+        assert message_event.source == MESSAGE_RECORD_SOURCE
+        assert message_event.metadata == {"step_type": "SYSTEM_MESSAGE"}
+        assert recorded_message(message_event) == messages[-1]
 
     def test_error_step_yields_failed_model_event(self) -> None:
         """An ERROR_MESSAGE records a model call that failed mid-stream."""
@@ -621,14 +642,38 @@ class TestConvertSteps:
         assert [m.role for m in failed.input] == ["assistant", "tool"]
         assert failed.timestamp.isoformat() == "2026-08-25T10:00:05+00:00"
         assert failed.completed == failed.timestamp
-        assert not any(isinstance(e, InfoEvent) for e in events)
         # the error text is fed back to the model, so it precedes the retry
+        # (whose input carries it: no record needed)
         assert [m.role for m in model_events[2].input] == [
             "assistant",
             "tool",
             "system",
         ]
         assert isinstance(messages[-2], ChatMessageSystem)
+        assert not any(isinstance(e, InfoEvent) for e in events)
+
+    def test_trailing_error_text_is_recorded(self) -> None:
+        """The text of an error that ends the run is in no call's input: recorded."""
+        steps = [
+            _planner(1, content="Working."),
+            _planner(2),
+            Step(
+                step_index=3,
+                source="SYSTEM",
+                type="ERROR_MESSAGE",
+                content="Error: interrupted",
+                created_at="2026-08-25T10:00:05Z",
+            ),
+        ]
+        messages, events, _ = _convert(steps)
+        assert [e.event for e in events] == ["model", "model", "info"]
+        failed, message_event = events[1], events[2]
+        assert isinstance(failed, ModelEvent) and failed.error == "Error: interrupted"
+        assert message_event.metadata == {"step_type": "ERROR_MESSAGE"}
+        assert message_event.timestamp == failed.timestamp
+        assert recorded_message(message_event) == messages[-1]
+        assert isinstance(messages[-1], ChatMessageSystem)
+        assert messages[-1].text == "Error: interrupted"
 
     def test_result_after_dropped_result_is_unknown(self) -> None:
         """A valid result after a dropped step is not attributed to a stale call."""
@@ -689,7 +734,7 @@ class TestConvertSteps:
         [
             pytest.param(
                 [Step(step_index=0, type="USER_INPUT", content="hi")],
-                [],
+                ["info"],
                 id="user-only",
             ),
             pytest.param(
@@ -721,15 +766,15 @@ class TestConvertSteps:
         """Steps after the last planner step never get a ModelEvent of their own.
 
         A user-only or tool-ended recording holds no failed call to report.
-        A user turn after the last call gets an InfoEvent, since no
-        ModelEvent input will carry it.
+        A user turn after the last call (or with no call at all) gets a
+        message record, since no ModelEvent input will carry it.
         """
         _, events, _ = _convert(steps)
         assert [e.event for e in events] == expected
         assert all(e.error is None for e in events if isinstance(e, ModelEvent))
 
-    def test_trailing_user_turn_info_event_carries_request_text(self) -> None:
-        """The InfoEvent for a trailing user turn strips the prompt chrome."""
+    def test_trailing_user_turn_record_carries_request_text(self) -> None:
+        """The record of a trailing user turn holds the prompt without its chrome."""
         steps = [
             Step(step_index=0, type="USER_INPUT", content="hi"),
             _planner(1, content="hello"),
@@ -740,8 +785,11 @@ class TestConvertSteps:
                 created_at="2026-08-25T10:00:05Z",
             ),
         ]
-        _, events, _ = _convert(steps)
-        [info_event] = [e for e in events if isinstance(e, InfoEvent)]
-        assert info_event.data == "Say hello"
-        assert info_event.metadata == {"step_type": "USER_INPUT"}
-        assert info_event.timestamp.isoformat() == "2026-08-25T10:00:05+00:00"
+        messages, events, _ = _convert(steps)
+        [message_event] = [e for e in events if isinstance(e, InfoEvent)]
+        assert message_event.source == MESSAGE_RECORD_SOURCE
+        assert message_event.metadata == {"step_type": "USER_INPUT"}
+        assert message_event.timestamp.isoformat() == "2026-08-25T10:00:05+00:00"
+        assert recorded_message(message_event) == messages[-1]
+        assert isinstance(messages[-1], ChatMessageUser)
+        assert messages[-1].text == "Say hello"

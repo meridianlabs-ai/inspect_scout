@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Literal, Protocol
 
 import pytest
-from inspect_ai.event import CompactionEvent, Event, ModelEvent, ToolEvent
+from inspect_ai.event import CompactionEvent, Event, InfoEvent, ModelEvent, ToolEvent
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
@@ -21,6 +21,10 @@ from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_output import ChatCompletionChoice
 from inspect_ai.tool import ToolInfo, ToolResult
 from inspect_scout._scanner.extract import message_numbering
+from inspect_scout._transcript.message_record import (
+    MESSAGE_RECORD_SOURCE,
+    message_record_event,
+)
 from inspect_scout._transcript.messages import (
     MessagesSegment,
     segment_messages,
@@ -39,6 +43,7 @@ from inspect_scout._transcript.timeline import (
     timeline_messages,
 )
 from inspect_scout._transcript.types import Transcript
+from pydantic import ValidationError
 
 
 def _make_model_event(
@@ -620,6 +625,126 @@ def test_span_messages_trailing_tool_result_from_timeline_span() -> None:
     assert [m.role for m in span_messages(span)] == ["user", "assistant", "tool"]
 
 
+# -- recorded messages --
+
+_trailing_user = ChatMessageUser(content="Any update?", id="u-9")
+_trailing_error = ChatMessageSystem(content="stream interrupted", id="s-9")
+
+
+def _make_message_record(message: ChatMessage) -> InfoEvent:
+    return message_record_event(message, timestamp=datetime(2024, 1, 1))
+
+
+@pytest.mark.parametrize("compaction", ["all", "last"])
+def test_span_messages_appends_recorded_messages_after_last_call(
+    compaction: Literal["all", "last"],
+) -> None:
+    """Messages recorded after the last call follow it, in event order, in every mode."""
+    events: list[Event] = [
+        _make_model_event([_user1], output_content="Seg 0"),
+        _make_compaction_event(),
+        _make_model_event([_user2], output_content="Calling"),
+        _make_tool_event(id="call-1", message_id="t-1", result="42"),
+        _make_message_record(_trailing_error),
+        _make_message_record(_trailing_user),
+    ]
+
+    result = span_messages(events, compaction=compaction)
+
+    assert result[-4].text == "Calling"
+    assert isinstance(result[-3], ChatMessageTool)
+    assert result[-2:] == [_trailing_error, _trailing_user]
+
+
+@pytest.mark.parametrize(
+    "events,expected",
+    [
+        pytest.param(
+            [_make_message_record(_trailing_user), _make_model_event([_user1])],
+            ["user", "assistant"],
+            id="before-the-last-call",
+        ),
+        pytest.param(
+            [_make_message_record(_trailing_user)],
+            ["user"],
+            id="no-model-call",
+        ),
+        pytest.param(
+            [
+                _make_tool_event(id="call-1", message_id="t-1"),
+                _make_message_record(_trailing_user),
+            ],
+            ["user"],
+            id="no-model-call-for-a-tool-result-to-answer",
+        ),
+        pytest.param(
+            [
+                _make_model_event([_user1]),
+                InfoEvent(timestamp=datetime(2024, 1, 1), source="x", data="note"),
+            ],
+            ["user", "assistant"],
+            id="other-info-event",
+        ),
+    ],
+)
+def test_span_messages_reads_records_after_the_last_call_or_alone(
+    events: list[Event], expected: list[str]
+) -> None:
+    """A record before the last call is in that call's input; alone, it is the conversation."""
+    assert [m.role for m in span_messages(events)] == expected
+
+
+def test_span_conversation_recorded_message_has_no_source_event() -> None:
+    events: list[Event] = [
+        _make_model_event([_user1], uuid="m1"),
+        _make_message_record(_trailing_user),
+    ]
+
+    result = span_conversation(events)
+
+    assert [m.role for m in result.messages] == ["user", "assistant", "user"]
+    assert [e.uuid for e in result.model_events] == ["m1"]
+
+
+@pytest.mark.parametrize(
+    "events,expected",
+    [
+        pytest.param(
+            [
+                _make_model_event([_user1]),
+                _make_compaction_event(),
+                _make_model_event([_user2]),
+                _make_message_record(_trailing_user),
+            ],
+            [["user", "assistant"], ["user", "assistant", "user"]],
+            id="joins-the-last-region",
+        ),
+        pytest.param(
+            [_make_message_record(_trailing_user)],
+            [["user"]],
+            id="a-region-of-its-own-with-no-call",
+        ),
+    ],
+)
+def test_span_messages_split_compactions_recorded_message(
+    events: list[Event], expected: list[list[str]]
+) -> None:
+    regions = span_messages(events, split_compactions=True)
+
+    assert [[m.role for m in r] for r in regions] == expected
+
+
+def test_span_messages_rejects_malformed_record() -> None:
+    malformed = InfoEvent(
+        timestamp=datetime(2024, 1, 1),
+        source=MESSAGE_RECORD_SOURCE,
+        data={"text": "Any update?"},
+    )
+
+    with pytest.raises(ValidationError):
+        span_messages([_make_model_event([_user1]), malformed])
+
+
 # -- span_tools tests --
 
 
@@ -1112,6 +1237,26 @@ async def test_timeline_messages_include_none_skips_empty() -> None:
 
     assert len(results) == 1
     assert results[0].span is child
+
+
+@pytest.mark.anyio
+async def test_timeline_messages_scans_span_of_recorded_messages_alone() -> None:
+    """A span with a recorded message but no model call is scannable.
+
+    It is a conversation of its own (a prompt that was never answered) and
+    consumes a depth level like any other scannable span.
+    """
+    child = _make_timeline_span("Child", events=[_make_message_record(_trailing_user)])
+    parent = _make_timeline_span(
+        "Parent", events=[_make_model_event([_user1])], children=[child]
+    )
+
+    results = await _collect_timeline(parent)
+    assert [(r.span, r.messages) for r in results] == [
+        (parent, [_user1, results[0].messages[1]]),
+        (child, [_trailing_user]),
+    ]
+    assert [r.span for r in await _collect_timeline(parent, depth=1)] == [parent]
 
 
 @pytest.mark.anyio

@@ -33,10 +33,15 @@ agy 1.1.14–1.1.19:
   `ToolCallPairer` for how holes are handled.
 
 Events follow claude_code: a ModelEvent per planner step (errored for an
-``ERROR_MESSAGE``), a tool span per tool call (built in transcripts.py), and
-an InfoEvent per system text step and per user turn after the final model
-call, so timeline consumers see what happens after a conversation's final
-planner step as well.
+``ERROR_MESSAGE``) and a tool span per tool call (built in transcripts.py).
+A message record (an InfoEvent carrying the message, see
+`inspect_scout._transcript.message_record`) is added per message after a
+conversation's final model call -- a user turn that got no reply, the text
+of the error that ended the run -- so timeline consumers and message
+extraction see what happens after a conversation's final planner step as
+well. A ``SYSTEM_MESSAGE`` step before that call gets a plain-text InfoEvent
+instead: a timeline marker, since the next model call's input already
+carries the text.
 """
 
 from __future__ import annotations
@@ -66,6 +71,7 @@ from inspect_ai.model import (
 from inspect_ai.tool import ToolCall
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from ..._transcript.message_record import message_record_event
 from .._util import parse_timestamp, utcnow
 
 logger = getLogger(__name__)
@@ -299,17 +305,28 @@ def to_model_event(
 
 
 def to_info_event(step: Step) -> InfoEvent:
-    """Convert a ``SYSTEM_MESSAGE`` or trailing ``USER_INPUT`` step to an `InfoEvent`.
+    """Mark a ``SYSTEM_MESSAGE`` step before the final model call in the timeline.
 
-    The text also enters the message stream; the event keeps it in the
-    timeline when it follows a conversation's final model call (and so
-    appears in no ModelEvent's input). Only `ModelEvent` carries messages,
-    so this is a timeline record, not scanner input.
+    The text enters the message stream and the next model call's input; the
+    plain-text event only shows it where it arrived.
     """
-    content = step.content or ""
     return InfoEvent(
         source="antigravity_cli",
-        data=parse_user_request(content) if step.type == "USER_INPUT" else content,
+        data=step.content or "",
+        metadata={"step_type": step.type},
+        timestamp=parse_timestamp(step.created_at) or utcnow(),
+    )
+
+
+def to_message_event(step: Step, message: ChatMessage) -> InfoEvent:
+    """Record one of ``step``'s messages as a message record (an `InfoEvent`).
+
+    Used for every message after a conversation's final model call, which no
+    ModelEvent's input holds: message extraction rebuilds the conversation's
+    tail from these records (see `inspect_scout._transcript.message_record`).
+    """
+    return message_record_event(
+        message,
         metadata={"step_type": step.type},
         timestamp=parse_timestamp(step.created_at) or utcnow(),
     )

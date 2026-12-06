@@ -271,8 +271,9 @@ def _needed_uuids_for_span(
     returned set is exactly the ModelEvents whose ``input``/``output`` that
     function touches for ``compaction``, plus the trailing ToolEvents whose
     ``result`` it may rebuild a tool message from (see
-    `_trailing_tool_event_uuids`). Any change to `span_messages`' kept-region
-    or trailing-result logic must be mirrored here.
+    `_trailing_tool_event_uuids`). The message records it also reads are
+    never stubbed, so they need no selection. Any change to `span_messages`'
+    kept-region or trailing-result logic must be mirrored here.
 
     Args:
         span_events: A span's DIRECT events, in order (other event kinds are

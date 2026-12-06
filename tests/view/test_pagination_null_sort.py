@@ -1,0 +1,165 @@
+"""Cursor paging must not lose rows whose sort value is null.
+
+Scans are listed from SQLite (nulls sort first ASC, last DESC); transcripts
+from a parquet DB through DuckDB (nulls sort last in both directions).
+"""
+
+import base64
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Literal
+
+import pytest
+import pytest_asyncio
+from fastapi.testclient import TestClient
+from inspect_ai.model._chat_message import ChatMessageUser
+from inspect_ai.model._model_config import ModelConfig
+from inspect_scout import transcripts_db
+from inspect_scout._recorder.summary import Summary
+from inspect_scout._scanspec import ScannerSpec, ScanSpec
+from inspect_scout._transcript.types import Transcript
+from inspect_scout._view._api_v2 import v2_api_app
+
+SortDir = Literal["ASC", "DESC"]
+PageDir = Literal["forward", "backward"]
+# A limit of 1 puts every row, null or not, in the cursor once.
+CASES = [
+    (sort, page, limit)
+    for sort in ("ASC", "DESC")
+    for page in ("forward", "backward")
+    for limit in (1, 3)
+]
+
+
+def _b64(s: str) -> str:
+    return base64.urlsafe_b64encode(s.encode()).decode().rstrip("=")
+
+
+def _walk(
+    client: TestClient,
+    url: str,
+    id_col: str,
+    body: dict[str, Any],
+    direction: PageDir,
+    limit: int,
+) -> list[str]:
+    """Follow next_cursor until it is null and return ids in sort order."""
+    ids: list[str] = []
+    cursor: dict[str, Any] | None = None
+    for _ in range(50):
+        resp = client.post(
+            url,
+            json=body
+            | {
+                "pagination": {"limit": limit, "cursor": cursor, "direction": direction}
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        page_ids = [item[id_col] for item in data["items"]]
+        ids = ids + page_ids if direction == "forward" else page_ids + ids
+        cursor = data["next_cursor"]
+        if cursor is None:
+            return ids
+    raise AssertionError(f"paging did not terminate: {ids}")
+
+
+def _unpaged(
+    client: TestClient, url: str, id_col: str, body: dict[str, Any]
+) -> list[str]:
+    resp = client.post(url, json=body)
+    assert resp.status_code == 200, resp.text
+    return [item[id_col] for item in resp.json()["items"]]
+
+
+@pytest.fixture
+def scans_dir(tmp_path: Path) -> Path:
+    """Eight scans, three of them with a null model."""
+    models = ["m-a", None, "m-b", "m-a", None, "m-c", None, "m-b"]
+    for i, model in enumerate(models):
+        scan_dir = tmp_path / f"scan_id=scan-{i:03d}"
+        scan_dir.mkdir(parents=True)
+        spec = ScanSpec(
+            scan_id=f"scan-{i:03d}",
+            scan_name="job",
+            scanners={"refusal": ScannerSpec(name="refusal")},
+            timestamp=datetime(2025, 1, 1, i),
+            model=None if model is None else ModelConfig(model=model),
+        )
+        (scan_dir / "_scan.json").write_text(spec.model_dump_json())
+        (scan_dir / "_summary.json").write_text(
+            Summary(scanners=["refusal"]).model_dump_json()
+        )
+    return tmp_path
+
+
+@pytest_asyncio.fixture
+async def transcripts_dir(tmp_path: Path) -> Path:
+    """Eight transcripts, three of them with a null score."""
+    scores = [0.3, None, 0.1, 0.3, None, 0.2, None, 0.1]
+    async with transcripts_db(str(tmp_path)) as db:
+        await db.insert(
+            [
+                Transcript(
+                    transcript_id=f"t{i:03d}",
+                    source_type="test",
+                    source_id=f"src-{i}",
+                    source_uri=f"test://uri/{i}",
+                    score=score,
+                    metadata={},
+                    messages=[ChatMessageUser(content="Q")],
+                    events=[],
+                )
+                for i, score in enumerate(scores)
+            ]
+        )
+    return tmp_path
+
+
+@pytest.mark.parametrize("sort,direction,limit", CASES)
+def test_scans_paging_keeps_null_sort_values(
+    scans_dir: Path, sort: SortDir, direction: PageDir, limit: int
+) -> None:
+    client = TestClient(v2_api_app())
+    url = f"/scans/{_b64(str(scans_dir))}"
+    body: dict[str, Any] = {
+        "order_by": [
+            {"column": "model", "direction": sort},
+            {"column": "scan_id", "direction": "ASC"},
+        ]
+    }
+
+    expected = _unpaged(client, url, "scan_id", body)
+    assert len(expected) == 8
+    assert _walk(client, url, "scan_id", body, direction, limit) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sort,direction,limit", CASES)
+async def test_transcripts_paging_keeps_null_sort_values(
+    transcripts_dir: Path, sort: SortDir, direction: PageDir, limit: int
+) -> None:
+    client = TestClient(v2_api_app())
+    url = f"/transcripts/{_b64(str(transcripts_dir))}"
+    body: dict[str, Any] = {
+        "order_by": [
+            {"column": "score", "direction": sort},
+            {"column": "transcript_id", "direction": "ASC"},
+        ]
+    }
+
+    expected = _unpaged(client, url, "transcript_id", body)
+    assert len(expected) == 8
+    assert _walk(client, url, "transcript_id", body, direction, limit) == expected
+
+
+@pytest.mark.parametrize("limit", [1, 3])
+def test_backward_paging_with_cursor_returns_rows_just_before_it(
+    scans_dir: Path, limit: int
+) -> None:
+    client = TestClient(v2_api_app())
+    url = f"/scans/{_b64(str(scans_dir))}"
+    body: dict[str, Any] = {"order_by": [{"column": "scan_id", "direction": "ASC"}]}
+
+    expected = _unpaged(client, url, "scan_id", body)
+    assert _walk(client, url, "scan_id", body, "backward", limit) == expected

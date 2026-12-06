@@ -5,8 +5,9 @@ from functools import reduce
 from typing import Any, Literal
 
 from .._query import Operator
+from .._query.column import Column
 from .._query.condition import Condition
-from .._query.order_by import OrderBy
+from .._query.order_by import EngineNullOrder, OrderBy, OrderByNulls
 from ._api_v2_types import PaginatedRequest
 
 
@@ -27,49 +28,78 @@ def ensure_tiebreaker(
     return columns + [OrderBy(tiebreaker_col, "ASC")]
 
 
+def pin_nulls(
+    order_columns: list[OrderBy], null_order: EngineNullOrder
+) -> list[OrderByNulls]:
+    """Make the engine's default NULL placement explicit on each column.
+
+    Keyset predicates and reversed (backward) queries both need to know where
+    NULL sorts; pinning it keeps the engine's order while making it reversible.
+    """
+    return [
+        OrderByNulls(
+            ob.column,
+            ob.direction,
+            "LAST" if null_order == "last" or ob.direction == "DESC" else "FIRST",
+        )
+        for ob in order_columns
+    ]
+
+
 def cursor_to_condition(
     cursor: dict[str, Any],
-    order_columns: list[OrderBy],
+    order_columns: list[OrderByNulls],
     direction: Literal["forward", "backward"],
 ) -> Condition:
-    """Convert cursor to SQL condition for keyset pagination."""
+    """Convert cursor to SQL condition for keyset pagination.
 
-    def get_operator(
-        sort_dir: Literal["ASC", "DESC"], pag_dir: Literal["forward", "backward"]
-    ) -> Operator:
-        want_greater = (pag_dir == "forward" and sort_dir == "ASC") or (
-            pag_dir == "backward" and sort_dir == "DESC"
-        )
-        return Operator.GT if want_greater else Operator.LT
+    Selects the rows that sort strictly after the cursor row (before it when
+    paging backward), with NULL placed where `order_columns` pins it.
+    """
+    scan_columns = (
+        order_columns
+        if direction == "forward"
+        else reverse_order_columns(order_columns)
+    )
 
-    def build_and_condition(prefix_count: int, ob: OrderBy) -> Condition:
-        """Build AND condition: equality on prefix columns plus comparison on current."""
-        eq_conditions = [
-            Condition(
-                left=order_columns[j].column,
-                operator=Operator.EQ,
-                right=cursor.get(order_columns[j].column),
-            )
-            for j in range(prefix_count)
-        ]
-        cmp_condition = Condition(
+    def equal(ob: OrderByNulls) -> Condition:
+        value = cursor.get(ob.column)
+        column = Column(ob.column)
+        return column.is_null() if value is None else column == value
+
+    def after(ob: OrderByNulls) -> Condition | None:
+        value = cursor.get(ob.column)
+        column = Column(ob.column)
+        if value is None:
+            return column.is_not_null() if ob.nulls == "FIRST" else None
+        beyond = Condition(
             left=ob.column,
-            operator=get_operator(ob.direction, direction),
-            right=cursor.get(ob.column),
+            operator=Operator.GT if ob.direction == "ASC" else Operator.LT,
+            right=value,
         )
-        all_conditions = eq_conditions + [cmp_condition]
-        return reduce(lambda a, b: a & b, all_conditions)
+        return beyond | column.is_null() if ob.nulls == "LAST" else beyond
 
-    or_conditions = [
-        build_and_condition(i, order_columns[i]) for i in range(len(order_columns))
-    ]
+    or_conditions: list[Condition] = []
+    for i, ob in enumerate(scan_columns):
+        after_condition = after(ob)
+        if after_condition is not None:
+            or_conditions.append(
+                reduce(
+                    lambda a, b: a & b,
+                    [equal(prefix) for prefix in scan_columns[:i]] + [after_condition],
+                )
+            )
     return reduce(lambda a, b: a | b, or_conditions)
 
 
-def reverse_order_columns(order_columns: list[OrderBy]) -> list[OrderBy]:
-    """Reverse direction of all order columns."""
+def reverse_order_columns(order_columns: list[OrderByNulls]) -> list[OrderByNulls]:
+    """Reverse direction and NULL placement of all order columns."""
     return [
-        OrderBy(ob.column, "DESC" if ob.direction == "ASC" else "ASC")
+        OrderByNulls(
+            ob.column,
+            "DESC" if ob.direction == "ASC" else "ASC",
+            "FIRST" if ob.nulls == "LAST" else "LAST",
+        )
         for ob in order_columns
     ]
 
@@ -80,7 +110,7 @@ class PaginationContext:
 
     filter_conditions: list[Condition]
     conditions: list[Condition]
-    order_columns: list[OrderBy]
+    order_columns: list[OrderByNulls]
     db_order_columns: list[OrderBy]
     limit: int | None
     needs_reverse: bool
@@ -89,6 +119,7 @@ class PaginationContext:
 def build_pagination_context(
     body: PaginatedRequest | None,
     tiebreaker_col: str,
+    null_order: EngineNullOrder,
     global_filters: list[Condition] | None = None,
 ) -> PaginationContext:
     """Build pagination context from request body."""
@@ -99,7 +130,7 @@ def build_pagination_context(
     conditions = filter_conditions.copy()
     use_pagination = body is not None and body.pagination is not None
     db_order_columns: list[OrderBy] = []
-    order_columns: list[OrderBy] = []
+    order_columns: list[OrderByNulls] = []
     limit: int | None = None
     needs_reverse = False
 
@@ -108,11 +139,13 @@ def build_pagination_context(
         pagination = body.pagination
 
         order_by = body.order_by or OrderBy(column=tiebreaker_col, direction="ASC")
-        order_columns = ensure_tiebreaker(order_by, tiebreaker_col)
+        order_columns = pin_nulls(
+            ensure_tiebreaker(order_by, tiebreaker_col), null_order
+        )
 
-        db_order_columns = order_columns
-        if pagination.direction == "backward" and not pagination.cursor:
-            db_order_columns = reverse_order_columns(order_columns)
+        db_order_columns = [*order_columns]
+        if pagination.direction == "backward":
+            db_order_columns = [*reverse_order_columns(order_columns)]
             needs_reverse = True
 
         if pagination.cursor:

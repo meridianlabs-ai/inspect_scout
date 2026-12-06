@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from .condition import Condition
 from .condition_sql import condition_as_sql
-from .order_by import OrderBy
+from .order_by import OrderBy, OrderByNulls
 from .sql import ExecutableSQLDialect, quote_identifier, validate_column
 
 
@@ -89,7 +89,10 @@ class Query:
                 column = validate_column(ob.column, available_columns)
                 if ob.direction not in ("ASC", "DESC"):
                     raise ValueError(f"Unsupported order direction: {ob.direction!r}")
-                order_by_clauses.append(f"{quote_identifier(column)} {ob.direction}")
+                nulls = f" NULLS {ob.nulls}" if isinstance(ob, OrderByNulls) else ""
+                order_by_clauses.append(
+                    f"{quote_identifier(column)} {ob.direction}{nulls}"
+                )
 
         if order_by_clauses:
             parts.append(" ORDER BY " + ", ".join(order_by_clauses))

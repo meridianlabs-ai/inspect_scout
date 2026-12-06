@@ -1,15 +1,19 @@
 """Abstract base class for scan jobs view."""
 
 import abc
-from typing import AsyncIterator
+from typing import AsyncIterator, ClassVar
 
 from .._query import Query, ScalarValue
 from .._query.condition import Condition
+from .._query.order_by import EngineNullOrder
 from .._view._api_v2_types import ScanRow
 
 
 class ScanJobsView(abc.ABC):
     """Read-only view of scan jobs for querying."""
+
+    null_order: ClassVar[EngineNullOrder]
+    """Where the backing engine sorts NULL by default."""
 
     @abc.abstractmethod
     async def connect(self) -> None:

@@ -20,6 +20,8 @@ class SqliteScanJobsView(ScanJobsView):
     only) from the scans directory on connect.
     """
 
+    null_order = "low"
+
     def __init__(self, scans_location: str) -> None:
         self._scans_location = scans_location
         self._store: ScanIndexStore | None = None

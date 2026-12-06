@@ -1,6 +1,6 @@
 """Transcripts REST API endpoints."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Path
@@ -58,11 +58,10 @@ def create_transcripts_router() -> APIRouter:
         transcripts_dir = decode_base64url(dir)
 
         try:
-            ctx = build_pagination_context(
-                body, "transcript_id", _get_project_filters()
-            )
-
             async with transcripts_view(transcripts_dir) as view:
+                ctx = build_pagination_context(
+                    body, "transcript_id", view.null_order, _get_project_filters()
+                )
                 count = await view.count(Query(where=ctx.filter_conditions or []))
                 results = [
                     t
@@ -240,7 +239,7 @@ def create_transcripts_router() -> APIRouter:
 
 def _build_transcripts_cursor(
     transcript: TranscriptInfo,
-    order_columns: list[OrderBy],
+    order_columns: Sequence[OrderBy],
 ) -> dict[str, Any]:
     """Build cursor from transcript using sort columns."""
     return {ob.column: getattr(transcript, ob.column, None) for ob in order_columns}

@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import anyio
 import pyarrow.ipc as pa_ipc
@@ -108,9 +108,8 @@ def create_scans_router(
         """Filter scan jobs from the scans directory."""
         scans_dir = decode_base64url(dir)
 
-        ctx = build_pagination_context(body, "scan_id")
-
         async with await scan_jobs_view(scans_dir) as view:
+            ctx = build_pagination_context(body, "scan_id", view.null_order)
             count = await view.count(Query(where=ctx.filter_conditions or []))
             results = [
                 scan_row
@@ -425,7 +424,7 @@ def create_scans_router(
 
 def _build_scans_cursor(
     row: ScanRow,
-    order_columns: list[OrderBy],
+    order_columns: Sequence[OrderBy],
 ) -> dict[str, Any]:
     """Build cursor from ScanRow using sort columns."""
     cursor: dict[str, Any] = {}

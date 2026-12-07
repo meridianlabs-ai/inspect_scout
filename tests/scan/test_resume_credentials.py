@@ -13,11 +13,13 @@ from inspect_ai.model import (
     GenerateConfig,
     Model,
     ModelAPI,
+    ModelConfig,
     ModelOutput,
     get_model,
     modelapi,
 )
 from inspect_ai.tool import ToolChoice, ToolInfo
+from inspect_ai.tool._tool_info import REDACTED
 from inspect_scout import (
     Result,
     Scanner,
@@ -29,6 +31,7 @@ from inspect_scout import (
     transcripts_from,
 )
 from inspect_scout._cli.main import scout
+from inspect_scout._scan_credentials import ScanModels, fill_scan_credentials
 
 from tests.helpers import temp_active_scans_store
 
@@ -92,6 +95,7 @@ class Scan:
         monkeypatch: pytest.MonkeyPatch,
         role: str | None = None,
         base_url: str | None = None,
+        prebuilt: bool = False,
     ) -> None:
         monkeypatch.setenv("SCOUT_SCANBUFFER_DIR", str(tmp_path / "buffer"))
         self.dir = tmp_path
@@ -109,6 +113,14 @@ class Scan:
                 **(
                     {"model": "mockllm/model", "model_roles": {role: model}}
                     if role
+                    # a model object without headers: only the scan's config has them
+                    else {
+                        "model": get_model(
+                            str(model), memoize=False, **model.model_args
+                        ),
+                        "model_config": model.config,
+                    }
+                    if prebuilt
                     else {
                         "model": str(model),
                         "model_base_url": base_url,
@@ -214,6 +226,49 @@ def test_resume_sends_supplied_credentials(
         }
     ]
     interrupted.assert_no_credentials_written()
+
+
+def test_resume_fills_headers_of_scan_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interrupted = Scan(tmp_path, monkeypatch, prebuilt=True)
+    interrupted.assert_no_credentials_written()
+    with pytest.raises(PrerequisiteError) as refused:
+        interrupted.resume()
+    assert (
+        "model 'records_requests/first' (model_args.auth_token, extra_headers.Authorization)"
+        in str(refused.value)
+    )
+    resumed = interrupted.resume(
+        model_args={"auth_token": ARG}, extra_headers={"Authorization": HEADER}
+    )
+    assert resumed.complete and not resumed.errors
+    assert [
+        (r["args"]["auth_token"], r["headers"]) for r in interrupted.requests()
+    ] == [(ARG, {"Authorization": HEADER, "X-Trace": "kept"})]
+    interrupted.assert_no_credentials_written()
+
+
+def test_fill_matches_names_in_nested_dicts_and_not_in_lists() -> None:
+    def fill(args: dict[str, Any], supplied: dict[str, Any]) -> dict[str, Any]:
+        logged = ScanModels(
+            model=ModelConfig(model="mockllm/model", args=args),
+            generate_config=None,
+            model_roles=None,
+        )
+        filled = fill_scan_credentials(logged, None, supplied, None).model
+        assert filled is not None
+        return filled.args
+
+    assert fill(
+        {"default_headers": {"X-Api-Key": REDACTED, "X-Trace": "kept"}},
+        {"default_headers": {"x-api-key": ARG, "X-Trace": "changed", "X-New": "n"}},
+    ) == {"default_headers": {"X-Api-Key": ARG, "X-Trace": "kept"}}
+    with pytest.raises(PrerequisiteError, match="model_args.profiles.auth_token"):
+        fill(
+            {"profiles": [{"auth_token": REDACTED}]},
+            {"profiles": [{"auth_token": ARG}]},
+        )
 
 
 def test_resume_refuses_redacted_base_url(

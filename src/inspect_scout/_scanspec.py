@@ -2,6 +2,7 @@ from datetime import datetime
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Type
 
+from inspect_ai.model._generate_config import GenerateConfigForLog
 from inspect_ai.model._model_config import ModelConfig
 from pydantic import (
     BaseModel,
@@ -186,6 +187,9 @@ class ScanSpec(BaseModel):
 
     model: ModelConfig | None = Field(default=None)
     """Model used for eval."""
+
+    generate_config: GenerateConfigForLog | None = Field(default=None)
+    """Effective scan-level generate config for model calls (serialized with credentials redacted)."""
 
     model_roles: dict[str, ModelConfig | list[ModelConfig]] | None = Field(default=None)
     """Model roles."""

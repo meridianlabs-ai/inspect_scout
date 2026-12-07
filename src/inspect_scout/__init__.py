@@ -11,6 +11,7 @@ from ._llm_scanner import (
     extract_references,
     generate_answer,
     llm_scanner,
+    multi_scanner,
     parse_answer,
     scanner_prompt,
 )
@@ -190,6 +191,7 @@ __all__ = [
     "tool_callers",
     "RefusalError",
     "llm_scanner",
+    "multi_scanner",
     "ResultReducer",
     "Answer",
     "AnswerMultiLabel",

@@ -242,8 +242,16 @@ def _build_transcripts_cursor(
     transcript: TranscriptInfo,
     order_columns: Sequence[OrderBy],
 ) -> dict[str, Any]:
-    """Build cursor from transcript using sort columns."""
-    return {ob.column: getattr(transcript, ob.column, None) for ob in order_columns}
+    """Build cursor from transcript using sort columns.
+
+    Columns that aren't TranscriptInfo fields are metadata keys.
+    """
+    return {
+        ob.column: getattr(transcript, ob.column)
+        if ob.column in TranscriptInfo.model_fields
+        else transcript.metadata.get(ob.column)
+        for ob in order_columns
+    }
 
 
 def _get_project_filters() -> list[ConditionType]:

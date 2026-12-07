@@ -171,3 +171,32 @@ def test_backward_paging_with_cursor_returns_rows_just_before_it(
 
     expected = _unpaged(client, url, "scan_id", body)
     assert _walk(client, url, "scan_id", body, "backward", limit) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sort", ["ASC", "DESC"])
+async def test_transcripts_paging_by_metadata_column(
+    tmp_path: Path, sort: SortDir
+) -> None:
+    async with transcripts_db(str(tmp_path)) as db:
+        await db.insert(
+            [
+                Transcript(
+                    transcript_id=f"t{i:03d}",
+                    source_type="test",
+                    source_id=f"src-{i}",
+                    source_uri=f"test://uri/{i}",
+                    metadata={"difficulty": difficulty},
+                    messages=[ChatMessageUser(content="Q")],
+                    events=[],
+                )
+                for i, difficulty in enumerate([30, None, 10, 20])
+            ]
+        )
+    client = TestClient(v2_api_app())
+    url = f"/transcripts/{_b64(str(tmp_path))}"
+    body: dict[str, Any] = {"order_by": [{"column": "difficulty", "direction": sort}]}
+
+    expected = _unpaged(client, url, "transcript_id", body)
+    assert len(expected) == 4
+    assert _walk(client, url, "transcript_id", body, "forward", 1) == expected

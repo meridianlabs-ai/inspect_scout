@@ -373,8 +373,8 @@ top_k_option = click.option(
 
 reasoning_effort_option = click.option(
     "--reasoning-effort",
-    type=click.Choice(["minimal", "low", "medium", "high"]),
-    help="Constrains effort on reasoning for reasoning models (defaults to `medium`). Open AI o-series and gpt-5 models only.",
+    type=click.Choice(["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
+    help="Constrains effort on reasoning. Defaults vary by provider and model and not all models support all values (please consult provider documentation for details).",
     envvar="SCOUT_SCAN_REASONING_EFFORT",
 )
 
@@ -502,7 +502,10 @@ def scan_command(
     temperature: float | None,
     top_p: float | None,
     top_k: int | None,
-    reasoning_effort: Literal["minimal", "low", "medium", "high"] | None,
+    reasoning_effort: Literal[
+        "none", "minimal", "low", "medium", "high", "xhigh", "max"
+    ]
+    | None,
     reasoning_tokens: int | None,
     reasoning_summary: Literal["concise", "detailed", "auto"] | None,
     reasoning_history: Literal["none", "all", "last", "auto"] | None,

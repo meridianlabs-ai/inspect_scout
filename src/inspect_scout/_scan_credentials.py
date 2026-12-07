@@ -76,10 +76,11 @@ def _read_model_args(model_args: Mapping[str, Any] | str | None) -> Mapping[str,
     try:
         return resolve_args(model_args)
     except Exception:
-        # the error of the reader quotes the file, which holds credentials
+        # neither the reader's error (it quotes the file) nor the text given
+        # (it may be the args themselves) is shown: both can hold credentials
         raise PrerequisiteError(
-            f"Could not read model args from '{model_args}': it must be a JSON "
-            "or YAML file that holds a mapping."
+            "Could not read `model_args`: pass a dictionary, or the path of a "
+            "JSON or YAML file that holds a mapping."
         ) from None
 
 

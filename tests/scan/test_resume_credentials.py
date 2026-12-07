@@ -427,15 +427,19 @@ def test_resume_command_errors_do_not_show_values(
     assert interrupted.requests() == []
 
 
-def test_resume_model_args_file_error_does_not_show_values(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("given", ["a file that holds a list", "the args as text"])
+def test_resume_model_args_error_does_not_show_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: str
 ) -> None:
     interrupted = Scan(tmp_path, monkeypatch)
     config_file = tmp_path / "list.yaml"
     config_file.write_text(f"- auth_token: {ARG}\n")
+    model_args = (
+        str(config_file) if "file" in given else json.dumps({"auth_token": ARG})
+    )
     with pytest.raises(PrerequisiteError) as refused:
-        interrupted.resume(model_args=str(config_file))
-    assert "list.yaml" in str(refused.value) and ARG not in str(refused.value)
+        interrupted.resume(model_args=model_args)
+    assert "model_args" in str(refused.value) and ARG not in str(refused.value)
     assert refused.value.__cause__ is None and refused.value.__suppress_context__
 
 

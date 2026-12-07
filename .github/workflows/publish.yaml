@@ -83,7 +83,7 @@ jobs:
     needs: check-tag
     permissions:
       contents: read
-    uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@fbaa145b46c22a0e640234afba9bdac73cab13eb # main
+    uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
     with:
       python-version: "3.11"
       # the built viewer (src/inspect_scout/_view/dist) is in Git LFS
@@ -157,7 +157,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
-    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@fbaa145b46c22a0e640234afba9bdac73cab13eb # main
+    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
     with:
       python-version: "3.11"
       extras: doc

@@ -7,10 +7,19 @@ dispatch and resultset detection.
 
 import builtins
 import statistics
-from collections.abc import Awaitable, Callable
-from typing import cast, get_args, get_origin
+from collections import Counter
+from collections.abc import Awaitable, Callable, Hashable
+from functools import partial
+from typing import NamedTuple, cast, get_args, get_origin
 
-from inspect_ai.model import ChatMessage, ChatMessageSystem, ChatMessageUser, Model
+from inspect_ai.model import (
+    CachePolicy,
+    ChatMessage,
+    ChatMessageSystem,
+    ChatMessageUser,
+    GenerateConfig,
+    Model,
+)
 from pydantic import BaseModel, JsonValue
 
 from .._scanner.result import Reference, Result, as_resultset
@@ -27,12 +36,12 @@ def _numeric_values(results: list[Result]) -> list[float]:
     return values
 
 
-def _merge_explanations(results: list[Result]) -> str | None:
-    """Concatenate non-None explanations with segment markers."""
+def _merge_explanations(results: list[Result], heading: str = "Segment") -> str | None:
+    """Concatenate non-None explanations under numbered headings."""
     parts: list[str] = []
     for i, r in enumerate(results):
         if r.explanation is not None:
-            parts.append(f"[Segment {i + 1}]\n{r.explanation}")
+            parts.append(f"[{heading} {i + 1}]\n{r.explanation}")
     return "\n\n".join(parts) if parts else None
 
 
@@ -58,20 +67,141 @@ def _merge_references(results: list[Result]) -> list[Reference]:
     return refs
 
 
-def _build_result(
-    results: list[Result],
-    *,
-    value: JsonValue,
-    answer: str | None,
-) -> Result:
+class _Reduced(NamedTuple):
+    """What a reducer computed, before the Result is assembled around it."""
+
+    value: JsonValue
+    answer: str | None
+    winner: int | None = None
+    """Index of the input whose value won, for reducers that pick one."""
+    parsed: bool | None = None
+    """The boolean answer behind a converted ``value``, if there was one."""
+
+
+def _build_result(results: list[Result], reduced: _Reduced) -> Result:
     """Build a reduced Result with merged auxiliary fields."""
     return Result(
-        value=value,
-        answer=answer,
+        value=reduced.value,
+        answer=reduced.answer,
+        parsed=reduced.parsed,
         explanation=_merge_explanations(results),
         metadata=_merge_metadata(results),
         references=_merge_references(results),
     )
+
+
+_NOTHING = _Reduced(value=None, answer=None)
+
+
+def _numeric(
+    results: list[Result], compute: Callable[[list[float]], float]
+) -> _Reduced:
+    values = _numeric_values(results)
+    if not values:
+        return _NOTHING
+    computed = compute(values)
+    return _Reduced(value=computed, answer=str(computed))
+
+
+def _ballot(value: JsonValue) -> Hashable:
+    """What a value votes for.
+
+    Equal numbers are the same vote (``1`` and ``1.0``), as is a list of
+    labels in any order. Values of different types are never the same vote.
+    """
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, int | float):
+        return ("number", float(value))
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return ("labels", tuple(sorted(cast(list[str], value))))
+    return (type(value).__name__, str(value))
+
+
+def _vote(results: list[Result], *, strict: bool) -> _Reduced:
+    """Pick the most common value, ties to the first.
+
+    A ``None`` value is never a candidate.
+
+    Args:
+        results: Results to count.
+        strict: Require more than half of all results, ``None`` ones included.
+    """
+    counts = Counter(_ballot(r.value) for r in results if r.value is not None)
+    top = builtins.max(counts.values(), default=0)
+    if top == 0 or (strict and top * 2 <= len(results)):
+        return _NOTHING
+
+    winner = next(
+        i
+        for i, r in enumerate(results)
+        if r.value is not None and counts[_ballot(r.value)] == top
+    )
+    selected = results[winner]
+    return _Reduced(
+        value=selected.value,
+        answer=selected.answer,
+        winner=winner,
+        parsed=selected.parsed if isinstance(selected.parsed, bool) else None,
+    )
+
+
+def _list_values(results: list[Result]) -> list[list[str]]:
+    return [
+        [str(item) for item in r.value] for r in results if isinstance(r.value, list)
+    ]
+
+
+def _union(results: list[Result]) -> _Reduced:
+    combined = dict.fromkeys(item for value in _list_values(results) for item in value)
+    return _Reduced(value=list(combined), answer=", ".join(combined) or None)
+
+
+def _intersection(results: list[Result]) -> _Reduced:
+    values = _list_values(results)
+    common = [
+        item
+        for item in dict.fromkeys(values[0] if values else [])
+        if builtins.all(item in value for value in values)
+    ]
+    return _Reduced(value=list(common), answer=", ".join(common) or None)
+
+
+def _any(results: list[Result]) -> _Reduced:
+    selected: Result | None = None
+    value = False
+    for result in results:
+        # Conversion can map True to any float, including zero. Use the
+        # parsed answer when available rather than the converted score.
+        boolean = result.parsed if isinstance(result.parsed, bool) else result.value
+        if isinstance(boolean, bool):
+            # A failed parse's fallback must not replace a converted No.
+            if boolean or selected is None or isinstance(result.parsed, bool):
+                selected = result
+            value = boolean
+            if value:
+                break
+    return _Reduced(
+        value=selected.value if selected is not None else False,
+        answer="Yes" if value else "No",
+        parsed=value
+        if selected is not None and isinstance(selected.parsed, bool)
+        else None,
+    )
+
+
+PANEL_REDUCERS: dict[str, Callable[[list[Result]], _Reduced]] = {
+    "majority": partial(_vote, strict=True),
+    "mode": partial(_vote, strict=False),
+    "mean": partial(_numeric, compute=statistics.mean),
+    "median": partial(_numeric, compute=statistics.median),
+    "max": partial(_numeric, compute=builtins.max),
+    "min": partial(_numeric, compute=builtins.min),
+    "union": _union,
+    "intersection": _intersection,
+    "any": _any,
+}
+"""The reducers `multi_scanner` accepts by name."""
 
 
 class ResultReducer:
@@ -84,114 +214,74 @@ class ResultReducer:
 
     @staticmethod
     async def mean(results: list[Result]) -> Result:
-        """Arithmetic mean of numeric values."""
-        values = _numeric_values(results)
-        if not values:
-            return results[-1]
-        computed = statistics.mean(values)
-        return _build_result(results, value=computed, answer=str(computed))
+        """Arithmetic mean of numeric values (``None`` if there are none)."""
+        return _build_result(results, _numeric(results, statistics.mean))
 
     @staticmethod
     async def median(results: list[Result]) -> Result:
-        """Median of numeric values."""
-        values = _numeric_values(results)
-        if not values:
-            return results[-1]
-        computed = statistics.median(values)
-        return _build_result(results, value=computed, answer=str(computed))
+        """Median of numeric values (``None`` if there are none)."""
+        return _build_result(results, _numeric(results, statistics.median))
 
     @staticmethod
     async def mode(results: list[Result]) -> Result:
-        """Mode (most common) of numeric values."""
-        values = _numeric_values(results)
-        if not values:
-            return results[-1]
-        computed = statistics.mode(values)
-        return _build_result(results, value=computed, answer=str(computed))
+        """Most common value, of any type.
+
+        Results whose ``value`` is ``None`` do not vote. Ties go to the
+        value that appears first. The ``answer`` is taken from the first
+        result with the winning value. ``None`` if no result has a value.
+        """
+        return _build_result(results, _vote(results, strict=False))
 
     @staticmethod
     async def max(results: list[Result]) -> Result:
-        """Maximum of numeric values."""
-        values = _numeric_values(results)
-        if not values:
-            return results[-1]
-        computed = builtins.max(values)
-        return _build_result(results, value=computed, answer=str(computed))
+        """Maximum of numeric values (``None`` if there are none)."""
+        return _build_result(results, _numeric(results, builtins.max))
 
     @staticmethod
     async def min(results: list[Result]) -> Result:
-        """Minimum of numeric values."""
-        values = _numeric_values(results)
-        if not values:
-            return results[-1]
-        computed = builtins.min(values)
-        return _build_result(results, value=computed, answer=str(computed))
+        """Minimum of numeric values (``None`` if there are none)."""
+        return _build_result(results, _numeric(results, builtins.min))
 
     @staticmethod
     async def any(results: list[Result]) -> Result:
-        """Boolean OR — True if any result is True."""
-        value = builtins.any(r.value is True for r in results)
-        answer = "Yes" if value else "No"
-        return _build_result(results, value=value, answer=answer)
+        """Boolean OR, preserving the selected answer's numeric conversion."""
+        return _build_result(results, _any(results))
 
     @staticmethod
     async def union(results: list[Result]) -> Result:
         """Union of list values, deduplicated, preserving order."""
-        seen: set[str] = set()
-        combined: list[str] = []
-        for r in results:
-            if isinstance(r.value, list):
-                for item in r.value:
-                    s = str(item)
-                    if s not in seen:
-                        seen.add(s)
-                        combined.append(s)
-        answer = ", ".join(combined) if combined else None
-        return _build_result(results, value=list(combined), answer=answer)
+        return _build_result(results, _union(results))
+
+    @staticmethod
+    async def intersection(results: list[Result]) -> Result:
+        """Items present in every list value, in the order of the first list.
+
+        Results whose ``value`` is not a list are ignored.
+        """
+        return _build_result(results, _intersection(results))
 
     @staticmethod
     async def majority(results: list[Result]) -> Result:
-        """Most common value, with last-result tiebreaker.
+        """Value held by more than half of all results.
 
-        Counts occurrences of each ``value`` across results. If there is
-        a unique winner it is used; otherwise the last result's value
-        breaks the tie. The ``answer`` is taken from the matching result.
+        A result whose ``value`` is ``None`` is never a candidate but still
+        counts toward the total, so two of three wins and one of two does
+        not. ``None`` if no value has a majority. Use :meth:`mode` for the
+        most common value regardless of how many results hold it.
         """
-        counts: dict[str, int] = {}
-        for r in results:
-            key = str(r.value)
-            counts[key] = counts.get(key, 0) + 1
-
-        max_count = builtins.max(counts.values())
-        winners = [v for v, c in counts.items() if c == max_count]
-
-        if len(winners) == 1:
-            winning_key = winners[0]
-        else:
-            # Tiebreak: pick the last result whose value is among the winners
-            winning_key = winners[0]  # fallback
-            for r in reversed(results):
-                if str(r.value) in winners:
-                    winning_key = str(r.value)
-                    break
-
-        # Find the last result whose value matches the winner
-        matched = results[-1]  # fallback
-        for r in reversed(results):
-            if str(r.value) == winning_key:
-                matched = r
-                break
-
-        return _build_result(results, value=matched.value, answer=matched.answer)
+        return _build_result(results, _vote(results, strict=True))
 
     @staticmethod
     async def last(results: list[Result]) -> Result:
         """Return the last result with merged auxiliary fields."""
-        last_result = results[-1]
+        last = results[-1]
         return _build_result(
             results,
-            value=last_result.value,
-            answer=last_result.answer,
+            _Reduced(
+                value=last.value,
+                answer=last.answer,
+                parsed=last.parsed if isinstance(last.parsed, bool) else None,
+            ),
         )
 
     @staticmethod
@@ -213,36 +303,46 @@ class ResultReducer:
         Returns:
             An async reducer function.
         """
+        return _llm_reducer(model, prompt, cache=None)
 
-        async def reducer(results: list[Result]) -> Result:
-            segments_text = _format_segments_for_llm(results)
-            synthesis_prompt = prompt or _DEFAULT_SYNTHESIS_PROMPT
 
-            messages: list[ChatMessage] = [
-                ChatMessageSystem(content=_SYNTHESIS_SYSTEM_PROMPT),
-                ChatMessageUser(content=f"{synthesis_prompt}\n\n{segments_text}"),
-            ]
+def _llm_reducer(
+    model: str | Model | None,
+    prompt: str | None,
+    cache: bool | CachePolicy | None,
+) -> Callable[[list[Result]], Awaitable[Result]]:
+    """:meth:`ResultReducer.llm`, with the scanner's response cache policy."""
 
-            result = await generate_answer(
-                messages,
-                answer="string",
-                model=model,
-            )
+    async def reducer(results: list[Result]) -> Result:
+        segments_text = _format_segments_for_llm(results)
+        synthesis_prompt = prompt or _DEFAULT_SYNTHESIS_PROMPT
 
-            # Prefer the synthesized reasoning (everything before "ANSWER:"
-            # in the LLM's completion) over a raw concat of segment
-            # explanations — the LLM was explicitly asked for it. Fall back
-            # to the concat only if the synthesis didn't produce reasoning
-            # (e.g. a custom `prompt=` that doesn't elicit one).
-            return Result(
-                value=result.value,
-                answer=result.answer,
-                explanation=result.explanation or _merge_explanations(results),
-                metadata=_merge_metadata(results),
-                references=_merge_references(results),
-            )
+        messages: list[ChatMessage] = [
+            ChatMessageSystem(content=_SYNTHESIS_SYSTEM_PROMPT),
+            ChatMessageUser(content=f"{synthesis_prompt}\n\n{segments_text}"),
+        ]
 
-        return reducer
+        result = await generate_answer(
+            messages,
+            answer="string",
+            model=model,
+            config=GenerateConfig(cache=cache) if cache is not None else None,
+        )
+
+        # Prefer the synthesized reasoning (everything before "ANSWER:"
+        # in the LLM's completion) over a raw concat of segment
+        # explanations — the LLM was explicitly asked for it. Fall back
+        # to the concat only if the synthesis didn't produce reasoning
+        # (e.g. a custom `prompt=` that doesn't elicit one).
+        return Result(
+            value=result.value,
+            answer=result.answer,
+            explanation=result.explanation or _merge_explanations(results),
+            metadata=_merge_metadata(results),
+            references=_merge_references(results),
+        )
+
+    return reducer
 
 
 _SYNTHESIS_SYSTEM_PROMPT = """\
@@ -323,6 +423,7 @@ async def aggregate_results(
     timeline: bool,
     answer: AnswerSpec,
     reducer: Callable[[list[Result]], Awaitable[Result]] | None,
+    cache: bool | CachePolicy | None = None,
 ) -> Result:
     """Aggregate per-segment scanner results into one final Result.
 
@@ -345,6 +446,7 @@ async def aggregate_results(
             and to detect resultset-shaped answers.
         reducer: Optional caller-supplied reducer. When ``None``,
             :func:`default_reducer` is used.
+        cache: The scanner's response cache policy, for the default reducer.
     """
     if len(results) == 1:
         return results[0][1]
@@ -352,7 +454,7 @@ async def aggregate_results(
     flat = [r for _, r in results]
 
     if timeline and not is_resultset_answer(answer):
-        effective_reducer = reducer or default_reducer(answer)
+        effective_reducer = reducer or default_reducer(answer, cache)
         return await reduce_timeline_results(
             cast(list[tuple[str, Result]], results),
             effective_reducer,
@@ -361,17 +463,19 @@ async def aggregate_results(
     if is_resultset_answer(answer):
         return as_resultset(flat)
 
-    effective_reducer = reducer or default_reducer(answer)
+    effective_reducer = reducer or default_reducer(answer, cache)
     return await effective_reducer(flat)
 
 
 def default_reducer(
     answer: AnswerSpec,
+    cache: bool | CachePolicy | None = None,
 ) -> Callable[[list[Result]], Awaitable[Result]]:
     """Return the default reducer for the given answer spec.
 
     Args:
         answer: The answer specification.
+        cache: Response cache policy for the synthesis call of a string answer.
 
     Returns:
         An async reducer function.
@@ -382,9 +486,9 @@ def default_reducer(
         case "numeric":
             return ResultReducer.mean
         case "string":
-            return ResultReducer.llm()
+            return _llm_reducer(None, None, cache)
         case list():
-            return ResultReducer.majority
+            return ResultReducer.mode
         case AnswerMultiLabel():
             return ResultReducer.union
         case AnswerStructured():

@@ -43,9 +43,14 @@ async def test_record_failure_degrades_to_reference() -> None:
     job = ScannerJob(
         union_transcript=handle, scanner=_streaming_scanner(), scanner_name="s"
     )
-    reports = await _scan_one(job, validation=None, fail_on_error=False)
+    reports = [
+        await item.scan()
+        async for item in _scan_one(job, validation=None, fail_on_error=False)
+    ]
     assert len(reports) == 1
-    report_input = reports[0].input
+    report = reports[0]
+    assert report is not None
+    report_input = report.input
     assert isinstance(report_input, ReferenceTranscript)
     assert report_input.transcript_id == "t1"
     assert report_input.source_uri == "file:///log.eval"
@@ -54,8 +59,8 @@ async def test_record_failure_degrades_to_reference() -> None:
         == TranscriptContent(messages="all", events="all", timeline=None).to_json()
     )
     # The scan's value is kept; the read failure is surfaced as the row error.
-    assert reports[0].result is not None
-    assert reports[0].error is not None
+    assert report.result is not None
+    assert report.error is not None
 
 
 def _mock_yes_responses(n: int) -> list[ModelOutput]:

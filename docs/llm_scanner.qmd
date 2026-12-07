@@ -517,7 +517,7 @@ llm_scanner(
 )
 ```
 
-A bridged agent's call is classified as utility from its request (e.g. the model it names), which the agent's own scaffold shapes. The classification is a display hint and not a trust signal, so use `include_utility=True` when a scan needs to cover every call the agent made. Leave `depth=None` for such a scan: a scanned utility span consumes a level of depth, so a `depth` limit can exclude the spans nested under it.
+A bridged agent's call is classified as utility from its request (e.g. the model it names), which the agent's own scaffold shapes. The classification is a display hint and not a trust signal. Set `include_utility=True` to include utility spans in timeline scans. Keep `depth=None` to include their descendants. Timeline scans reconstruct retained conversations; they do not inspect discarded branches or every individual model call. Compaction settings can further narrow the selected history.
 
 ### Timeline Selection
 

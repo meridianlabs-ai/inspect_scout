@@ -304,14 +304,15 @@ def llm_scanner(
             default; with ``include_utility=True``, utility spans with
             a direct model call are scanned and consume depth. Ignored
             for events-only or messages-only transcripts.
-        include_utility: Whether to scan utility spans (helper calls such
-            as compaction, warm-ups, or a bridged agent's side requests)
-            when scanning a timeline. Defaults to ``False``. A bridged
-            call's utility classification comes from its request, which
-            the agent's scaffold shapes, so set this when a scan must
-            cover every call the agent made, with ``depth=None``: a
-            scanned utility span consumes a level of ``depth``, so a
-            limit can exclude the spans nested under it.
+        include_utility: Whether to include utility spans (helper calls such as
+            compaction, warm-ups, or a bridged agent's side requests) when
+            scanning a timeline. Defaults to ``False``. A bridged call's
+            utility classification comes from its request, which the agent's
+            scaffold shapes, so it is not a trust signal. Keep ``depth=None``
+            to include their descendants. Timeline scans reconstruct retained
+            conversations; they do not inspect discarded branches or every
+            individual model call. Compaction settings can further narrow the
+            selected history.
         reducer: Custom reducer for aggregating multi-segment results.
             Accepts any ``Callable[[list[Result]], Awaitable[Result]]``.
             If None, uses a default reducer based on the answer type

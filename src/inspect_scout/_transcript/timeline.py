@@ -208,14 +208,14 @@ async def timeline_messages(
             each branch (typically top-level agents/solvers); ``N``
             allows up to N nested scannable layers. ``None`` (default)
             recurses without limit. ``0`` yields nothing.
-        include_utility: Whether to scan utility spans (helper calls such
-            as compaction, warm-ups, or a bridged agent's side requests).
-            Defaults to ``False``. A bridged call's utility classification
-            comes from its request, which the agent's scaffold shapes, so
-            set this when a scan must cover every call the agent made,
-            with ``depth=None``: a scanned utility span consumes a level
-            of ``depth``, so a limit can exclude the spans nested under
-            it.
+        include_utility: Whether to include utility spans (helper calls such as
+            compaction, warm-ups, or a bridged agent's side requests). Defaults
+            to ``False``. A bridged call's utility classification comes from
+            its request, which the agent's scaffold shapes, so it is not a
+            trust signal. Keep ``depth=None`` to include their descendants.
+            Timeline scans reconstruct retained conversations; they do not
+            inspect discarded branches or every individual model call.
+            Compaction settings can further narrow the selected history.
         prompt_reserve: Context-window allowance for prompt scaffolding
             wrapped around the rendered messages (e.g. a scanner
             template). A ``float`` reserves that fraction of the window;

@@ -388,15 +388,15 @@ async def transcript_messages(
             messages-only paths.
         include_scorers: Whether to include scorer events in message
             extraction. Defaults to ``False``.
-        include_utility: Whether to scan utility spans (helper calls such
-            as compaction, warm-ups, or a bridged agent's side requests)
-            when timelines are present. Defaults to ``False``. A bridged
-            call's utility classification comes from its request, which
-            the agent's scaffold shapes, so set this when a scan must
-            cover every call the agent made, with ``depth=None``: a
-            scanned utility span consumes a level of ``depth``, so a
-            limit can exclude the spans nested under it. Ignored for
-            the messages-only path.
+        include_utility: Whether to include utility spans (helper calls such as
+            compaction, warm-ups, or a bridged agent's side requests) when
+            timelines are present. Defaults to ``False``. A bridged call's
+            utility classification comes from its request, which the agent's
+            scaffold shapes, so it is not a trust signal. Ignored for the
+            messages-only path. Keep ``depth=None`` to include their
+            descendants. Timeline scans reconstruct retained conversations;
+            they do not inspect discarded branches or every individual model
+            call. Compaction settings can further narrow the selected history.
         prompt_reserve: Context-window allowance for prompt scaffolding
             wrapped around the rendered messages (e.g. a scanner
             template). A ``float`` reserves that fraction of the window;

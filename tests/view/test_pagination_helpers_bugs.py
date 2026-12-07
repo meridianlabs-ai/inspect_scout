@@ -28,7 +28,7 @@ class TestCursorToConditionNullHandling:
             OrderByNulls("scan_id", "ASC", "FIRST"),
         ]
 
-        condition = cursor_to_condition(cursor, order_columns, "forward")
+        condition = cursor_to_condition(cursor, order_columns, "forward", "scan_id")
 
         # The condition should handle NULL properly, not convert to ""
         # This test will fail because the current implementation uses `or ""`
@@ -48,7 +48,7 @@ class TestCursorToConditionNullHandling:
             OrderByNulls("scan_id", "ASC", "FIRST"),
         ]
 
-        condition = cursor_to_condition(cursor, order_columns, "forward")
+        condition = cursor_to_condition(cursor, order_columns, "forward", "scan_id")
 
         # The condition should contain 0, not ""
         # This test will fail because the current implementation uses `or ""`

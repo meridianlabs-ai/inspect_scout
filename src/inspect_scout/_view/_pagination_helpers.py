@@ -46,11 +46,14 @@ def cursor_to_condition(
     cursor: dict[str, Any],
     order_columns: list[OrderByNulls],
     direction: Literal["forward", "backward"],
+    tiebreaker_col: str,
 ) -> Condition:
     """Convert cursor to SQL condition for keyset pagination.
 
     Selects the rows that sort strictly after the cursor row (before it when
-    paging backward), with NULL placed where `order_columns` pins it.
+    paging backward), with NULL placed where `order_columns` pins it. The
+    tiebreaker is never NULL, so it gets no `IS NULL` branch, which would stop
+    SQLite seeking its index.
     """
     scan_columns = (
         order_columns
@@ -73,7 +76,9 @@ def cursor_to_condition(
             operator=Operator.GT if ob.direction == "ASC" else Operator.LT,
             right=value,
         )
-        return beyond | column.is_null() if ob.nulls == "LAST" else beyond
+        if ob.nulls == "LAST" and ob.column != tiebreaker_col:
+            return beyond | column.is_null()
+        return beyond
 
     or_conditions: list[Condition] = []
     for i, ob in enumerate(scan_columns):
@@ -144,7 +149,10 @@ def build_pagination_context(
         if pagination.cursor:
             conditions.append(
                 cursor_to_condition(
-                    pagination.cursor, order_columns, pagination.direction
+                    pagination.cursor,
+                    order_columns,
+                    pagination.direction,
+                    tiebreaker_col,
                 )
             )
 

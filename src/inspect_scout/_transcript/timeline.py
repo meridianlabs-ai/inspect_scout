@@ -176,8 +176,9 @@ async def timeline_messages(
 ) -> AsyncIterator[TimelineMessages]:
     """Yield pre-rendered message segments from timeline spans.
 
-    Walks the span tree, passes each non-utility span with direct
-    ``ModelEvent`` content to ``segment_messages()`` for message
+    Walks the span tree, passes each scannable span (one with direct
+    ``ModelEvent`` content that is not a utility span, unless
+    ``include_utility`` is set) to ``segment_messages()`` for message
     extraction and context window segmentation. Each yielded item
     includes the span context alongside the pre-rendered text.
 
@@ -197,12 +198,13 @@ async def timeline_messages(
             for messages is derived from the window.
         compaction: How to handle compaction boundaries when extracting
             messages from span events.
-        depth: Maximum nesting level of *scannable* spans to process. A
-            scannable span is a non-utility span containing at least
-            one direct ``ModelEvent``; pure container spans (such as
-            the synthetic root produced by ``timeline_build``) and
-            utility spans are transparent and do not consume a depth
-            level. ``1`` processes only the outermost scannable span on
+        depth: Maximum nesting level of *scannable* spans to process.
+            Spans without a direct ``ModelEvent`` (such as the
+            synthetic root produced by ``timeline_build``) do not
+            consume depth. Utility spans are skipped and do not consume
+            depth by default; with ``include_utility=True``, utility
+            spans with a direct ``ModelEvent`` are scanned and consume
+            depth. ``1`` processes only the outermost scannable span on
             each branch (typically top-level agents/solvers); ``N``
             allows up to N nested scannable layers. ``None`` (default)
             recurses without limit. ``0`` yields nothing.
@@ -210,8 +212,10 @@ async def timeline_messages(
             as compaction, warm-ups, or a bridged agent's side requests).
             Defaults to ``False``. A bridged call's utility classification
             comes from its request, which the agent's scaffold shapes, so
-            set this when a scan must cover every call the agent made.
-            A scanned utility span consumes a level of ``depth``.
+            set this when a scan must cover every call the agent made,
+            with ``depth=None``: a scanned utility span consumes a level
+            of ``depth``, so a limit can exclude the spans nested under
+            it.
         prompt_reserve: Context-window allowance for prompt scaffolding
             wrapped around the rendered messages (e.g. a scanner
             template). A ``float`` reserves that fraction of the window;
@@ -254,12 +258,13 @@ def _walk_spans(
 ) -> Iterator[TimelineSpan]:
     """Walk the span tree depth-first, yielding scannable spans.
 
-    A span is "scannable" when it is not a utility span and contains at
-    least one direct ``ModelEvent``. Non-scannable spans (utility spans
-    and pure container spans, including the synthetic root from
-    ``timeline_build``) are transparent: traversed so their scannable
-    descendants are reached, but they do not consume a level of
-    ``depth``.
+    A span is "scannable" when it contains at least one direct
+    ``ModelEvent`` and is not a utility span, or is one and
+    ``include_utility`` is set. Non-scannable spans (pure container
+    spans, including the synthetic root from ``timeline_build``, and
+    utility spans by default) are transparent: traversed so their
+    scannable descendants are reached, but they do not consume a level
+    of ``depth``.
 
     ``depth`` therefore counts levels of *scannable* spans:
 
@@ -267,9 +272,6 @@ def _walk_spans(
     - ``N`` = up to N nested scannable layers
     - ``None`` = unlimited
     - ``<= 0`` = nothing
-
-    With ``include_utility``, a utility span with a direct ``ModelEvent``
-    is scannable too.
 
     Args:
         span: The root span to walk.

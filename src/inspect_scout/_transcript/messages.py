@@ -379,10 +379,13 @@ async def transcript_messages(
             messages from events.
         depth: Maximum nesting level of scannable spans to process when
             timelines are present. Counts only spans that actually get
-            scanned — non-scannable container and utility spans are
-            transparent. ``1`` = outermost scannable spans on each
-            branch; ``None`` (default) = unlimited. Ignored for
-            events-only or messages-only paths.
+            scanned. Spans without a direct model call do not consume
+            depth. Utility spans are skipped and do not consume depth
+            by default; with ``include_utility=True``, utility spans
+            with a direct model call are scanned and consume depth.
+            ``1`` = outermost scannable spans on each branch; ``None``
+            (default) = unlimited. Ignored for events-only or
+            messages-only paths.
         include_scorers: Whether to include scorer events in message
             extraction. Defaults to ``False``.
         include_utility: Whether to scan utility spans (helper calls such
@@ -390,9 +393,10 @@ async def transcript_messages(
             when timelines are present. Defaults to ``False``. A bridged
             call's utility classification comes from its request, which
             the agent's scaffold shapes, so set this when a scan must
-            cover every call the agent made. A scanned utility span
-            consumes a level of ``depth``. Ignored for the messages-only
-            path.
+            cover every call the agent made, with ``depth=None``: a
+            scanned utility span consumes a level of ``depth``, so a
+            limit can exclude the spans nested under it. Ignored for
+            the messages-only path.
         prompt_reserve: Context-window allowance for prompt scaffolding
             wrapped around the rendered messages (e.g. a scanner
             template). A ``float`` reserves that fraction of the window;

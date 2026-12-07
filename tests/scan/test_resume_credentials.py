@@ -68,6 +68,7 @@ class RecordsRequests(ModelAPI):
         with open(self.record_to, "a") as f:
             request = {
                 "model": self.model_name,
+                "base_url": self.base_url,
                 "args": self.model_args,
                 "headers": config.extra_headers,
             }
@@ -221,6 +222,7 @@ def test_resume_sends_supplied_credentials(
     assert interrupted.requests() == [
         {
             "model": "first",
+            "base_url": None,
             "args": {"auth_token": ARG, "region": "eu"},
             "headers": {"Authorization": HEADER, "X-Trace": "kept"},
         }
@@ -334,27 +336,27 @@ def test_resume_refuses_redacted_role(
     assert interrupted.requests() == []
 
 
-@pytest.mark.parametrize("given", ["a model", "a model config"])
+@pytest.mark.parametrize("given", ["a model", "a list of one", "a model config"])
 def test_resume_sends_supplied_role_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: str
 ) -> None:
     interrupted = Scan(tmp_path, monkeypatch, role="grader")
+    model = interrupted.model("second", region="us")
     # no model is created from a model config, so its provider need not exist
-    role = (
-        interrupted.model("second", region="us")
-        if given == "a model"
-        else ModelConfig(
-            model="no_such_provider/second",
-            config=GenerateConfig(extra_headers={"Authorization": HEADER}),
-            args={"auth_token": ARG, "region": "us"},
-        )
+    config = ModelConfig(
+        model="no_such_provider/second",
+        base_url="https://other.example/v1",
+        config=GenerateConfig(extra_headers={"Authorization": HEADER}),
+        args={"auth_token": ARG, "region": "us"},
     )
-    resumed = interrupted.resume(model_roles={"grader": role})
+    role = {"a model": model, "a list of one": [model], "a model config": config}
+    resumed = interrupted.resume(model_roles={"grader": role[given]})
     assert resumed.complete and not resumed.errors
-    # the role keeps the model and the args the scan recorded
+    # the role keeps the model, base URL and args the scan recorded
     assert interrupted.requests() == [
         {
             "model": "first",
+            "base_url": None,
             "args": {"auth_token": ARG, "region": "eu"},
             "headers": {"Authorization": HEADER, "X-Trace": "kept"},
         }
@@ -374,16 +376,21 @@ def test_resume_refuses_credentials_for_role_with_several_models(
         )
 
 
-@pytest.mark.parametrize("model", [{"model": "no_such_provider/second"}, {}])
+@pytest.mark.parametrize("given", ["a model", "no model", "a list of one"])
 def test_resume_command_sends_supplied_credentials(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: dict[str, str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: str
 ) -> None:
     interrupted = Scan(tmp_path, monkeypatch, role="grader")
     # the model is not created, so it need not exist or be named
-    role = model | {
+    credentials: dict[str, Any] = {
         "extra_headers": {"Authorization": HEADER},
         "model_args": {"auth_token": ARG},
     }
+    role: Any = {
+        "a model": {"model": "no_such_provider/second"} | credentials,
+        "no model": credentials,
+        "a list of one": [credentials],
+    }[given]
     with temp_active_scans_store():
         result = CliRunner().invoke(
             scout,
@@ -452,6 +459,8 @@ def test_resume_command_takes_no_credentials_from_environment(
         ("--extra-headers", f"{{Authorization:{ARG}}}"),
         ("--model-role", f"grader={{model: mockllm/model, extra_header: {ARG}}}"),
         ("--model-role", f"grader={{model_args: [{ARG}]}}"),
+        ("--model-role", "grader={model_args: 0}"),
+        ("--model-role", "grader=123"),
     ],
 )
 def test_resume_command_errors_do_not_show_values(
@@ -484,17 +493,28 @@ def test_resume_model_args_error_does_not_show_values(
 
 
 @pytest.mark.parametrize(
-    "role", [f"auth_token={ARG}", {"model": "mockllm/model", "auth_token": ARG}]
+    ("role", "error"),
+    [
+        # text is a model name, which gives no values: nothing is filled
+        (
+            f"auth_token={ARG}",
+            "redacted for model role 'grader' "
+            "(model_args.auth_token, extra_headers.Authorization)",
+        ),
+        # a mapping is not a model or a model config
+        (
+            {"model": "mockllm/model", "auth_token": ARG},
+            "can't be read for model role 'grader'",
+        ),
+    ],
 )
 def test_resume_role_without_credentials_is_refused_without_its_value(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: Any
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: Any, error: str
 ) -> None:
-    # text is read as a model name, which gives no values; a mapping is not a
-    # model or a model config
     interrupted = Scan(tmp_path, monkeypatch, role="grader")
     with pytest.raises(PrerequisiteError) as refused:
         interrupted.resume(model_roles={"grader": role})
-    assert "model role 'grader'" in str(refused.value)
+    assert error in str(refused.value)
     assert ARG not in str(refused.value)
     assert interrupted.requests() == []
 

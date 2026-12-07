@@ -6,7 +6,7 @@ model args and request headers can be supplied again.
 """
 
 from collections.abc import Mapping, Sequence
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeAlias
 
 from inspect_ai._util.config import resolve_args
 from inspect_ai._util.error import PrerequisiteError
@@ -18,14 +18,14 @@ from inspect_ai.tool._tool_info import REDACTED
 
 ModelRolesConfig = dict[str, ModelConfig | list[ModelConfig]]
 
-RoleCredentials = Mapping[
+RoleCredentials: TypeAlias = Mapping[
     str, str | Model | ModelConfig | Sequence[str | Model | ModelConfig]
 ]
-"""What a resume takes for model roles: for each role, a `Model` or `ModelConfig`.
+"""What a resume takes for model roles: for each role name, a `Model` or `ModelConfig`.
 
 Only its headers and model args are read, and no model is created from it. A
-model name gives no values. Several models are accepted as on `scan()`, but
-not supported for a role with redacted credentials.
+model name gives no values. A list of one is read as its item; more are not
+supported for a role with redacted credentials.
 """
 
 
@@ -154,32 +154,30 @@ def _fill_model_roles(
     filled = dict(logged)
     for role, config in logged.items():
         given = supplied.get(role)
+        if isinstance(given, Sequence) and not isinstance(given, str):
+            # a list of one is its item, as when a scan records a role
+            given = (given[0] if given else None) if len(given) < 2 else given
         # a role with nothing redacted is left alone, whatever is supplied, and
         # a model name has no values to give
         if given is None or isinstance(given, str) or not _redacted(config):
             continue
+        if isinstance(config, list) or isinstance(given, Sequence):
+            raise PrerequisiteError(
+                f"Credentials can't be supplied for model role '{role}': a role "
+                "with more than one model is not supported."
+            )
         if isinstance(given, Model):
             headers, model_args = given.config.extra_headers, given.model_args
         elif isinstance(given, ModelConfig):
             headers, model_args = given.config.extra_headers, given.args
-        elif isinstance(given, Sequence):
-            raise PrerequisiteError(_SEVERAL_MODELS.format(role=role))
         else:
             # what was given is not shown: it can hold credentials
             raise PrerequisiteError(
                 f"Credentials can't be read for model role '{role}': pass a "
                 "`Model` or a `ModelConfig`."
             )
-        if isinstance(config, list):
-            raise PrerequisiteError(_SEVERAL_MODELS.format(role=role))
         filled[role] = _fill_model(config, headers, model_args)
     return filled
-
-
-_SEVERAL_MODELS = (
-    "Credentials can't be supplied for model role '{role}': a role with more "
-    "than one model is not supported."
-)
 
 
 def _redacted_headers(config: GenerateConfig) -> list[str]:

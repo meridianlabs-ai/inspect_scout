@@ -415,10 +415,11 @@ def scan_resume(
        model_args: Values for model args the scan has redacted (a dictionary,
             or a path to a JSON or YAML config file). Other args are not added
             or changed.
-       model_roles: A `Model` or `ModelConfig` for a role, whose headers and
-            args give the values the scan has redacted in that role. No model
-            is created from it and nothing else about the role is changed.
-            Not supported for a role with more than one model.
+       model_roles: For each role name, a `Model` or `ModelConfig` whose
+            headers and args give the values the scan has redacted in that
+            role. No model is created from it, a model name gives no values,
+            and nothing else about the role is changed. Not supported for a
+            role with more than one model.
 
     Returns:
        ScanStatus: Status of scan (spec, completion, summary, errors, etc.)
@@ -461,10 +462,11 @@ async def scan_resume_async(
        model_args: Values for model args the scan has redacted (a dictionary,
             or a path to a JSON or YAML config file). Other args are not added
             or changed.
-       model_roles: A `Model` or `ModelConfig` for a role, whose headers and
-            args give the values the scan has redacted in that role. No model
-            is created from it and nothing else about the role is changed.
-            Not supported for a role with more than one model.
+       model_roles: For each role name, a `Model` or `ModelConfig` whose
+            headers and args give the values the scan has redacted in that
+            role. No model is created from it, a model name gives no values,
+            and nothing else about the role is changed. Not supported for a
+            role with more than one model.
 
     Returns:
        ScanStatus: Status of scan (spec, completion, summary, errors, etc.)

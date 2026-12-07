@@ -346,7 +346,7 @@ Use `-M` or `--model-config` for the model arguments of the scan's model, `--ext
 
 -   A value is used only for a redacted setting of the same name. Other settings of the scan are not added or changed.
 
--   For a model role, only the request headers and model arguments are read. No model is created from what you pass, so the model need not be named. A model name on its own gives no values.
+-   For a model role, only the request headers and model arguments are read, and no model is created from what you pass. On the command the model need not be named; a `ModelConfig` needs a `model`, which can be any name. A model name on its own gives no values. A role whose name has a hyphen can't be given on the command, which reads the name with an underscore: use `scan_resume()`.
 
 -   These options are not read from environment variables or from `scout.yaml`: the scan being resumed names the endpoint that the values are sent to (the provider's environment settings name it when the scan records no base URL), so resume only a scan you trust.
 
@@ -354,7 +354,7 @@ Use `-M` or `--model-config` for the model arguments of the scan's model, `--ext
 
 -   A value typed on a command line is visible in the process list and in shell history. For model arguments, `--model-config` reads the values from a file instead. For request headers and model roles, use `scan_resume()`.
 
--   `-M` reads its value as YAML, so `-M auth_token=0123456` is sent as a number and `abc,def` as a list. Use `--model-config` for a value like these.
+-   `-M` and `--model-role` read values as YAML, so `auth_token=0123456` is sent as a number, `yes` as true, and `abc,def` as a list or cut at the comma. Put such a value in quotes inside the YAML (`'auth_token="0123456"'`), or use `--model-config`.
 
 -   The check is made before the resume starts, for every model of the scan. A resume is refused even when the remaining work would not call the model whose credential is missing, and any value passes the check.
 

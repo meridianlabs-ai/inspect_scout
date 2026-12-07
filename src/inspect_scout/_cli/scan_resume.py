@@ -116,16 +116,18 @@ def _model_roles(
 ) -> RoleCredentials:
     """The roles' headers and model args as data: no model is created."""
 
-    def credentials(value: Any) -> Any:
-        if not isinstance(value, dict):
+    def credentials(value: Any) -> str | ModelConfig:
+        if isinstance(value, str):
             return value
+        if not isinstance(value, dict):
+            raise ValueError("neither a model name nor a mapping")
         config = dict(value)
         model = config.pop("model", None)
         model_args = config.pop("model_args", None)
         return ModelConfig(
             model=str(model or ""),
             config=GenerateConfig(**config),
-            args=model_args or {},
+            args={} if model_args is None else model_args,
         )
 
     try:
@@ -139,6 +141,6 @@ def _model_roles(
         raise click.UsageError(
             "Could not read --model-role: pass "
             "role={extra_headers: {...}, model_args: {...}} as a JSON or YAML "
-            f"mapping. {_NOT_SHOWN}",
+            f"mapping, with text values in quotes. {_NOT_SHOWN}",
             ctx,
         ) from None

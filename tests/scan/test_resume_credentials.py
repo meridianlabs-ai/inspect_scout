@@ -286,6 +286,36 @@ def test_resume_refuses_redacted_base_url(
     assert "model 'records_requests/first' (base_url)" in str(refused.value)
 
 
+def test_resume_sends_supplied_credentials_from_worker_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a worker creates its own model, which refuses to send a redacted value:
+    # the resume completes only if the workers have the supplied ones
+    monkeypatch.setenv("SCOUT_SCANBUFFER_DIR", str(tmp_path / "buffer"))
+    marker = tmp_path / "recovered"
+    with temp_active_scans_store():
+        interrupted = scan(
+            scanners=[calls_model(str(marker))],
+            transcripts=transcripts_from(LOGS_DIR),
+            scans=str(tmp_path / "scans"),
+            limit=2,
+            max_processes=2,
+            display="none",
+            model="mockllm/model",
+            model_args={"auth_token": ARG},
+            model_config=GenerateConfig(extra_headers={"Authorization": HEADER}),
+        )
+        assert not interrupted.complete and len(interrupted.errors) == 2
+        marker.touch()
+        resumed = scan_resume(
+            interrupted.location,
+            display="none",
+            model_args={"auth_token": ARG},
+            extra_headers={"Authorization": HEADER},
+        )
+    assert resumed.complete and not resumed.errors
+
+
 def test_resume_refuses_redacted_role(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

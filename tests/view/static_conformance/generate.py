@@ -217,8 +217,7 @@ def _copy_catalogs(src: Path, dst: Path) -> None:
     """
     for path in sorted(src.rglob("*")):
         rel = path.relative_to(src)
-        # scanners.json lists whatever scanners the process has registered.
-        if path.is_dir() or "items" in rel.parts or rel.name == "scanners.json":
+        if path.is_dir() or "items" in rel.parts:
             continue
         data = path.read_bytes()
         if path.suffix == ".zst":

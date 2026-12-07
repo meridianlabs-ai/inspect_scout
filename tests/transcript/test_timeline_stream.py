@@ -194,8 +194,11 @@ def _scrub_agent_result(obj: Any) -> Any:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("compaction", ["all", "last", 2])
 @pytest.mark.parametrize("depth", [None, 1])
+@pytest.mark.parametrize("include_utility", [False, True])
 async def test_stream_equals_materialized_segments(
-    compaction: Literal["all", "last"] | int, depth: int | None
+    compaction: Literal["all", "last"] | int,
+    depth: int | None,
+    include_utility: bool,
 ) -> None:
     """Streamed and materialized extraction agree on messages and span structure.
 
@@ -230,6 +233,7 @@ async def test_stream_equals_materialized_segments(
             model="mockllm/model",
             compaction=compaction,
             depth=depth,
+            include_utility=include_utility,
         )
     ]
     materialized_segments: list[TimelineMessages] = []
@@ -239,6 +243,7 @@ async def test_stream_equals_materialized_segments(
         model="mockllm/model",
         compaction=compaction,
         depth=depth,
+        include_utility=include_utility,
     ):
         assert isinstance(seg, TimelineMessages)
         materialized_segments.append(seg)

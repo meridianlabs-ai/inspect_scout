@@ -171,6 +171,7 @@ async def timeline_messages(
     context_window: int | None = None,
     compaction: Literal["all", "last"] | int = "all",
     depth: int | None = None,
+    include_utility: bool = False,
     prompt_reserve: int | float = 0.2,
 ) -> AsyncIterator[TimelineMessages]:
     """Yield pre-rendered message segments from timeline spans.
@@ -205,6 +206,12 @@ async def timeline_messages(
             each branch (typically top-level agents/solvers); ``N``
             allows up to N nested scannable layers. ``None`` (default)
             recurses without limit. ``0`` yields nothing.
+        include_utility: Whether to scan utility spans (helper calls such
+            as compaction, warm-ups, or a bridged agent's side requests).
+            Defaults to ``False``. A bridged call's utility classification
+            comes from its request, which the agent's scaffold shapes, so
+            set this when a scan must cover every call the agent made.
+            A scanned utility span consumes a level of ``depth``.
         prompt_reserve: Context-window allowance for prompt scaffolding
             wrapped around the rendered messages (e.g. a scanner
             template). A ``float`` reserves that fraction of the window;
@@ -220,7 +227,7 @@ async def timeline_messages(
     root = timeline.root if isinstance(timeline, Timeline) else timeline
 
     counter = 0
-    for span in _walk_spans(root, depth=depth):
+    for span in _walk_spans(root, depth=depth, include_utility=include_utility):
         async for seg in segment_messages(
             span,
             messages_as_str=messages_as_str,
@@ -242,6 +249,7 @@ def _walk_spans(
     span: TimelineSpan,
     *,
     depth: int | None = None,
+    include_utility: bool = False,
     _scannable_depth: int = 0,
 ) -> Iterator[TimelineSpan]:
     """Walk the span tree depth-first, yielding scannable spans.
@@ -260,9 +268,13 @@ def _walk_spans(
     - ``None`` = unlimited
     - ``<= 0`` = nothing
 
+    With ``include_utility``, a utility span with a direct ``ModelEvent``
+    is scannable too.
+
     Args:
         span: The root span to walk.
         depth: Maximum nesting level of scannable spans (see above).
+        include_utility: Whether utility spans are scannable.
         _scannable_depth: Internal counter tracking how many scannable
             ancestors are above the current node (0 means none yet).
 
@@ -272,7 +284,7 @@ def _walk_spans(
     if depth is not None and depth <= 0:
         return
 
-    is_scannable = not span.utility and any(
+    is_scannable = (include_utility or not span.utility) and any(
         isinstance(item, TimelineEvent) and isinstance(item.event, ModelEvent)
         for item in span.content
     )
@@ -287,4 +299,9 @@ def _walk_spans(
 
     for item in span.content:
         if isinstance(item, TimelineSpan):
-            yield from _walk_spans(item, depth=depth, _scannable_depth=next_depth)
+            yield from _walk_spans(
+                item,
+                depth=depth,
+                include_utility=include_utility,
+                _scannable_depth=next_depth,
+            )

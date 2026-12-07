@@ -160,6 +160,7 @@ def llm_scanner(
     timeline: str | None = None,
     compaction: Literal["all", "last"] | int = "all",
     depth: int | None = None,
+    include_utility: bool = False,
     reducer: Callable[[list[Result]], Awaitable[Result]] | None = None,
     nonce: str | None = None,
 ) -> Scanner[Transcript]: ...
@@ -186,6 +187,7 @@ def llm_scanner(
     timeline: str | None = None,
     compaction: Literal["all", "last"] | int = "all",
     depth: int | None = None,
+    include_utility: bool = False,
     reducer: Callable[[list[Result]], Awaitable[Result]] | None = None,
     nonce: str | None = None,
 ) -> Scanner[Transcript]: ...
@@ -212,6 +214,7 @@ def llm_scanner(
     timeline: str | None = None,
     compaction: Literal["all", "last"] | int = "all",
     depth: int | None = None,
+    include_utility: bool = False,
     reducer: Callable[[list[Result]], Awaitable[Result]] | None = None,
     nonce: str | None = None,
 ) -> Scanner[Transcript]:
@@ -299,6 +302,13 @@ def llm_scanner(
             the synthetic root) and utility spans do not consume a
             depth level. Ignored for events-only or messages-only
             transcripts.
+        include_utility: Whether to scan utility spans (helper calls such
+            as compaction, warm-ups, or a bridged agent's side requests)
+            when scanning a timeline. Defaults to ``False``. A bridged
+            call's utility classification comes from its request, which
+            the agent's scaffold shapes, so set this when a scan must
+            cover every call the agent made. A scanned utility span
+            consumes a level of ``depth``.
         reducer: Custom reducer for aggregating multi-segment results.
             Accepts any ``Callable[[list[Result]], Awaitable[Result]]``.
             If None, uses a default reducer based on the answer type
@@ -498,6 +508,7 @@ def llm_scanner(
                     timeline=timeline,
                     compaction=compaction,
                     depth=depth,
+                    include_utility=include_utility,
                     prompt_reserve=template_tokens,
                 ),
                 scan_segment,
@@ -525,6 +536,7 @@ def llm_scanner(
                     context_window=context_window,
                     compaction=compaction,
                     depth=depth,
+                    include_utility=include_utility,
                     prompt_reserve=template_tokens,
                 )
             else:

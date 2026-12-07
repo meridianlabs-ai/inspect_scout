@@ -318,6 +318,7 @@ def needed_model_event_uuids(
     *,
     compaction: Literal["all", "last"] | int,
     depth: int | None,
+    include_utility: bool = False,
 ) -> set[str]:
     """Select every ModelEvent whose content the scanning path reads.
 
@@ -330,6 +331,7 @@ def needed_model_event_uuids(
         root: Root ``TimelineSpan`` of the built (stub) timeline.
         compaction: Compaction strategy (``"all"``, ``"last"``, or an int N).
         depth: Scannable-span nesting limit (``None`` = unlimited).
+        include_utility: Whether utility spans are scannable.
 
     Returns:
         The set of selected ModelEvent uuids across all scannable spans.
@@ -338,7 +340,7 @@ def needed_model_event_uuids(
         _StubSkeletonUnsupported: If any selected ModelEvent lacks a uuid.
     """
     needed: set[str] = set()
-    for span in _walk_spans(root, depth=depth):
+    for span in _walk_spans(root, depth=depth, include_utility=include_utility):
         span_events = [
             item.event for item in span.content if isinstance(item, TimelineEvent)
         ]
@@ -399,6 +401,7 @@ async def stream_timeline_messages(
     compaction: Literal["all", "last"] | int = "all",
     depth: int | None = None,
     include_scorers: bool = False,
+    include_utility: bool = False,
     prompt_reserve: int | float = 0.2,
 ) -> AsyncIterator[TimelineMessages]:
     """Yield timeline message segments by streaming a `TranscriptHandle` twice.
@@ -421,6 +424,8 @@ async def stream_timeline_messages(
         include_scorers: Whether to include scorer events. Defaults to
             ``False``, matching ``transcript_messages()`` -- a grader's rubric
             typically contains the expected answer.
+        include_utility: Whether to scan utility spans. Defaults to
+            ``False``, matching ``transcript_messages()``.
         prompt_reserve: Context-window allowance for prompt scaffolding.
 
     Yields:
@@ -443,7 +448,12 @@ async def stream_timeline_messages(
     if not include_scorers:
         tree = timeline_filter(tree, lambda s: s.span_type != "scorers")
 
-    needed = needed_model_event_uuids(tree.root, compaction=compaction, depth=depth)
+    needed = needed_model_event_uuids(
+        tree.root,
+        compaction=compaction,
+        depth=depth,
+        include_utility=include_utility,
+    )
 
     full_by_uuid: dict[str, ModelEvent] = {}
     async for ev in handle.events():
@@ -470,6 +480,7 @@ async def stream_timeline_messages(
         context_window=context_window,
         compaction=compaction,
         depth=depth,
+        include_utility=include_utility,
         prompt_reserve=prompt_reserve,
     ):
         yield seg

@@ -345,6 +345,7 @@ async def transcript_messages(
     compaction: Literal["all", "last"] | int = "all",
     depth: int | None = None,
     include_scorers: bool = False,
+    include_utility: bool = False,
     prompt_reserve: int | float = 0.2,
 ) -> AsyncIterator[MessagesSegment]:
     """Yield pre-rendered message segments from a transcript.
@@ -384,6 +385,14 @@ async def transcript_messages(
             events-only or messages-only paths.
         include_scorers: Whether to include scorer events in message
             extraction. Defaults to ``False``.
+        include_utility: Whether to scan utility spans (helper calls such
+            as compaction, warm-ups, or a bridged agent's side requests)
+            when timelines are present. Defaults to ``False``. A bridged
+            call's utility classification comes from its request, which
+            the agent's scaffold shapes, so set this when a scan must
+            cover every call the agent made. A scanned utility span
+            consumes a level of ``depth``. Ignored for the messages-only
+            path.
         prompt_reserve: Context-window allowance for prompt scaffolding
             wrapped around the rendered messages (e.g. a scanner
             template). A ``float`` reserves that fraction of the window;
@@ -432,6 +441,7 @@ async def transcript_messages(
             context_window=context_window,
             compaction=compaction,
             depth=depth,
+            include_utility=include_utility,
             prompt_reserve=prompt_reserve,
         ):
             yield timeline_seg  # type: ignore[misc]

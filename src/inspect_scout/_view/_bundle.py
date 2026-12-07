@@ -327,6 +327,43 @@ def _is_bundle(directory: PathlibPath) -> bool:
     return isinstance(manifest, dict) and manifest.get("format") == BUNDLE_FORMAT
 
 
+# A Python traceback frame: File "/path/to/module.py", line N
+_TRACEBACK_FILE = re.compile(r'(File )"(/[^"\n]+)"')
+
+# The fields of a serialized inspect_ai ModelConfig.
+_MODEL_CONFIG_KEYS = frozenset({"model", "config", "base_url", "model_args", "args"})
+
+
+def _model_names_only(value: Any) -> Any:
+    """Reduce every serialized model config in ``value`` to its model name.
+
+    A model passed to a scanner or a scan job is recorded with its generate
+    config, base URL and args, which can hold credentials (API keys, auth
+    headers). A bundle is meant to be published.
+    """
+    if isinstance(value, dict):
+        if (
+            isinstance(value.get("model"), str)
+            and len(value) > 1
+            and value.keys() <= _MODEL_CONFIG_KEYS
+        ):
+            return {"model": value["model"]}
+        return {k: _model_names_only(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_model_names_only(v) for v in value]
+    return value
+
+
+def _model_names_in_json(value: str) -> str:
+    """``_model_names_only`` for JSON text, which is left as is if unchanged."""
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return value
+    reduced = _model_names_only(parsed)
+    return value if reduced == parsed else json.dumps(reduced)
+
+
 class _PathRewriter:
     """Rewrites the build machine's paths in the fields that hold them.
 
@@ -381,7 +418,14 @@ class _PathRewriter:
         return f"{scheme}/external/{encode(PathlibPath(path).name)}"
 
     def text(self, value: str) -> str:
-        """Rewrite the roots where they start a path inside free text."""
+        """Rewrite the roots where they start a path inside free text.
+
+        A traceback frame's file is rewritten as a location, so one outside
+        every root becomes ``/external/<name>``.
+        """
+        value = _TRACEBACK_FILE.sub(
+            lambda m: f'{m.group(1)}"{self.location(m.group(2))}"', value
+        )
         if self._text_pattern is None:
             return value
         return self._text_pattern.sub(
@@ -463,6 +507,7 @@ class _PathRewriter:
             "transcript_metadata": self._metadata_json,
             "scan_error": self.text,
             "scan_error_traceback": self.text,
+            "scanner_params": _model_names_in_json,
         }
         columns = []
         for field, column in zip(batch.schema, batch.columns, strict=True):
@@ -821,7 +866,9 @@ async def _bundle_scans(
     catalog_rows: list[dict[str, Any]] = []
     for row in rows:
         scan_rel = UPath(row.location).relative_to(scans_base).as_posix()
-        published = f"{published_base}/{scan_rel}"
+        # A file: URI location is decoded by the viewer, so encode the path.
+        encoded = quote(scan_rel) if published_base.startswith("file://") else scan_rel
+        published = f"{published_base}/{encoded}"
         await _write_scan_item(
             location=row.location,
             published_location=published,
@@ -853,6 +900,7 @@ def _scan_catalog_row(row: ScanRow) -> dict[str, Any]:
     writes ``Z``), and filters and sorting compare that text.
     """
     catalog_row: dict[str, Any] = _jsonable(row.model_dump())
+    catalog_row["scan_args"] = _model_names_only(catalog_row.get("scan_args"))
     if row.timestamp is not None:
         catalog_row["timestamp"] = row.timestamp.isoformat()
     return catalog_row
@@ -883,7 +931,7 @@ async def _write_scan_item(
 
 
 def _without_model_settings(status: "ScanResultsDF") -> "ScanResultsDF":
-    """Keep only model names in the scan spec.
+    """Keep only model names in the scan spec, its scanners and job args.
 
     Model args, base URLs and generate config can hold credentials (API keys,
     auth headers), and a bundle is meant to be published.
@@ -903,6 +951,9 @@ def _without_model_settings(status: "ScanResultsDF") -> "ScanResultsDF":
             else name_only(config)
             for role, config in spec.model_roles.items()
         }
+    for scanner in spec.scanners.values():
+        scanner.params = _model_names_only(scanner.params)
+    spec.scan_args = _model_names_only(spec.scan_args)
     return status
 
 

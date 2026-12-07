@@ -8,7 +8,7 @@ import shutil
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
@@ -609,7 +609,10 @@ def _read_arrow(path: Path) -> pa.Table:
 
 @pytest.mark.asyncio
 async def test_bundle_view_applies_the_project_filter(tmp_path: Path) -> None:
-    """Transcripts the project filter hides are not published."""
+    """Transcripts the project filter hides aren't listed or published as items.
+
+    Scan results aren't filtered, as in live ``scout view``.
+    """
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     (project_dir / "scout.yaml").write_text(
@@ -638,7 +641,9 @@ def _all_bundle_text(bundle: Path) -> str:
     """Every file in a bundle's api/ directory, decompressed, as text."""
     parts: list[str] = []
     for path in (bundle / "api").rglob("*"):
-        if path.is_file():
+        if path.suffix == ".arrow":
+            parts.append(json.dumps(_read_arrow(path).to_pylist(), default=str))
+        elif path.is_file():
             data = path.read_bytes()
             if path.suffix == ".zst":
                 data = _decompress(path)
@@ -651,6 +656,12 @@ async def test_bundle_view_leaves_out_model_credentials(
     tmp_path: Path, recorded_scan: Path
 ) -> None:
     project_dir = _scan_project(tmp_path, recorded_scan)
+    _write_job_scan(
+        project_dir / "scans",
+        scan_file="job.py",
+        transcripts_location="./transcripts",
+        model_header="Bearer sk-param-secret",
+    )
     (project_dir / "scout.yaml").write_text(
         "transcripts: ./transcripts\n"
         "filter: task_set = 'x'\n"
@@ -667,10 +678,16 @@ async def test_bundle_view_leaves_out_model_credentials(
         json.loads((tmp_path / "out" / "api" / "manifest.json").read_text())["scans"][
             "row_count"
         ]
-        == 2
+        == 3
     )
     assert "mockllm/model" in text
-    for secret in ["sk-bundle-secret", "secret-proxy", "sk-scan-secret"]:
+    assert "openai/gpt-4o" in text
+    for secret in [
+        "sk-bundle-secret",
+        "secret-proxy",
+        "sk-scan-secret",
+        "sk-param-secret",
+    ]:
         assert secret not in text
     config = json.loads((tmp_path / "out" / "api" / "config.json").read_text())
     assert config["filter"] == "task_set = 'x'"
@@ -906,17 +923,34 @@ async def test_bundle_view_leaves_out_build_machine_paths(
         assert _key(row["location"][len(base) :]) in items
 
 
-def _write_job_scan(scans: Path, scan_file: str, transcripts_location: str) -> None:
-    """A scan run from a job file against a transcript database."""
+def _write_job_scan(
+    scans: Path,
+    scan_file: str,
+    transcripts_location: str,
+    model_header: str = "Bearer none",
+) -> None:
+    """A scan run from a job file against a transcript database.
+
+    Its scanner and job arguments hold a model whose config carries
+    ``model_header`` as an Authorization header.
+    """
     from inspect_scout._recorder.summary import Summary
     from inspect_scout._scanspec import ScannerSpec, ScanSpec, ScanTranscripts
 
+    # How the registry records a model passed to a scanner.
+    model = {
+        "model": "openai/gpt-4o",
+        "config": {"extra_headers": {"Authorization": model_header}},
+        "base_url": None,
+        "model_args": {},
+    }
     spec = ScanSpec(
         scan_id="job-scan",
         scan_name="job",
         scan_file=scan_file,
         transcripts=ScanTranscripts(type="database", location=transcripts_location),
-        scanners={"refusal": ScannerSpec(name="refusal")},
+        scanners={"refusal": ScannerSpec(name="refusal", params={"model": model})},
+        scan_args={"judge": model},
     )
     scan_dir = scans / f"scan_id={spec.scan_id}"
     scan_dir.mkdir(parents=True)
@@ -978,6 +1012,11 @@ class TestPathRewriter:
             ("s3://bucket{h}/proj/x", "s3://bucket{h}/proj/x"),
             ("/mnt/backup{h}/notes.txt", "/mnt/backup{h}/notes.txt"),
             ("cwd is /tmp", "cwd is /tmp"),
+            (
+                'File "/elsewhere/lib/x.py", line 3, in f',
+                'File "/external/x.py", line 3, in f',
+            ),
+            ('File "{h}/proj/a.py", line 1', 'File "/project/a.py", line 1'),
         ],
     )
     def test_text(self, paths: tuple[Any, str], value: str, expected: str) -> None:
@@ -1019,3 +1058,65 @@ def test_dataframe_metadata_rewrites_only_the_log(tmp_path: Path) -> None:
         ),
         None,
     ]
+
+
+def test_dataframe_scanner_params_keep_only_model_names(tmp_path: Path) -> None:
+    from inspect_scout._view._bundle import _PathRewriter
+
+    params = json.dumps(
+        {
+            "question": "q?",
+            "model": {
+                "model": "openai/gpt-4o",
+                "config": {"extra_headers": {"Authorization": "Bearer sk-x"}},
+                "base_url": "https://proxy.example",
+                "model_args": {"api_key": "sk-y"},
+            },
+        }
+    )
+    batch = pa.RecordBatch.from_pydict({"scanner_params": [params, None]})
+
+    rewritten = _PathRewriter([]).batch(batch).column("scanner_params").to_pylist()
+
+    assert rewritten[1] is None
+    assert isinstance(rewritten[0], str)
+    assert json.loads(rewritten[0]) == {
+        "question": "q?",
+        "model": {"model": "openai/gpt-4o"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_bundle_view_encodes_scan_paths_in_file_uris(
+    tmp_path: Path, recorded_scan: Path
+) -> None:
+    project = _scan_project(tmp_path, recorded_scan)
+    (project / "scans" / "group").rename(project / "scans" / "batch 100%")
+
+    with chdir(str(project)):
+        await bundle_view(
+            config=ViewConfig(
+                transcripts_cli="./transcripts",
+                scans_cli=(project / "scans").resolve().as_uri(),
+            ),
+            output_dir=tmp_path / "out",
+        )
+
+    # The viewer decodes a file: location before stripping scans.dir from it.
+    api = tmp_path / "out" / "api"
+    base = json.loads((api / "config.json").read_text())["scans"]["dir"]
+    scans = json.loads((api / "manifest.json").read_text())["scans"]
+    rows = json.loads(_decompress(api / scans["shards"][0]["path"]))
+    items = {p.name for p in (api / "scans" / "items").iterdir()}
+    for row in rows:
+        location = row["location"]
+        if location.startswith("file://"):
+            # decodeURIComponent throws on a "%" that doesn't start an escape.
+            assert re.fullmatch(r"(?:[^%]|%[0-9A-Fa-f]{2})*", location), location
+            location = unquote(location)
+            base_path = unquote(base)
+        else:
+            base_path = base.removeprefix("file://")
+        relative = location.removeprefix(base_path.rstrip("/") + "/")
+        assert relative.startswith("batch 100%/"), row["location"]
+        assert _key(relative) in items

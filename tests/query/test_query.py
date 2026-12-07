@@ -1,6 +1,8 @@
+from typing import Literal
+
 import pytest
 from inspect_scout._query import Query, UnknownColumnError
-from inspect_scout._query.order_by import OrderBy
+from inspect_scout._query.order_by import OrderBy, OrderByNulls
 from inspect_scout._query.sql import quote_identifier
 
 
@@ -32,6 +34,29 @@ def test_order_by_quotes_valid_column() -> None:
     assert suffix == ' ORDER BY "model""name" DESC'
     assert params == []
     assert register_shuffle is None
+
+
+@pytest.mark.parametrize(
+    "dialect,direction,nulls,expected",
+    [
+        # SQLite before 3.30 has no NULLS clause; omit it where it's the default
+        ("sqlite", "ASC", "FIRST", ' ORDER BY "model" ASC'),
+        ("sqlite", "DESC", "LAST", ' ORDER BY "model" DESC'),
+        ("duckdb", "ASC", "FIRST", ' ORDER BY "model" ASC NULLS FIRST'),
+        ("duckdb", "DESC", "LAST", ' ORDER BY "model" DESC NULLS LAST'),
+    ],
+)
+def test_order_by_nulls_placement(
+    dialect: Literal["sqlite", "duckdb"],
+    direction: Literal["ASC", "DESC"],
+    nulls: Literal["FIRST", "LAST"],
+    expected: str,
+) -> None:
+    query = Query(order_by=[OrderByNulls("model", direction, nulls)])
+
+    suffix, _, _ = query.to_sql_suffix(dialect, available_columns={"model"})
+
+    assert suffix == expected
 
 
 def test_order_by_rejects_unknown_direction() -> None:

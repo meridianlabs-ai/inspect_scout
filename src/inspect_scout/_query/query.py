@@ -89,7 +89,7 @@ class Query:
                 column = validate_column(ob.column, available_columns)
                 if ob.direction not in ("ASC", "DESC"):
                     raise ValueError(f"Unsupported order direction: {ob.direction!r}")
-                nulls = f" NULLS {ob.nulls}" if isinstance(ob, OrderByNulls) else ""
+                nulls = _nulls_clause(ob, dialect)
                 order_by_clauses.append(
                     f"{quote_identifier(column)} {ob.direction}{nulls}"
                 )
@@ -138,3 +138,13 @@ def _make_shuffle_registrar(
             raise ValueError(f"Shuffle not supported for dialect: {dialect}")
 
     return register
+
+
+def _nulls_clause(ob: OrderBy, dialect: ExecutableSQLDialect) -> str:
+    if not isinstance(ob, OrderByNulls):
+        return ""
+    # SQLite < 3.30 rejects NULLS FIRST/LAST; leave it out where it's the default.
+    sqlite_default = "FIRST" if ob.direction == "ASC" else "LAST"
+    if dialect == "sqlite" and ob.nulls == sqlite_default:
+        return ""
+    return f" NULLS {ob.nulls}"

@@ -262,3 +262,30 @@ def test_view_bundle_rejects_a_missing_local_data_dir(
     assert "nope" in str(result.exception)
     assert bundle_calls == []
     assert not (tmp_path / "nope").exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["{project}", "--port", "8080"],
+        ["--port", "8080", "{project}"],
+    ],
+)
+def test_view_takes_options_on_either_side_of_project_dir(
+    tmp_path: Path,
+    args: list[str],
+    view_calls: list[dict[str, Any]],
+    bundle_calls: list[dict[str, Any]],
+) -> None:
+    project = str(tmp_path)
+    result = CliRunner().invoke(
+        view_cli.view_command,
+        [arg.format(project=project) for arg in args],
+        standalone_mode=False,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert bundle_calls == []
+    assert len(view_calls) == 1
+    assert view_calls[0]["project_dir"] == project
+    assert view_calls[0]["port"] == 8080

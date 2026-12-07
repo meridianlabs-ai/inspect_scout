@@ -5,19 +5,28 @@ URLs as redacted, so models created from it can't send requests. The ones in
 model args and request headers can be supplied again.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
 from inspect_ai._util.config import resolve_args
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.redact import is_redacted_url, redacted_names
 from inspect_ai.model import GenerateConfig
-from inspect_ai.model._model import ModelRoles
+from inspect_ai.model._model import Model
 from inspect_ai.model._model_config import ModelConfig
-from inspect_ai.model._util import resolve_model_roles
 from inspect_ai.tool._tool_info import REDACTED
 
 ModelRolesConfig = dict[str, ModelConfig | list[ModelConfig]]
+
+RoleCredentials = Mapping[
+    str, str | Model | ModelConfig | Sequence[str | Model | ModelConfig]
+]
+"""What a resume takes for model roles: for each role, a `Model` or `ModelConfig`.
+
+Only its headers and model args are read, and no model is created from it. A
+model name gives no values. Several models are accepted as on `scan()`, but
+not supported for a role with redacted credentials.
+"""
 
 
 class ScanModels(NamedTuple):
@@ -33,7 +42,7 @@ def fill_scan_credentials(
     logged: ScanModels,
     extra_headers: Mapping[str, str] | None,
     model_args: Mapping[str, Any] | str | None,
-    model_roles: ModelRoles | None,
+    model_roles: RoleCredentials | None,
 ) -> ScanModels:
     """Model settings of a scan spec, with redacted credentials supplied again.
 
@@ -47,8 +56,7 @@ def fill_scan_credentials(
             and the scan-level config).
         model_args: Model args for the scan's model (or a path to a JSON or
             YAML config file with them).
-        model_roles: Models whose headers and args are for the role of the
-            same name.
+        model_roles: Headers and model args for the role of the same name.
 
     Returns:
         The model settings to create the scan's models from.
@@ -139,30 +147,39 @@ def _fill_model(
 
 
 def _fill_model_roles(
-    logged: ModelRolesConfig | None, supplied: ModelRoles | None
+    logged: ModelRolesConfig | None, supplied: RoleCredentials | None
 ) -> ModelRolesConfig | None:
     if not logged or not supplied:
         return logged
     filled = dict(logged)
     for role, config in logged.items():
-        # a role with nothing redacted is left alone, whatever is supplied
-        if role not in supplied or not _redacted(config):
+        given = supplied.get(role)
+        # a role with nothing redacted is left alone, whatever is supplied, and
+        # a model name has no values to give
+        if given is None or isinstance(given, str) or not _redacted(config):
             continue
-        try:
-            model = (resolve_model_roles({role: supplied[role]}) or {})[role]
-        except Exception:
-            # the error quotes what was supplied, which can hold credentials
+        if isinstance(given, Model):
+            headers, model_args = given.config.extra_headers, given.model_args
+        elif isinstance(given, ModelConfig):
+            headers, model_args = given.config.extra_headers, given.args
+        elif isinstance(given, Sequence):
+            raise PrerequisiteError(_SEVERAL_MODELS.format(role=role))
+        else:
+            # what was given is not shown: it can hold credentials
             raise PrerequisiteError(
-                f"Could not create the model supplied for model role '{role}': "
-                "pass a model name or a `Model`."
-            ) from None
-        if isinstance(config, list) or isinstance(model, list):
-            raise PrerequisiteError(
-                f"Credentials can't be supplied for model role '{role}': a role "
-                "with more than one model is not supported."
+                f"Credentials can't be read for model role '{role}': pass a "
+                "`Model` or a `ModelConfig`."
             )
-        filled[role] = _fill_model(config, model.config.extra_headers, model.model_args)
+        if isinstance(config, list):
+            raise PrerequisiteError(_SEVERAL_MODELS.format(role=role))
+        filled[role] = _fill_model(config, headers, model_args)
     return filled
+
+
+_SEVERAL_MODELS = (
+    "Credentials can't be supplied for model role '{role}': a role with more "
+    "than one model is not supported."
+)
 
 
 def _redacted_headers(config: GenerateConfig) -> list[str]:

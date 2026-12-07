@@ -2,12 +2,13 @@ from typing import Any
 
 import click
 from click.core import ParameterSource
-from inspect_ai._cli.util import parse_cli_config, parse_model_role_cli_args
+from inspect_ai._cli.util import parse_cli_config, parse_model_role_bindings
 from inspect_ai._util.generate_config_args import parse_extra_headers
-from inspect_ai.model._model import ModelRoles
+from inspect_ai.model import GenerateConfig, ModelConfig
 from typing_extensions import Unpack
 
 from inspect_scout._scan import scan_resume
+from inspect_scout._scan_credentials import RoleCredentials
 
 from .common import CommonOptions, common_options, process_common_options
 from .scan import scan_command
@@ -38,7 +39,7 @@ from .scan import scan_command
     "--model-role",
     multiple=True,
     type=str,
-    help='Model whose headers and arguments give the values the scan has recorded as redacted in the role of the same name, e.g. --model-role grader="{model: mockllm/model, model_args: {arg: value}}". Nothing else about the role is changed.',
+    help='Values for request headers and model arguments the scan has recorded as redacted in a model role, e.g. --model-role grader="{extra_headers: {X-Api-Key: value}, model_args: {arg: value}}". Nothing else about the role is changed, and no model is created.',
 )
 @common_options
 @click.pass_context
@@ -110,13 +111,34 @@ def _extra_headers(
         ) from None
 
 
-def _model_roles(ctx: click.Context, model_role: tuple[str, ...] | None) -> ModelRoles:
+def _model_roles(
+    ctx: click.Context, model_role: tuple[str, ...] | None
+) -> RoleCredentials:
+    """The roles' headers and model args as data: no model is created."""
+
+    def credentials(value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        config = dict(value)
+        model = config.pop("model", None)
+        model_args = config.pop("model_args", None)
+        return ModelConfig(
+            model=str(model or ""),
+            config=GenerateConfig(**config),
+            args=model_args or {},
+        )
+
     try:
-        return parse_model_role_cli_args(model_role)
+        return {
+            role: [credentials(item) for item in value]
+            if isinstance(value, list)
+            else credentials(value)
+            for role, value in parse_model_role_bindings(model_role).items()
+        }
     except Exception:
         raise click.UsageError(
-            "Could not read --model-role: pass role=model or "
-            "role={model: ..., extra_headers: {...}, model_args: {...}}, with a "
-            f"model that can be created. {_NOT_SHOWN}",
+            "Could not read --model-role: pass "
+            "role={extra_headers: {...}, model_args: {...}} as a JSON or YAML "
+            f"mapping. {_NOT_SHOWN}",
             ctx,
         ) from None

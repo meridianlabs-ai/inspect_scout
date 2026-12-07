@@ -88,7 +88,7 @@ from ._recorder.factory import (
     scan_recorder_type_for_location,
 )
 from ._recorder.recorder import ScanRecorder, Status
-from ._scan_credentials import ScanModels, fill_scan_credentials
+from ._scan_credentials import RoleCredentials, ScanModels, fill_scan_credentials
 from ._scancontext import ScanContext, create_scan, resume_scan
 from ._scanjob import (
     ScanDeprecatedArgs,
@@ -397,7 +397,7 @@ def scan_resume(
     predicate_overrides: Mapping[str, PredicateFn] | None = None,
     extra_headers: dict[str, str] | None = None,
     model_args: dict[str, Any] | str | None = None,
-    model_roles: ModelRoles | None = None,
+    model_roles: RoleCredentials | None = None,
 ) -> Status:
     """Resume a previous scan.
 
@@ -415,9 +415,10 @@ def scan_resume(
        model_args: Values for model args the scan has redacted (a dictionary,
             or a path to a JSON or YAML config file). Other args are not added
             or changed.
-       model_roles: Models whose headers and args give the values the scan has
-            redacted in the role of the same name. Nothing else about a role
-            is changed. Not supported for a role with more than one model.
+       model_roles: A `Model` or `ModelConfig` for a role, whose headers and
+            args give the values the scan has redacted in that role. No model
+            is created from it and nothing else about the role is changed.
+            Not supported for a role with more than one model.
 
     Returns:
        ScanStatus: Status of scan (spec, completion, summary, errors, etc.)
@@ -443,7 +444,7 @@ async def scan_resume_async(
     predicate_overrides: Mapping[str, PredicateFn] | None = None,
     extra_headers: dict[str, str] | None = None,
     model_args: dict[str, Any] | str | None = None,
-    model_roles: ModelRoles | None = None,
+    model_roles: RoleCredentials | None = None,
 ) -> Status:
     """Resume a previous scan.
 
@@ -460,9 +461,10 @@ async def scan_resume_async(
        model_args: Values for model args the scan has redacted (a dictionary,
             or a path to a JSON or YAML config file). Other args are not added
             or changed.
-       model_roles: Models whose headers and args give the values the scan has
-            redacted in the role of the same name. Nothing else about a role
-            is changed. Not supported for a role with more than one model.
+       model_roles: A `Model` or `ModelConfig` for a role, whose headers and
+            args give the values the scan has redacted in that role. No model
+            is created from it and nothing else about the role is changed.
+            Not supported for a role with more than one model.
 
     Returns:
        ScanStatus: Status of scan (spec, completion, summary, errors, etc.)

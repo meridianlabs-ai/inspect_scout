@@ -342,9 +342,11 @@ scout scan resume "scans/scan_id=iGEYSF6N7J3AoxzQmGgrZs" --model-config credenti
 scout scan resume "scans/scan_id=iGEYSF6N7J3AoxzQmGgrZs" -M "auth_token=$AUTH_TOKEN"
 ```
 
-Use `-M` or `--model-config` for the model arguments of the scan's model, `--extra-headers` for its request headers (a JSON or YAML mapping, e.g. `--extra-headers '{X-Api-Key: value}'`), and `--model-role` for the model arguments and headers of a model role. From Python, pass `model_args`, `extra_headers` or `model_roles` to `scan_resume()`. Some notes:
+Use `-M` or `--model-config` for the model arguments of the scan's model, `--extra-headers` for its request headers (a JSON or YAML mapping, e.g. `--extra-headers '{X-Api-Key: value}'`), and `--model-role` for the model arguments and headers of a model role (e.g. `--model-role 'grader={extra_headers: {X-Api-Key: value}, model_args: {auth_token: value}}'`). From Python, pass `model_args`, `extra_headers` or `model_roles` to `scan_resume()`; a role takes a `Model` or a `ModelConfig`. Some notes:
 
 -   A value is used only for a redacted setting of the same name. Other settings of the scan are not added or changed.
+
+-   For a model role, only the request headers and model arguments are read. No model is created from what you pass, so the model need not be named. A model name on its own gives no values.
 
 -   These options are not read from environment variables or from `scout.yaml`: the scan being resumed names the endpoint that the values are sent to (the provider's environment settings name it when the scan records no base URL), so resume only a scan you trust.
 

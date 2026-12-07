@@ -253,7 +253,8 @@ def _decompress(data: bytes) -> bytes:
 def _cases(kind: Kind, rows: list[dict[str, Any]]) -> Iterator[Case]:
     """The request matrix for one catalog, built from its own values."""
     # Every listing is paginated, as the viewer's grids are: without
-    # pagination the server applies no order at all, not even order_by.
+    # pagination the server skips the id tiebreaker, so ties follow storage
+    # order.
     yield {"kind": kind.name, "request": {"pagination": _page(ALL_ROWS)}}
     yield {"kind": kind.name, "request": {"pagination": _page()}}
 

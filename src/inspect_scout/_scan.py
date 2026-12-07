@@ -40,6 +40,7 @@ from inspect_ai.model._model import (
     resolve_models,
 )
 from inspect_ai.model._model_config import (
+    ModelConfig,
     model_config_to_model,
     model_roles_config_to_model_roles,
 )
@@ -88,7 +89,7 @@ from ._recorder.factory import (
     scan_recorder_type_for_location,
 )
 from ._recorder.recorder import ScanRecorder, Status
-from ._scan_credentials import RoleCredentials, ScanModels, fill_scan_credentials
+from ._scan_credentials import ScanModels, fill_scan_credentials
 from ._scancontext import ScanContext, create_scan, resume_scan
 from ._scanjob import (
     ScanDeprecatedArgs,
@@ -397,7 +398,7 @@ def scan_resume(
     predicate_overrides: Mapping[str, PredicateFn] | None = None,
     extra_headers: dict[str, str] | None = None,
     model_args: dict[str, Any] | str | None = None,
-    model_roles: RoleCredentials | None = None,
+    model_roles: ModelRoles | Mapping[str, ModelConfig] | None = None,
 ) -> Status:
     """Resume a previous scan.
 
@@ -445,7 +446,7 @@ async def scan_resume_async(
     predicate_overrides: Mapping[str, PredicateFn] | None = None,
     extra_headers: dict[str, str] | None = None,
     model_args: dict[str, Any] | str | None = None,
-    model_roles: RoleCredentials | None = None,
+    model_roles: ModelRoles | Mapping[str, ModelConfig] | None = None,
 ) -> Status:
     """Resume a previous scan.
 

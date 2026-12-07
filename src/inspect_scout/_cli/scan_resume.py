@@ -8,7 +8,6 @@ from inspect_ai.model import GenerateConfig, ModelConfig
 from typing_extensions import Unpack
 
 from inspect_scout._scan import scan_resume
-from inspect_scout._scan_credentials import RoleCredentials
 
 from .common import CommonOptions, common_options, process_common_options
 from .scan import scan_command
@@ -113,30 +112,25 @@ def _extra_headers(
 
 def _model_roles(
     ctx: click.Context, model_role: tuple[str, ...] | None
-) -> RoleCredentials:
+) -> dict[str, ModelConfig]:
     """The roles' headers and model args as data: no model is created."""
-
-    def credentials(value: Any) -> str | ModelConfig:
-        if isinstance(value, str):
-            return value
-        if not isinstance(value, dict):
-            raise ValueError("neither a model name nor a mapping")
-        config = dict(value)
-        model = config.pop("model", None)
-        model_args = config.pop("model_args", None)
-        return ModelConfig(
-            model=str(model or ""),
-            config=GenerateConfig(**config),
-            args={} if model_args is None else model_args,
-        )
-
     try:
-        return {
-            role: [credentials(item) for item in value]
-            if isinstance(value, list)
-            else credentials(value)
-            for role, value in parse_model_role_bindings(model_role).items()
-        }
+        roles: dict[str, ModelConfig] = {}
+        for role, value in parse_model_role_bindings(model_role).items():
+            # a model name has no values to give
+            if isinstance(value, str):
+                continue
+            if not isinstance(value, dict):
+                raise ValueError("not a mapping")
+            config = dict(value)
+            model = config.pop("model", None)
+            model_args = config.pop("model_args", None)
+            roles[role] = ModelConfig(
+                model=str(model or ""),
+                config=GenerateConfig(**config),
+                args={} if model_args is None else model_args,
+            )
+        return roles
     except Exception:
         raise click.UsageError(
             "Could not read --model-role: pass "

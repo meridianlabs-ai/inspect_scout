@@ -376,7 +376,7 @@ def test_resume_refuses_credentials_for_role_with_several_models(
         )
 
 
-@pytest.mark.parametrize("given", ["a model", "no model", "a list of one"])
+@pytest.mark.parametrize("given", ["a model", "no model"])
 def test_resume_command_sends_supplied_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: str
 ) -> None:
@@ -389,7 +389,6 @@ def test_resume_command_sends_supplied_credentials(
     role: Any = {
         "a model": {"model": "no_such_provider/second"} | credentials,
         "no model": credentials,
-        "a list of one": [credentials],
     }[given]
     with temp_active_scans_store():
         result = CliRunner().invoke(
@@ -461,6 +460,7 @@ def test_resume_command_takes_no_credentials_from_environment(
         ("--model-role", f"grader={{model_args: [{ARG}]}}"),
         ("--model-role", "grader={model_args: 0}"),
         ("--model-role", "grader=123"),
+        ("--model-role", f"grader=[{{model_args: {{auth_token: {ARG}}}}}]"),
     ],
 )
 def test_resume_command_errors_do_not_show_values(

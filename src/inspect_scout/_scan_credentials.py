@@ -21,11 +21,11 @@ ModelRolesConfig = dict[str, ModelConfig | list[ModelConfig]]
 RoleCredentials: TypeAlias = Mapping[
     str, str | Model | ModelConfig | Sequence[str | Model | ModelConfig]
 ]
-"""What a resume takes for model roles: for each role name, a `Model` or `ModelConfig`.
+"""For each role name, where a resume reads that role's credentials from.
 
-Only its headers and model args are read, and no model is created from it. A
-model name gives no values. A list of one is read as its item; more are not
-supported for a role with redacted credentials.
+Only the headers and model args of a `Model` or `ModelConfig` are read, and no
+model is created. A model name gives no values. A list of one is read as its
+item; more are not supported for a role with redacted credentials.
 """
 
 
@@ -154,9 +154,13 @@ def _fill_model_roles(
     filled = dict(logged)
     for role, config in logged.items():
         given = supplied.get(role)
-        if isinstance(given, Sequence) and not isinstance(given, str):
+        if (
+            isinstance(given, Sequence)
+            and not isinstance(given, str)
+            and len(given) < 2
+        ):
             # a list of one is its item, as when a scan records a role
-            given = (given[0] if given else None) if len(given) < 2 else given
+            given = given[0] if given else None
         # a role with nothing redacted is left alone, whatever is supplied, and
         # a model name has no values to give
         if given is None or isinstance(given, str) or not _redacted(config):

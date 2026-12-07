@@ -457,9 +457,13 @@ async def scan_resume_async(
         model = None
 
     # create/initialize models then call init runtime context
+    # Use the saved scan-level config; older specs only have the model config.
+    generate_config = scan.spec.generate_config
+    if generate_config is None and scan.spec.model is not None:
+        generate_config = scan.spec.model.config
     init_scan_model_context(
         model=model,
-        model_config=scan.spec.model.config if scan.spec.model else None,
+        model_config=generate_config,
         model_roles=model_roles_config_to_model_roles(scan.spec.model_roles),
     )
 
@@ -1516,9 +1520,11 @@ async def _resolve_worklist(
         with open(worklist, "r") as f:
             contents = f.read().strip()
 
-        if contents.startswith("["):
+        # try JSON first so JSON files keep JSON semantics, then fall back to
+        # YAML (e.g. a flow sequence with single-quoted strings starts with "[")
+        try:
             data = json.loads(contents)
-        else:
+        except json.JSONDecodeError:
             data = yaml.safe_load(contents)
 
         if not isinstance(data, list):

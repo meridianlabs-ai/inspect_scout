@@ -849,8 +849,11 @@ def _bundle_strings(api: Path) -> Iterator[tuple[str, str]]:
 
 @pytest.mark.asyncio
 async def test_bundle_view_leaves_out_build_machine_paths(
-    tmp_path: Path, recorded_scan: Path
+    tmp_path: Path, recorded_scan: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # A home directory holding the project but not this repo, wherever the
+    # machine keeps them.
+    monkeypatch.setenv("HOME", str(tmp_path))
     project = _scan_project(tmp_path / "my proj", recorded_scan)
     shutil.rmtree(project / "transcripts")
     shutil.copytree(LOGS_DIR, project / "transcripts")

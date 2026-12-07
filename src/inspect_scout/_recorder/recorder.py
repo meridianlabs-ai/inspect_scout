@@ -1,5 +1,5 @@
 import abc
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from types import TracebackType
@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
 import duckdb
 import pandas as pd
 import pyarrow as pa
+from pydantic import JsonValue
 
 if TYPE_CHECKING:
     from pyarrow import Scalar
@@ -281,6 +282,13 @@ class ScanRecorder(abc.ABC):
 
     @abc.abstractmethod
     async def is_recorded(self, transcript_id: str, scanner: str) -> bool: ...
+
+    @abc.abstractmethod
+    def recorded_values(
+        self, scanner: str, transcript_ids: Sequence[str]
+    ) -> AsyncIterator[JsonValue]:
+        """Values of transcripts that `is_recorded` will skip on resume."""
+        ...
 
     @abc.abstractmethod
     async def snapshot_transcripts(self, snapshot: ScanTranscripts) -> None: ...

@@ -3,6 +3,7 @@ import re
 import unicodedata
 
 import pytest
+from inspect_ai.model import GenerateConfig, ModelConfig
 from inspect_scout._display.rich import (
     TextProgressRich,
     scan_panel,
@@ -144,6 +145,29 @@ def test_scanner_table_and_panel_remove_terminal_controls() -> None:
     _assert_safe(_render(scan_panel(spec=spec, summary=summary)))
 
 
+def test_scanners_table_shows_unscored_column_only_when_present() -> None:
+    """The unscored column appears only when some scanner has unscored results."""
+    spec = ScanSpec(
+        scan_name="scan",
+        scan_args={},
+        scanners={"s": ScannerSpec(name="s")},
+        transcripts=None,
+    )
+    summary = Summary(scanners=["s"])
+    summary["s"].scans = 3
+    summary["s"].results = 2
+    assert "unscored" not in _render(scanners_table(spec, summary))
+
+    summary["s"].unscored = 1
+    rendered = _render(scanners_table(spec, summary))
+    assert "unscored" in rendered
+    assert (
+        rendered.index("results")
+        < rendered.index("unscored")
+        < rendered.index("errors")
+    )
+
+
 def test_scan_metadata_and_filename_text_remove_terminal_controls() -> None:
     spec, summary = _scan()
     status = Status(
@@ -168,3 +192,47 @@ def test_text_progress_cleans_caption_and_filename(
         task = progress._progress.tasks[0]
         _assert_safe(task.description)
         _assert_safe(task.fields["text"])
+
+
+@pytest.mark.parametrize(
+    ("model_config", "generate_config", "expected_fields", "unexpected_fields"),
+    [
+        (
+            GenerateConfig(temperature=0.5, max_connections=7),
+            GenerateConfig(max_connections=2),
+            ["max_connections: 2", "temperature: 0.5"],
+            ["max_connections: 7"],
+        ),
+        (None, GenerateConfig(max_connections=2), ["max_connections: 2"], []),
+        (GenerateConfig(max_connections=7), None, ["max_connections: 7"], []),
+        (
+            GenerateConfig(max_connections=7),
+            GenerateConfig(batch=True, max_connections=2),
+            ["batch: True"],
+            ["max_connections: 2", "max_connections: 7"],
+        ),
+    ],
+    ids=["scan-over-model", "no-model", "legacy", "scan-batch"],
+)
+def test_scan_config_str_uses_effective_generate_config(
+    model_config: GenerateConfig | None,
+    generate_config: GenerateConfig | None,
+    expected_fields: list[str],
+    unexpected_fields: list[str],
+) -> None:
+    spec = ScanSpec(
+        scan_name="test",
+        scanners={},
+        model=(
+            ModelConfig(model="mockllm/model", config=model_config)
+            if model_config is not None
+            else None
+        ),
+        generate_config=generate_config,
+    )
+
+    text = scan_config_str(spec)
+    for field in expected_fields:
+        assert field in text
+    for field in unexpected_fields:
+        assert field not in text

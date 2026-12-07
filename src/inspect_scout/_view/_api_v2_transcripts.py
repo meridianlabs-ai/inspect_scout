@@ -59,7 +59,7 @@ def create_transcripts_router() -> APIRouter:
 
         try:
             ctx = build_pagination_context(
-                body, "transcript_id", _get_project_filters()
+                body, "transcript_id", project_filter_conditions()
             )
 
             async with transcripts_view(transcripts_dir) as view:
@@ -246,7 +246,7 @@ def _build_transcripts_cursor(
     return {ob.column: getattr(transcript, ob.column, None) for ob in order_columns}
 
 
-def _get_project_filters() -> list[ConditionType]:
+def project_filter_conditions() -> list[ConditionType]:
     """Get filter conditions from project configuration."""
     project = read_project()
     return [

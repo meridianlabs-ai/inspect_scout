@@ -425,13 +425,14 @@ Because context-window segmentation can produce multiple results from a single s
 | Reducer | Behaviour |
 |-------------|----------------|
 | `ResultReducer.any` | Boolean OR---`True` if any result is `True`. |
-| `ResultReducer.mean` | Arithmetic mean of numeric values. |
-| `ResultReducer.median` | Median of numeric values. |
-| `ResultReducer.mode` | Mode (most common) of numeric values. |
-| `ResultReducer.max` | Maximum of numeric values. |
-| `ResultReducer.min` | Minimum of numeric values. |
+| `ResultReducer.mean` | Arithmetic mean of numeric values (no value if there are none). |
+| `ResultReducer.median` | Median of numeric values (no value if there are none). |
+| `ResultReducer.mode` | Most common value, of any type. Results with no value do not count; ties go to the first. |
+| `ResultReducer.max` | Maximum of numeric values (no value if there are none). |
+| `ResultReducer.min` | Minimum of numeric values (no value if there are none). |
 | `ResultReducer.union` | Union of list values, deduplicated, preserving order. |
-| `ResultReducer.majority` | Most common value, with last-result tiebreaker. |
+| `ResultReducer.intersection` | Items present in every list value, in the order of the first. |
+| `ResultReducer.majority` | The value held by more than half of all results (those with no value count in the total), otherwise no value. |
 | `ResultReducer.last` | Returns the last result with merged auxiliary fields. |
 
 All reducers are async functions with signature `(list[Result]) -> Result`.

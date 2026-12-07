@@ -4,9 +4,10 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from inspect_scout import Result, Scanner, ScannerWork, scan, scanner
+from inspect_scout import Result, ScanJob, Scanner, ScannerWork, scan, scanner
 from inspect_scout import columns as c
 from inspect_scout._scanresults import scan_results_db, scan_status
+from inspect_scout._scanspec import Worklist
 from inspect_scout._transcript.factory import transcripts_from
 from inspect_scout._transcript.types import Transcript
 
@@ -808,3 +809,49 @@ async def test_worklist_mixed_scanner_work_and_worklist_types() -> None:
             assert actual_ids <= set(explicit_ids)
         finally:
             db.conn.close()
+
+
+# ============================================================================
+# Worklist Argument vs ScanJob Tests
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_worklist_argument_applies_to_scanjob() -> None:
+    """An explicit worklist limits a scan job's scan (issue #892)."""
+    transcript_ids = await get_n_transcript_ids(4)
+    job = ScanJob(
+        scanners=[counter_a_scanner()],
+        transcripts=transcripts_from(LOGS_DIR),
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        result = scan(
+            scanners=job,
+            worklist=[ScannerWork(scanner="counter_a", transcripts=transcript_ids[:2])],
+            scans=tmpdir,
+        )
+
+        verify_scanner_results(result.location, "counter_a", transcript_ids[:2])
+
+
+@pytest.mark.asyncio
+async def test_worklist_argument_overrides_scanjob_worklist() -> None:
+    """An explicit worklist replaces the scan job's own worklist."""
+    transcript_ids = await get_n_transcript_ids(3)
+    job = ScanJob(
+        scanners=[subset_scanner_factory()],
+        transcripts=transcripts_from(LOGS_DIR),
+        worklist=[Worklist(scanner="subset_scanner", transcripts=transcript_ids[:1])],
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        result = scan(
+            scanners=job,
+            worklist=[
+                ScannerWork(scanner="subset_scanner", transcripts=transcript_ids[1:])
+            ],
+            scans=tmpdir,
+        )
+
+        verify_scanner_results(result.location, "subset_scanner", transcript_ids[1:])

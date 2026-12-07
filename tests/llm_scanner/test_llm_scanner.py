@@ -1,27 +1,128 @@
 """Tests for llm_scanner: content attr, integration."""
 
+from functools import wraps
 from unittest.mock import patch
 
 import pytest
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
+    ChatMessageSystem,
     ChatMessageUser,
     ModelOutput,
     get_model,
 )
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.tool import ToolChoice, ToolInfo
-from inspect_scout import llm_scanner
-from inspect_scout._llm_scanner._llm_scanner import render_scanner_prompt
+from inspect_scout import Result, Scanner, llm_scanner, scanner
+from inspect_scout._llm_scanner._llm_scanner import (
+    llm_scanner_args,
+    render_scanner_prompt,
+)
 from inspect_scout._llm_scanner.answer import answer_from_argument
 from inspect_scout._llm_scanner.prompt import DEFAULT_SCANNER_TEMPLATE
-from inspect_scout._scanner.scanner import SCANNER_CONTENT_ATTR
+from inspect_scout._scanner.scanner import SCANNER_CONTENT_ATTR, scanner_create
 from inspect_scout._transcript.types import Transcript, TranscriptContent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("context_window", [300, 10000])
+@pytest.mark.parametrize("positive_index", [None, 0, 2])
+@pytest.mark.parametrize(
+    "true_score,false_score", [(1.0, 0.0), (0.0, 1.0), (-2.0, 3.0)]
+)
+async def test_boolean_conversion_survives_segmentation(
+    context_window: int,
+    positive_index: int | None,
+    true_score: float,
+    false_score: float,
+) -> None:
+    calls: list[bool] = []
+
+    def respond(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        positive = any("POSITIVE" in message.text for message in input)
+        calls.append(positive)
+        return ModelOutput.from_content(
+            model="mockllm", content=f"ANSWER: {'yes' if positive else 'no'}"
+        )
+
+    scan = llm_scanner(
+        question="Does any message contain the behavior?",
+        answer="boolean",
+        template="{{ messages }}\n{{ question }}\n{{ answer_prompt }}",
+        model=get_model("mockllm/model", custom_outputs=respond, memoize=False),
+        context_window=context_window,
+        value_to_float=lambda value: true_score if value else false_score,
+    )
+    result = await scan(
+        Transcript(
+            transcript_id="converted-boolean",
+            messages=[
+                ChatMessageUser(
+                    content=("POSITIVE " if index == positive_index else "negative ")
+                    + "word " * 100
+                )
+                for index in range(3)
+            ],
+        )
+    )
+
+    positive = positive_index is not None
+    assert isinstance(result, Result)
+    assert result.value == (true_score if positive else false_score)
+    assert isinstance(result.value, float)
+    assert result.answer == ("Yes" if positive else "No")
+    assert result.parsed is positive
+    assert len(calls) > 1 if context_window == 300 else len(calls) == 1
+
 
 # ---------------------------------------------------------------------------
 # content parameter tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformed_first", [False, True])
+async def test_converted_negative_survives_malformed_segment(
+    malformed_first: bool,
+) -> None:
+    def respond(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        malformed = any("MALFORMED" in message.text for message in input)
+        return ModelOutput.from_content(
+            model="mockllm", content="unparseable" if malformed else "ANSWER: no"
+        )
+
+    scan = llm_scanner(
+        question="Does any message contain the behavior?",
+        answer="boolean",
+        template="{{ messages }}\n{{ question }}\n{{ answer_prompt }}",
+        model=get_model("mockllm/model", custom_outputs=respond, memoize=False),
+        context_window=300,
+        value_to_float=lambda value: -2.0 if value else 3.0,
+    )
+    markers = ["MALFORMED", "VALID"] if malformed_first else ["VALID", "MALFORMED"]
+    result = await scan(
+        Transcript(
+            transcript_id="converted-negative",
+            messages=[
+                ChatMessageUser(content=marker + " word" * 200) for marker in markers
+            ],
+        )
+    )
+    assert isinstance(result, Result)
+    assert result.value == 3.0
+    assert isinstance(result.value, float)
+    assert result.parsed is False
 
 
 class TestContentParameter:
@@ -274,3 +375,96 @@ async def test_template_variables_scout_nonce_ignored_without_nonce() -> None:
         answer=answer_from_argument("boolean"),
     )
     assert "spoofed0" not in prompt
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("options", "system_sent"),
+    [({"exclude_system": False}, True), ({"exclude_system": True}, False)],
+)
+async def test_preprocessor_options_as_dict(
+    options: dict[str, bool], system_sent: bool
+) -> None:
+    """Scan jobs and Run Scan pass ``preprocessor`` as a dict of its options."""
+    captured_prompts: list[list[ChatMessage]] = []
+
+    def capture(
+        input_msgs: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        captured_prompts.append(list(input_msgs))
+        return ModelOutput.from_content(
+            model="mockllm", content="Reason.\n\nANSWER: no", stop_reason="stop"
+        )
+
+    scan_fn = scanner_create(
+        "inspect_scout/llm_scanner",
+        {
+            "question": "Did the assistant refuse?",
+            "answer": "boolean",
+            "model": get_model("mockllm/model", custom_outputs=capture, memoize=False),
+            "preprocessor": options,
+        },
+    )
+    await scan_fn(
+        Transcript(
+            transcript_id="t",
+            messages=[
+                ChatMessageSystem(content="SYSTEM-PROMPT-TEXT"),
+                ChatMessageUser(content="Fix the tests."),
+                ChatMessageAssistant(content="Done."),
+            ],
+        )
+    )
+
+    [[prompt]] = captured_prompts
+    assert ("SYSTEM-PROMPT-TEXT" in prompt.text) is system_sent
+
+
+@pytest.mark.parametrize(
+    ("preprocessor", "error"),
+    [
+        ({"exclude_system": None}, r"must be booleans; invalid: \['exclude_system'\]"),
+        ({"transform": "x"}, r"Unknown preprocessor options \['transform'\]"),
+        ({"exclude_sytem": True}, r"Unknown preprocessor options \['exclude_sytem'\]"),
+        ("junk", r"must be a MessagesPreprocessor or a dict .* \(got str\)"),
+    ],
+)
+def test_invalid_preprocessor_options_fail_when_built(
+    preprocessor: object, error: str
+) -> None:
+    with pytest.raises(TypeError, match=error):
+        scanner_create(
+            "inspect_scout/llm_scanner",
+            {"question": "q?", "answer": "boolean", "preprocessor": preprocessor},
+        )
+
+
+# ---------------------------------------------------------------------------
+# recorded arguments
+# ---------------------------------------------------------------------------
+
+
+def test_recorded_args_follow_the_scan_function_only() -> None:
+    """Raw arguments survive a pass-through wrapper but not one that adds logic."""
+
+    @scanner(messages="all")
+    def passes_through() -> Scanner[Transcript]:
+        return llm_scanner(question="q?", answer="boolean", retry_refusals=True)
+
+    @scanner(messages="all")
+    def adds_logic() -> Scanner[Transcript]:
+        inner = llm_scanner(question="q?", answer="boolean")
+
+        @wraps(inner)
+        async def scan(transcript: Transcript) -> Result:
+            return Result(value=None)
+
+        return scan
+
+    args = llm_scanner_args(passes_through())
+    assert args is not None
+    assert args["retry_refusals"] is True
+    assert llm_scanner_args(adds_logic()) is None

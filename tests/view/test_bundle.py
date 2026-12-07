@@ -15,6 +15,7 @@ import pyarrow.ipc as pa_ipc
 import pytest
 import zstandard
 from inspect_ai._util.path import chdir
+from inspect_ai.model import GenerateConfig
 from inspect_scout import Result, Scanner, scan, scanner
 from inspect_scout._transcript.factory import transcripts_from
 from inspect_scout._transcript.types import Transcript
@@ -457,6 +458,9 @@ def recorded_scan(tmp_path_factory: pytest.TempPathFactory) -> Path:
             model="mockllm/model",
             model_base_url="https://scan-secret-proxy.example",
             model_args={"api_key": "sk-scan-secret"},
+            model_config=GenerateConfig(
+                extra_headers={"Authorization": "Bearer sk-genconfig-secret"}
+            ),
         )
     assert status.complete
     return Path(UPath(status.location).path)
@@ -687,11 +691,14 @@ async def test_bundle_view_leaves_out_model_credentials(
         "secret-proxy",
         "sk-scan-secret",
         "sk-param-secret",
+        "sk-genconfig-secret",
     ]:
         assert secret not in text
     config = json.loads((tmp_path / "out" / "api" / "config.json").read_text())
     assert config["filter"] == "task_set = 'x'"
     assert not (tmp_path / "out" / "api" / "project-config.json").exists()
+    # Registered scanners' defaults only feed Run Scan, which a bundle hides.
+    assert not (tmp_path / "out" / "api" / "scanners.json").exists()
 
 
 @pytest.mark.asyncio

@@ -28,7 +28,6 @@ from upath import UPath
 
 from .._display._display import display
 from ._api_v2_config import DataDirs, build_app_config, resolve_data_dirs
-from ._api_v2_scanners import build_scanners_response
 from ._api_v2_scans import encode_scan_row_json, strip_transcripts_data
 from ._api_v2_transcripts import project_filter_conditions
 from ._api_v2_types import AppConfig, ScanRow
@@ -179,7 +178,6 @@ async def _write_bundle(
         if config_json.get(key):
             config_json[key]["dir"] = paths.location(config_json[key]["dir"])
     _write_json(api_dir / "config.json", config_json)
-    _write_json(api_dir / "scanners.json", build_scanners_response())
 
     manifest: dict[str, Any] = {
         "format": BUNDLE_FORMAT,
@@ -931,7 +929,10 @@ async def _write_scan_item(
 
 
 def _without_model_settings(status: "ScanResultsDF") -> "ScanResultsDF":
-    """Keep only model names in the scan spec, its scanners and job args.
+    """Strip model settings from the scan spec before publishing it.
+
+    Keeps only model names in the spec, its scanners and job args, and drops
+    the spec's generate config.
 
     Model args, base URLs and generate config can hold credentials (API keys,
     auth headers), and a bundle is meant to be published.
@@ -954,6 +955,9 @@ def _without_model_settings(status: "ScanResultsDF") -> "ScanResultsDF":
     for scanner in spec.scanners.values():
         scanner.params = _model_names_only(scanner.params)
     spec.scan_args = _model_names_only(spec.scan_args)
+    # The scan-level generate config (extra headers and the like); the
+    # viewer doesn't show it.
+    spec.generate_config = None
     return status
 
 

@@ -864,13 +864,26 @@ async def _scan_async_inner(
                         except Exception as ex:
                             if fail_on_error:
                                 raise
-                            # record the error without the results: a retried
-                            # write fails again when the unwritable value is
-                            # transcript-level (e.g. metadata)
                             report = _error_report(transcript, scanner, ex)
                             assert report.error is not None
-                            await recorder.record_error(report.error)
                             results = [report]
+                            try:
+                                # an error row, so that the error outlasts a
+                                # resume that stops before the retry
+                                await recorder.record(
+                                    transcript, scanner, results, metrics
+                                )
+                            except Exception:
+                                # no row can be written when the cause is the
+                                # transcript's own fields (e.g. its metadata)
+                                # or the disk: record the error alone
+                                logger.warning(
+                                    "Unable to record an error row for transcript "
+                                    "%s; recording the error without one.",
+                                    transcript.transcript_id,
+                                    exc_info=True,
+                                )
+                                await recorder.record_error(report.error)
                         scan_display.results(transcript, scanner, results, metrics)
                         active_store.put_scanner_results(
                             scan.spec.scan_id, scanner, results
@@ -1129,7 +1142,10 @@ async def _single_item_iter(item: Any) -> AsyncIterator[Any]:
 def _info_placeholder_transcript(info: TranscriptInfo) -> Transcript:
     """An empty `Transcript` carrying only `info`'s metadata."""
     return Transcript.model_construct(
-        **info.model_dump(), messages=[], events=[], timelines=[]
+        **info.model_dump(include=set(TranscriptInfo.model_fields)),
+        messages=[],
+        events=[],
+        timelines=[],
     )
 
 
@@ -1515,10 +1531,7 @@ def _error_report(
     return ResultReport(
         input_type="transcript",
         input_ids=[info.transcript_id],
-        # `_info_placeholder_transcript` can't take a full `Transcript`
-        input=info
-        if isinstance(info, Transcript)
-        else _info_placeholder_transcript(info),
+        input=_info_placeholder_transcript(info),
         result=None,
         validation=None,
         error=Error(

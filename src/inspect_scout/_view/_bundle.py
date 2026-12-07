@@ -99,7 +99,15 @@ async def bundle_view(
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     claimed = _claim_output_dir(output_dir)
     staging = output_dir.with_name(f".{output_dir.name}.partial-{uuid4().hex[:8]}")
-    staging.mkdir()
+    try:
+        staging.mkdir()
+    except OSError as ex:
+        if claimed:
+            output_dir.rmdir()
+        raise BundleOutputError(
+            f"Can't build next to {output_dir}: {ex} (the bundle is built in "
+            "the same directory and moved into place)"
+        ) from ex
     try:
         manifest = await _write_bundle(
             config,
@@ -117,7 +125,12 @@ async def bundle_view(
             )
         if not claimed:
             _check_output_dir(output_dir, force, sources, bundle_names)
-        _swap_in(staging, output_dir)
+        try:
+            _swap_in(staging, output_dir, expect_empty=claimed)
+        except OSError as ex:
+            raise BundleOutputError(
+                f"Can't move the bundle into {output_dir}: {ex}"
+            ) from ex
     except BaseException:
         if claimed and output_dir.is_dir() and not any(output_dir.iterdir()):
             output_dir.rmdir()
@@ -274,10 +287,20 @@ def _claim_output_dir(output_dir: PathlibPath) -> bool:
     return True
 
 
-def _swap_in(staging: PathlibPath, output_dir: PathlibPath) -> None:
-    """Replace ``output_dir`` with ``staging``, keeping it if the move fails."""
+def _swap_in(staging: PathlibPath, output_dir: PathlibPath, expect_empty: bool) -> None:
+    """Replace ``output_dir`` with ``staging``, keeping it if the move fails.
+
+    With ``expect_empty``, ``output_dir`` is put back untouched if anything
+    was written to it.
+    """
     previous = output_dir.with_name(f".{output_dir.name}.old-{uuid4().hex[:8]}")
     output_dir.rename(previous)
+    if expect_empty and any(previous.iterdir()):
+        previous.rename(output_dir)
+        raise BundleOutputError(
+            f"Refusing to replace {output_dir}: it is not empty (another "
+            "process wrote to it during the build)"
+        )
     try:
         staging.rename(output_dir)
     except BaseException:
@@ -347,7 +370,7 @@ class _PathRewriter:
 
     def location(self, value: str) -> str:
         """Rewrite a value that is a location in its entirety."""
-        scheme = "file://" if value.startswith("file://") else ""
+        scheme = next((s for s in ("file://", "local://") if value.startswith(s)), "")
         path = unquote(value[len(scheme) :]) if scheme else value
         if not path.startswith("/"):
             return value
@@ -379,7 +402,17 @@ class _PathRewriter:
         """A scan status published at ``location``."""
         status = {**status, "location": location}
         spec = dict(status.get("spec") or {})
+        if isinstance(spec.get("scan_file"), str):
+            spec["scan_file"] = self.location(spec["scan_file"])
         transcripts = spec.get("transcripts")
+        if isinstance(transcripts, dict) and isinstance(
+            transcripts.get("location"), str
+        ):
+            transcripts = {
+                **transcripts,
+                "location": self.location(transcripts["location"]),
+            }
+            spec["transcripts"] = transcripts
         if isinstance(transcripts, dict) and isinstance(
             transcripts.get("transcript_ids"), dict
         ):
@@ -454,10 +487,13 @@ class _PathRewriter:
         if not isinstance(log, str) or self.location(log) == log:
             return value
         for ascii_only in (True, False):
-            value = value.replace(
-                json.dumps(log, ensure_ascii=ascii_only),
-                json.dumps(self.location(log), ensure_ascii=ascii_only),
+            pair = re.compile(
+                r'("log"\s*:\s*)' + re.escape(json.dumps(log, ensure_ascii=ascii_only))
             )
+            match = pair.search(value)
+            if match:
+                replacement = json.dumps(self.location(log), ensure_ascii=ascii_only)
+                value = value[: match.end(1)] + replacement + value[match.end() :]
         return value
 
 
@@ -781,7 +817,7 @@ async def _bundle_scans(
 
     # Each scan is published at the path the viewer derives its item key
     # from: scans.dir plus the scan's path relative to it.
-    published_base = paths.location(str(scans_base))
+    published_base = paths.location(str(scans_base)).rstrip("/")
     catalog_rows: list[dict[str, Any]] = []
     for row in rows:
         scan_rel = UPath(row.location).relative_to(scans_base).as_posix()
@@ -793,7 +829,10 @@ async def _bundle_scans(
             max_details=max_details,
             paths=paths,
         )
-        catalog_rows.append({**_scan_catalog_row(row), "location": published})
+        catalog_row = {**_scan_catalog_row(row), "location": published}
+        if isinstance(catalog_row.get("scan_file"), str):
+            catalog_row["scan_file"] = paths.location(catalog_row["scan_file"])
+        catalog_rows.append(catalog_row)
 
     return _write_catalog(
         catalog_rows,

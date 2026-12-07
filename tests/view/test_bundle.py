@@ -342,7 +342,7 @@ class TestForce:
             return real_rename(self, target)
 
         monkeypatch.setattr(Path, "rename", failing_rename)
-        with pytest.raises(OSError, match="cross-device"):
+        with pytest.raises(BundleOutputError, match="cross-device"):
             await self._bundle(project, output, force=True)
 
         assert (output / "api" / "manifest.json").read_text() == manifest
@@ -854,6 +854,11 @@ async def test_bundle_view_leaves_out_build_machine_paths(
     project = _scan_project(tmp_path / "my proj", recorded_scan)
     shutil.rmtree(project / "transcripts")
     shutil.copytree(LOGS_DIR, project / "transcripts")
+    _write_job_scan(
+        project / "scans" / "jobs",
+        scan_file=str(tmp_path / "elsewhere" / "job.py"),
+        transcripts_location=str(tmp_path / "elsewhere" / "db"),
+    )
 
     with chdir(str(project)):
         await bundle_view(config=ViewConfig(), output_dir=tmp_path / "out")
@@ -892,10 +897,30 @@ async def test_bundle_view_leaves_out_build_machine_paths(
     rows = json.loads(_decompress(api / scans["shards"][0]["path"]))
     base = config["scans"]["dir"].removeprefix("file://") + "/"
     items = {p.name for p in (api / "scans" / "items").iterdir()}
-    assert len(rows) == 2
+    assert len(rows) == 3
     for row in rows:
         assert row["location"].startswith(base)
         assert _key(row["location"][len(base) :]) in items
+
+
+def _write_job_scan(scans: Path, scan_file: str, transcripts_location: str) -> None:
+    """A scan run from a job file against a transcript database."""
+    from inspect_scout._recorder.summary import Summary
+    from inspect_scout._scanspec import ScannerSpec, ScanSpec, ScanTranscripts
+
+    spec = ScanSpec(
+        scan_id="job-scan",
+        scan_name="job",
+        scan_file=scan_file,
+        transcripts=ScanTranscripts(type="database", location=transcripts_location),
+        scanners={"refusal": ScannerSpec(name="refusal")},
+    )
+    scan_dir = scans / f"scan_id={spec.scan_id}"
+    scan_dir.mkdir(parents=True)
+    (scan_dir / "_scan.json").write_text(spec.model_dump_json())
+    summary = Summary(scanners=["refusal"])
+    summary.complete = True
+    (scan_dir / "_summary.json").write_text(summary.model_dump_json())
 
 
 class TestPathRewriter:
@@ -928,6 +953,7 @@ class TestPathRewriter:
             ("/elsewhere/logs/a.eval", "/external/a.eval"),
             ("file:///elsewhere/logs/a.eval", "file:///external/a.eval"),
             ("s3://bucket{h}/proj/a.eval", "s3://bucket{h}/proj/a.eval"),
+            ("local://{h}/proj/scans/x", "local:///scans/x"),
             ("scanners/rubric.py", "scanners/rubric.py"),
         ],
     )
@@ -972,3 +998,21 @@ class TestPathRewriter:
             "source_uri": "/transcripts/a.eval",
             "messages": [{"content": f"{home}/proj"}],
         }
+
+
+def test_dataframe_metadata_rewrites_only_the_log(tmp_path: Path) -> None:
+    from inspect_scout._view._bundle import _PathRewriter
+
+    project = tmp_path / "proj"
+    log = f"{project}/transcripts/a.eval"
+    metadata = json.dumps({"log": log, "copy": log}, separators=(",", ":"))
+    batch = pa.RecordBatch.from_pydict({"transcript_metadata": [metadata, None]})
+
+    rewritten = _PathRewriter([(project, "/project")]).batch(batch)
+
+    assert rewritten.column("transcript_metadata").to_pylist() == [
+        json.dumps(
+            {"log": "/project/transcripts/a.eval", "copy": log}, separators=(",", ":")
+        ),
+        None,
+    ]

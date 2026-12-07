@@ -1,6 +1,6 @@
 # Static bundle conformance fixture
 
-`fixture/` holds, for each transcript engine, a bundle's catalogs and what the live `scout view` API returns for a matrix of listing and distinct requests against them. The viewer's static API in ts-mono (`apps/scout/src/api/static-http`) is tested against a copy of it and must return the same results, so the two can't drift apart unnoticed.
+`fixture/` holds, for each transcript engine, a bundle's catalogs and what the live `scout view` API returns for a matrix of listing and distinct requests against them. The viewer's static API in ts-mono (`apps/scout/src/api/static-http`) is tested against a copy of it and must return the same results. After regenerating here, copy the fixture to ts-mono; nothing checks the two copies match.
 
 - `eval-logs/`: the eval logs in `tests/recorder/logs` (SQLite transcript index) and a dozen hand-made scans (the scan store, also SQLite).
 - `parquet/`: a parquet transcript database (DuckDB) of 60 transcripts with edge-case values: mixed-type scores, unicode, objects, nulls, and dates with different offsets.

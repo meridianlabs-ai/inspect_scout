@@ -244,12 +244,15 @@ def _build_transcripts_cursor(
 ) -> dict[str, Any]:
     """Build cursor from transcript using sort columns.
 
-    Columns that aren't TranscriptInfo fields are metadata keys.
+    Columns that aren't fields of the transcript's class are metadata keys,
+    read raw: `LazyJSONDict.get()` would parse JSON values (which the DB
+    compares as strings) and cache the parsed value into the response row.
     """
+    fields = type(transcript).model_fields
     return {
         ob.column: getattr(transcript, ob.column)
-        if ob.column in TranscriptInfo.model_fields
-        else transcript.metadata.get(ob.column)
+        if ob.column in fields
+        else dict.get(transcript.metadata, ob.column)
         for ob in order_columns
     }
 

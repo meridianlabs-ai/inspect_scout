@@ -175,9 +175,11 @@ def test_backward_paging_with_cursor_returns_rows_just_before_it(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sort", ["ASC", "DESC"])
-async def test_transcripts_paging_by_metadata_column(
-    tmp_path: Path, sort: SortDir
+@pytest.mark.parametrize("column", ["difficulty", "tags", "filename"])
+async def test_transcripts_paging_by_column_outside_transcript_info(
+    tmp_path: Path, sort: SortDir, column: str
 ) -> None:
+    """Metadata keys (scalar or JSON) and parquet's `filename` column."""
     async with transcripts_db(str(tmp_path)) as db:
         await db.insert(
             [
@@ -186,7 +188,10 @@ async def test_transcripts_paging_by_metadata_column(
                     source_type="test",
                     source_id=f"src-{i}",
                     source_uri=f"test://uri/{i}",
-                    metadata={"difficulty": difficulty},
+                    metadata={
+                        "difficulty": difficulty,
+                        "tags": None if difficulty is None else [difficulty],
+                    },
                     messages=[ChatMessageUser(content="Q")],
                     events=[],
                 )
@@ -195,8 +200,22 @@ async def test_transcripts_paging_by_metadata_column(
         )
     client = TestClient(v2_api_app())
     url = f"/transcripts/{_b64(str(tmp_path))}"
-    body: dict[str, Any] = {"order_by": [{"column": "difficulty", "direction": sort}]}
+    body: dict[str, Any] = {
+        "order_by": [
+            {"column": column, "direction": sort},
+            {"column": "transcript_id", "direction": "ASC"},
+        ]
+    }
 
     expected = _unpaged(client, url, "transcript_id", body)
     assert len(expected) == 4
     assert _walk(client, url, "transcript_id", body, "forward", 1) == expected
+
+    # Building the cursor from the last row must not change how that row reads.
+    page = client.post(
+        url,
+        json=body
+        | {"pagination": {"limit": 4, "cursor": None, "direction": "forward"}},
+    ).json()
+    assert page["next_cursor"] is not None
+    assert page["items"] == client.post(url, json=body).json()["items"]

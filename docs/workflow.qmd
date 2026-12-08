@@ -354,7 +354,7 @@ Use `-M` or `--model-config` for the model arguments of the scan's model, `--ext
 
 -   A value typed on a command line is visible in the process list and in shell history. For model arguments, `--model-config` reads the values from a file instead. For request headers and model roles, use `scan_resume()`.
 
--   `-M` and `--model-role` read values as YAML, so `auth_token=0123456` is sent as a number, `yes` as true, and `abc,def` as a list or cut at the comma. Put such a value in quotes inside the YAML (`'auth_token="0123456"'`), or use `--model-config`.
+-   For `-M`, quote numeric or boolean-looking strings inside YAML (for example `-M 'auth_token="0123456"'`). Quotes do not preserve commas in `-M`; pass comma-containing model arguments through `--model-config` or `scan_resume(model_args=...)`. In a `--model-role` mapping, quote numeric or boolean-looking string values, and values that contain a comma: unquoted, a model argument is cut at the comma.
 
 -   The check is made before the resume starts, for every model of the scan. A resume is refused even when the remaining work would not call the model whose credential is missing, and any value passes the check.
 

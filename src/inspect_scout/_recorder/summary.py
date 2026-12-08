@@ -173,7 +173,12 @@ class Summary(BaseModel):
             existing_entries = (
                 tot_results.validation.entries if tot_results.validation else []
             )
-            all_entries = existing_entries + new_entries
+            # A resumed scan re-runs a transcript that had an error and
+            # re-reports its cases; as with the buffer's results, a case's
+            # later entry replaces its earlier one rather than counting twice.
+            new_ids = {_entry_key(e.id) for e in new_entries}
+            kept = [e for e in existing_entries if _entry_key(e.id) not in new_ids]
+            all_entries = kept + new_entries
             tot_results.validation = ValidationResults.from_entries(all_entries)
 
     def _report_metrics(
@@ -187,3 +192,7 @@ class Summary(BaseModel):
 
     def __getitem__(self, scanner: str) -> ScannerSummary:
         return self.scanners[scanner]
+
+
+def _entry_key(entry_id: str | list[str]) -> str | tuple[str, ...]:
+    return entry_id if isinstance(entry_id, str) else tuple(entry_id)

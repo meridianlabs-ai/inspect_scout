@@ -111,7 +111,8 @@ class ResultValidation(BaseModel):
     """The scan raised before this case could be validated.
 
     `valid` is then not a verdict: the case is counted in
-    `ValidationMetrics.errored` and left out of the confusion matrix.
+    `ValidationMetrics.errored` (once per key for a dict target) and left out
+    of the confusion matrix.
     """
 
 

@@ -332,6 +332,24 @@ class TestComputeValidationMetrics:
         assert metrics.errored == 3
         assert metrics.total == 2
 
+    def test_all_errored_dict_targets_count_per_key(self) -> None:
+        """With no scored case, errored labels cases still count once per key."""
+        validations = [
+            ValidationEntry(
+                id="t1", target={"a": True, "b": False}, valid=False, errored=True
+            ),
+            ValidationEntry(id="t2", target={"a": True}, valid=False, errored=True),
+        ]
+        result = compute_validation_metrics(validations)
+        assert result is not None
+        metrics, per_key = result
+        assert per_key is not None
+        assert per_key["a"].errored == 2
+        assert per_key["b"].errored == 1
+        # same unit as a run where another case scored: keys, not cases
+        assert metrics.errored == 3
+        assert metrics.total == 0
+
 
 class TestSummaryResultsetCounting:
     """Tests that _report counts only positive resultset items."""
@@ -615,3 +633,53 @@ class TestSummaryErroredValidation:
         assert scanner.validation.metrics.errored == 1
         assert scanner.validation.metrics.tp == 1
         assert scanner.validation.metrics.total == 1
+
+    @pytest.mark.parametrize(
+        ("first_errored", "then_errored"),
+        [(True, False), (False, True), (False, False)],
+        ids=["errored-then-scored", "scored-then-errored", "scored-twice"],
+    )
+    def test_later_entry_replaces_earlier_entry(
+        self, first_errored: bool, then_errored: bool
+    ) -> None:
+        """A case reported again (scan_resume re-runs its transcript) counts once."""
+
+        def report(input_id: str, errored: bool) -> ResultReport:
+            return ResultReport(
+                input_type="transcript",
+                input_ids=[input_id],
+                input=Transcript(transcript_id=input_id),
+                result=None if errored else Result(value=True),
+                validation=ResultValidation(
+                    target=True, valid=not errored, errored=errored
+                ),
+                error=None,
+                events=[],
+                model_usage={},
+            )
+
+        summary = Summary(scanners=["scanner"])
+        summary._report(
+            Transcript(transcript_id="t1"), "scanner", [report("t1", False)], None
+        )
+        summary._report(
+            Transcript(transcript_id="t2"),
+            "scanner",
+            [report("t2", first_errored)],
+            None,
+        )
+        summary._report(
+            Transcript(transcript_id="t2"),
+            "scanner",
+            [report("t2", then_errored)],
+            None,
+        )
+        validation = summary.scanners["scanner"].validation
+        assert validation is not None
+        assert [(e.id, e.errored) for e in validation.entries] == [
+            ("t1", False),
+            ("t2", then_errored),
+        ]
+        assert validation.metrics is not None
+        assert validation.metrics.errored == int(then_errored)
+        assert validation.metrics.total == 2 - int(then_errored)

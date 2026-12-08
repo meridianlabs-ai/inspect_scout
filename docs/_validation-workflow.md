@@ -140,7 +140,7 @@ Validation results are reported using four standard classification metrics:
 
 : {tbl-colwidths="[20,80]"}
 
-A validation case whose scan raised (a judge error, or a refusal once retries are exhausted) is not scored. It is reported as `errored` alongside the metrics and left out of all four of them and of `total`, so a scanner that fails on some of the labelled cases does not report its accuracy over only the cases it answered. The scan summary shows the count next to the accuracy (for example `0.80 (2 errored)`), and the case's row keeps its `validation_target` with no `validation_result`.
+A validation case whose scan raised (a judge error, or a refusal once retries are exhausted) is not scored. It is left out of all four metrics and of `total`, which are computed over the scored cases only, and reported beside them as `errored`: the number of validations they leave out, one per case, or one per label for label targets, like the other counts. The scan summary shows the count next to the accuracy (for example `0.80 (2 errored)`), and the case's row keeps its `validation_target` with no `validation_result`.
 
 In practice, there's often a tradeoff between precision and recall. A conservative scanner may have high precision but miss cases (low recall), while an aggressive scanner catches more cases (high recall) but with more false positives (lower precision). The right balance depends on your use case. Here are some resources that cover this in more depth:
 

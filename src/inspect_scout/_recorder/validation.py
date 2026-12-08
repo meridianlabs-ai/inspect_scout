@@ -24,7 +24,8 @@ class ValidationEntry(BaseModel):
     """The scan raised before this case could be validated.
 
     `valid` is then not a verdict: the entry is counted in
-    `ValidationMetrics.errored` and left out of the confusion matrix.
+    `ValidationMetrics.errored` (once per key for a dict target) and left out
+    of the confusion matrix.
     """
 
     @model_validator(mode="before")
@@ -55,8 +56,10 @@ class ValidationMetrics(BaseModel):
     """Target truthy, validation failed."""
 
     errored: int = 0
-    """Cases whose scan raised (a refusal included) before they were validated.
+    """Validations lost because the scan raised (a refusal included) first.
 
+    Counted in the same unit as TP/FP/TN/FN: one per case, or for dict (label)
+    targets one per key of the case's target, so a per-key total sums keys.
     Not in the confusion matrix, the ratios below, or `total`.
     """
 
@@ -174,8 +177,12 @@ def compute_validation_metrics(
     scored = [e for e in with_targets if not e.errored]
     errored = [e for e in with_targets if e.errored]
 
-    # Check if any entry has dict-based valid
-    has_dict_entries = any(isinstance(e.valid, dict) for e in with_targets)
+    # Per-key mode when any scored entry has dict-based valid. An errored entry
+    # has no verdict, so its dict target decides instead (validation of a dict
+    # target is per key), which keeps an all-errored label run per key too.
+    has_dict_entries = any(isinstance(e.valid, dict) for e in scored) or any(
+        isinstance(e.target, dict) for e in errored
+    )
 
     if has_dict_entries:
         # Per-key metrics

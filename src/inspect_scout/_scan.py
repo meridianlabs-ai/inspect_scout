@@ -1378,11 +1378,7 @@ async def _scan_item(
         # A labelled case whose scan raised is still a validation
         # case: record it as errored so the metrics count it instead
         # of scoring only the cases that happened to succeed.
-        if (
-            validation
-            and job.scanner_name in validation
-            and type_and_ids is not None
-        ):
+        if validation and job.scanner_name in validation and type_and_ids is not None:
             validation_result = _errored_validation(
                 validation[job.scanner_name], type_and_ids[1]
             )

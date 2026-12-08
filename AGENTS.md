@@ -32,6 +32,10 @@ Devin, and similar) preparing contributions. Human contributors: see
    does it fix a demonstrated problem, with evidence (a reproduction or a
    failing test)? If the need is speculative or the fix unverified, do not
    proceed. File an issue with your evidence instead.
+6. **Tests run.** Before opening any PR, run the tests that cover your
+   change, including any opt-in suites (slow, API-key, Docker) that cover it.
+   The PR description must state that you ran them, name them, and give their
+   results. A PR without that statement is not ready for review.
 <!-- END shared text from meridianlabs-ai/actions policy/AGENTS.md -->
 
 ## Repository Structure

@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import anyio
 import pyarrow.ipc as pa_ipc
@@ -435,7 +435,7 @@ def create_scans_router(
 
 def _build_scans_cursor(
     row: ScanRow,
-    order_columns: list[OrderBy],
+    order_columns: Sequence[OrderBy],
 ) -> dict[str, Any]:
     """Build cursor from ScanRow using sort columns."""
     cursor: dict[str, Any] = {}

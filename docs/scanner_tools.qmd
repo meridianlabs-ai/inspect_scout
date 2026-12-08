@@ -425,6 +425,7 @@ Because context-window segmentation can produce multiple results from a single s
 | Reducer | Behaviour |
 |-------------|----------------|
 | `ResultReducer.any` | Boolean OR---`True` if any result is `True`. |
+| `ResultReducer.all` | Boolean AND---`True` if every result with a boolean value is `True` (`False` if there are none). |
 | `ResultReducer.mean` | Arithmetic mean of numeric values (no value if there are none). |
 | `ResultReducer.median` | Median of numeric values (no value if there are none). |
 | `ResultReducer.mode` | Most common value, of any type. Results with no value do not count; ties go to the first. |

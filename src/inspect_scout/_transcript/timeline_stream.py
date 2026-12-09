@@ -174,21 +174,31 @@ def _stub_model_event(event: ModelEvent, interner: _PromptInterner) -> ModelEven
 def _stub_output_message(message: ChatMessageAssistant) -> ChatMessageAssistant:
     """Return `message` reduced to the tool use the classifier reads.
 
-    Keeps `tool_calls` (arguments emptied) and, of its content, the
+    Keeps `tool_calls` (arguments, parse error and view emptied) and, of its content, the
     provider-side tool uses (`ContentToolUse`: web search, code execution,
-    remote MCP) with their arguments, result, context and error emptied. A
+    remote MCP) with their arguments, result, context, error and provider-internal
+    payload (`internal`, where Gemini keeps the original parts) emptied. A
     model call that used a tool is classified differently from one that used
     none, wherever in its output the tool use is recorded.
     """
     tool_calls = (
-        [dataclasses.replace(call, arguments={}) for call in message.tool_calls]
+        [
+            dataclasses.replace(call, arguments={}, parse_error=None, view=None)
+            for call in message.tool_calls
+        ]
         if message.tool_calls
         else message.tool_calls
     )
     tool_uses: list[Content] = (
         [
             part.model_copy(
-                update={"arguments": "", "result": "", "context": None, "error": None}
+                update={
+                    "arguments": "",
+                    "result": "",
+                    "context": None,
+                    "error": None,
+                    "internal": None,
+                }
             )
             for part in message.content
             if isinstance(part, ContentToolUse)
@@ -197,7 +207,7 @@ def _stub_output_message(message: ChatMessageAssistant) -> ChatMessageAssistant:
         else []
     )
     return message.model_copy(
-        update={"content": tool_uses or "", "tool_calls": tool_calls}
+        update={"content": tool_uses or "", "tool_calls": tool_calls, "metadata": None}
     )
 
 

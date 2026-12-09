@@ -369,7 +369,7 @@ def _tool_use(event: ModelEvent) -> list[tuple[int, int]]:
 def _acting_output(acts: str) -> list[Any]:
     """Output messages that record tool use outside the first choice's tool calls."""
     from inspect_ai.model import ChatMessageAssistant, ContentText, ContentToolUse
-    from inspect_ai.tool import ToolCall
+    from inspect_ai.tool import ToolCall, ToolCallContent
 
     searched = ChatMessageAssistant(
         content=[
@@ -380,12 +380,24 @@ def _acting_output(acts: str) -> list[Any]:
                 name="web_search",
                 arguments="a" * 5000,
                 result="r" * 5000,
+                context="k" * 5000,
+                error="e" * 5000,
+                internal={"gemini_parts": [{"text": "g" * 5000}]},
             ),
         ]
     )
     called = ChatMessageAssistant(
         content="c" * 5000,
-        tool_calls=[ToolCall(id="c1", function="bash", arguments={"cmd": "x" * 5000})],
+        tool_calls=[
+            ToolCall(
+                id="c1",
+                function="bash",
+                arguments={"cmd": "x" * 5000},
+                parse_error="q" * 5000,
+                view=ToolCallContent(format="text", content="v" * 5000),
+            )
+        ],
+        metadata={"note": "m" * 5000},
     )
     plain = ChatMessageAssistant(content="p" * 5000)
     return {
@@ -414,7 +426,7 @@ def test_stub_preserves_tool_use_in_content_and_later_choices(acts: str) -> None
     assert any(calls or uses for calls, uses in _tool_use(stub))
     # bulk stripped: text, arguments and results must not survive stubbing
     dumped = stub.model_dump_json()
-    for letter in "sarcxp":
+    for letter in "sarcxpkegqvm":
         assert letter * 1000 not in dumped
     acts_classifier = getattr(_timeline, "_acts", None)
     if acts_classifier is not None:

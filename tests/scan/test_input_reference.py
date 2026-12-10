@@ -433,3 +433,27 @@ async def test_resolve_raises_when_transcript_is_not_in_source() -> None:
                 "input_content": None,
             }
         )
+
+
+@pytest.mark.asyncio
+async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
+    """NULL filters mean full content; a row without the column is refused.
+
+    Reading a missing column as NULL would return more than the scanner read
+    whenever a query left the column out.
+    """
+    from inspect_scout import resolve_input_reference
+
+    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    async with transcripts_from(logs_dir).reader() as reader:
+        info = [i async for i in reader.index()][0]
+    row = {
+        "input_storage": "reference",
+        "transcript_source_uri": str(logs_dir),
+        "transcript_id": info.transcript_id,
+    }
+    with pytest.raises(ValueError, match="no input_content column"):
+        await resolve_input_reference(row)
+
+    resolved = await resolve_input_reference({**row, "input_content": None})
+    assert resolved.messages and resolved.events

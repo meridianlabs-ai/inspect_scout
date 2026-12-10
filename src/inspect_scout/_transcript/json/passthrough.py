@@ -55,6 +55,12 @@ def pooled_passthrough(
     value is read back whole, because a parquet cell is a single value --
     that read is the floor this cannot go below.
 
+    Identifiers a log omits (`ChatMessage.id`, `Event.uuid`) stay unset in
+    these columns, as they do on the materialized path -- every log inspect_ai
+    writes carries them, but on a legacy log that omits them a scanner's
+    reference to such a message or event carries a fallback id (`_message_id`,
+    `_event_id`) that these columns do not.
+
     One disclosed gap against the materialized path: the emitted pool is
     pruned around top-level refs only (see `_referenced_positions`).
 

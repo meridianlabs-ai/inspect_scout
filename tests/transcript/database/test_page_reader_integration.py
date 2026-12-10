@@ -15,6 +15,7 @@ from inspect_ai.event import Timeline, TimelineSpan
 from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_scout._transcript.database.parquet import ParquetTranscriptsDB, page_reader
 from inspect_scout._transcript.database.parquet.page_reader import (
+    CellLocation,
     ParquetContentReader,
 )
 from inspect_scout._transcript.types import (
@@ -322,20 +323,30 @@ async def test_read_matches_duckdb(
 async def test_read_uses_page_reader(
     db: ParquetTranscriptsDB, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calls: list[str] = []
-    original = ParquetContentReader
+    """read() and the stream take their cells from the reader.
 
-    def counting(path: str, **kwargs: Any) -> ParquetContentReader:
-        calls.append(path)
-        return original(path, **kwargs)
+    assert_no_fallback only sees a fallback that is logged; a read path that
+    stopped asking the reader for cells would get past it.
+    """
+    streamed: list[str] = []
+    original = ParquetContentReader.stream_cell
 
-    monkeypatch.setattr(transcripts_module, "ParquetContentReader", counting)
+    def counting(
+        self: ParquetContentReader, location: CellLocation, column: str
+    ) -> Iterator[bytes] | None:
+        streamed.append(column)
+        return original(self, location, column)
+
+    monkeypatch.setattr(ParquetContentReader, "stream_cell", counting)
     infos = [info async for info in db.select()]
     # select() has no ordering guarantee across the store's files, and the
     # rb-* rows deliberately don't parse as full transcripts
     info = next(i for i in infos if i.transcript_id == "t-000")
     await db.read(info, TranscriptContent(messages="all", events="all"))
-    assert calls, "read() did not construct a ParquetContentReader"
+    assert streamed, "read() did not take its content from the page reader"
+    streamed.clear()
+    await collect_messages_events(db, info)
+    assert streamed, "the stream did not take its content from the page reader"
 
 
 @pytest.mark.asyncio

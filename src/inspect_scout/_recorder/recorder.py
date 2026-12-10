@@ -62,8 +62,11 @@ class Status:
     interrupted: Annotated[bool, Field(exclude=True)] = field(
         default=False, kw_only=True
     )
-    """Did the scan stop on an error or cancellation before finishing. Only set on the
-    status a scan call returns; not saved with the scan or in API responses."""
+    """Did the scan stop early on an exception or cancellation. Includes a scan that
+    could not start scanning (e.g. no transcripts to scan) and a failure after all
+    results were saved; the saved scan is then incomplete too, and a resume completes
+    it. Only set on the status a scan call returns; not saved with the scan or in API
+    responses."""
 
 
 @dataclass

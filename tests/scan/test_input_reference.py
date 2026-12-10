@@ -128,4 +128,4 @@ def test_oversized_transcript_records_reference_and_scan_completes(
         assert value == "true"  # scanner's real result preserved
         assert input_cell is None  # nothing inline
         assert storage == "reference"
-        assert content is not None and "messages" in content
+        assert content == TranscriptContent(messages="all", events="all").to_json()

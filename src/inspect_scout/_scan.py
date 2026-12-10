@@ -1436,8 +1436,9 @@ async def _scan_item(
             refusal=isinstance(ex, RefusalError),
         )
 
-    # Materialize a streamed handle for the record. Results must be
-    # self-contained (readable without the original logs), and a
+    # Materialize a streamed handle for the record. Results are
+    # self-contained (readable without the original logs) except where
+    # the handlers below degrade a row to a reference, and a
     # parquet cell is an atomic value, so the transcript has to exist
     # in full at write time. Doing it here -- after the scan, success
     # or error -- keeps it out of memory for the scan itself.

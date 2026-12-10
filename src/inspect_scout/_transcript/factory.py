@@ -95,7 +95,8 @@ def _location_type(location: str | PathLike[str]) -> Literal["eval_log", "databa
 
     # A path to a single .eval file is itself an eval log, and so is a single
     # .json file (a transcript database is a directory). Check the suffix
-    # first to avoid filesystem probing for remote URIs.
+    # first to avoid filesystem probing for remote URIs. The path is not
+    # looked at, so a directory named `*.eval` or `*.json` is taken for one.
     if location_path.suffix in (".eval", ".json"):
         return TRANSCRIPT_SOURCE_EVAL_LOG
 

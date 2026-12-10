@@ -551,6 +551,35 @@ async def test_resolve_reads_only_null_input_content_as_full_content(
         assert resolved.messages and resolved.events
 
 
+def test_resolve_reads_null_input_content_with_stored_timelines(
+    tmp_path: Path,
+) -> None:
+    """NULL filters mean full content, a log's stored timelines included."""
+    from inspect_scout import resolve_input_reference
+
+    examples = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    source = sorted(examples.glob("*.eval"))[0]
+    log = read_eval_log(str(source))
+    assert log.samples
+    log.samples = log.samples[:1]
+    stored = timeline_build(log.samples[0].events)
+    stored.name = "stored"  # a timeline the reader builds itself has another name
+    log.samples[0].timelines = [stored]
+    log_path = tmp_path / source.name
+    write_eval_log(log, str(log_path))
+
+    resolved = resolve_input_reference(
+        {
+            "input_storage": "reference",
+            "transcript_source_uri": str(log_path),
+            "transcript_id": log.samples[0].uuid,
+            "input_content": None,
+        }
+    )
+    assert resolved.messages and resolved.events
+    assert [timeline.name for timeline in resolved.timelines] == ["stored"]
+
+
 def test_reference_resolves_to_the_metadata_the_scanner_received(
     tmp_path: Path,
 ) -> None:

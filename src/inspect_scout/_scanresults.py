@@ -131,7 +131,7 @@ async def resolve_input_reference_async(
         content = TranscriptContent.from_json(content_json)
     elif pd.api.types.is_scalar(content_json) and pd.isna(content_json):
         # NULL, which a DataFrame row surfaces as NA or NaN.
-        content = TranscriptContent(messages="all", events="all", timeline=None)
+        content = TranscriptContent(messages="all", events="all", timeline="all")
     else:
         # Not NULL either: full content would be more than the scanner read.
         raise ValueError(

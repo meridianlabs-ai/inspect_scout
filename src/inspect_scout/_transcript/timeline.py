@@ -188,7 +188,7 @@ async def timeline_messages(
     include_utility: bool = False,
     prompt_reserve: int | float = 0.2,
     events: EventsSpec | None = None,
-    include_scorers: bool = False,
+    include_scorers: bool = True,
 ) -> AsyncIterator[TimelineMessages]:
     """Yield pre-rendered message segments from timeline spans.
 
@@ -240,10 +240,13 @@ async def timeline_messages(
         events: Non-message event types to interleave into each span's
             thread as ``[E#]`` entries (``"all"`` or a list). ``None``
             (default) disables interleaving.
-        include_scorers: When ``False`` (default), grader ``ModelEvent``s
-            under scorers spans are suppressed (their ``ScoreEvent``s
-            still render). When ``True``, the grader's own message
-            thread renders once, in the scorers span's segment.
+        include_scorers: When ``True`` (default), a scorers span is
+            walked like any other: the grader's own message thread
+            renders once, in that span's segment. When ``False``, grader
+            ``ModelEvent``s under scorers spans are suppressed (their
+            ``ScoreEvent``s still render). ``transcript_messages()``
+            passes its own ``include_scorers``, which defaults to
+            ``False``.
 
     Yields:
         TimelineMessages for each segment. Empty spans are skipped.

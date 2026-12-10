@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Mapping, Sequence
 from logging import getLogger
 from typing import Any, Literal
 
@@ -25,6 +25,7 @@ from ._transcript.json.reducer import (
     ATTACHMENT_REF_LEN,
 )
 from ._transcript.types import Transcript, TranscriptContent
+from ._transcript.util import filter_transcript
 from ._validation.validate import is_positive_value
 
 logger = getLogger(__name__)
@@ -39,6 +40,8 @@ async def resolve_input_reference(
     by `transcript_id` (the sample uuid) and applying the content filters in
     `input_content`. A NULL `input_content` resolves to full content; filters
     that are all `null` resolve to an empty transcript, as the scan saw it.
+    For a scanner whose custom loader yields transcripts of its own, this is
+    the source transcript, not the item the loader yielded.
 
     Args:
         row: A result row (any mapping of column name to value).
@@ -73,9 +76,18 @@ async def resolve_input_reference(
         else TranscriptContent(messages="all", events="all", timeline=None)
     )
     async with transcripts_from(str(source_uri)).reader() as reader:
-        async for info in reader.index():
-            if info.transcript_id == transcript_id:
-                return await reader.read(info, content)
+        index = reader.index()
+        try:
+            async for info in index:
+                if info.transcript_id == transcript_id:
+                    # A read can return more than `content` asks for (an eval
+                    # log's stored timelines); the scan filtered that out.
+                    return filter_transcript(await reader.read(info, content), content)
+        finally:
+            # Returning early leaves the index open. Close it in this task,
+            # or the garbage collector closes it later, in some other task.
+            if isinstance(index, AsyncGenerator):
+                await index.aclose()
     raise ValueError(
         f"transcript {transcript_id} not found in {source_uri} "
         "(the source may have been replaced)"

@@ -20,6 +20,7 @@ import logging
 import multiprocessing
 import signal
 import time
+import traceback
 from multiprocessing.context import SpawnProcess
 from types import FrameType
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -293,7 +294,14 @@ def multi_process_strategy(
                         case LoggingItem(record):
                             # Through the logger, so that every handler attached in
                             # this process sees a worker's records, not only ours.
-                            logging.getLogger(record.name).handle(record)
+                            try:
+                                logging.getLogger(record.name).handle(record)
+                            except Exception:
+                                # A handler or filter failed. That loses the record;
+                                # it must not end the scan. Reported as the standard
+                                # library reports a handler's own error.
+                                if logging.raiseExceptions:
+                                    traceback.print_exc()
 
                         case SemaphoreRequest(name, concurrency, visible):
                             # Use parent registry to create and register semaphore

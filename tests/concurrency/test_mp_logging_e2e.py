@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 from inspect_ai.model._chat_message import ChatMessageUser
-from inspect_scout import Result, Scanner, scan, scanner, transcripts_db
+from inspect_scout import Result, Scanner, Status, scan, scanner, transcripts_db
 from inspect_scout._transcript.factory import transcripts_from
 from inspect_scout._transcript.types import Transcript
 
@@ -60,14 +60,7 @@ def application_handler() -> Iterator[BufferingHandler]:
             logger.removeHandler(handler)
 
 
-def test_worker_log_records_reach_parent_handlers_once(
-    tmp_path: Path,
-    application_handler: BufferingHandler,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Scout's logging init stops `inspect_scout` propagating, but only for the first
-    # scan in a process, and the suite's autouse fixture turns propagation back on.
-    monkeypatch.setattr(logging.getLogger("inspect_scout"), "propagate", False)
+def _scan_in_two_processes(tmp_path: Path) -> Status:
     db_path = tmp_path / "db"
 
     async def insert() -> None:
@@ -88,7 +81,7 @@ def test_worker_log_records_reach_parent_handlers_once(
 
     asyncio.run(insert())
 
-    status = scan(
+    return scan(
         scanners=[_logging_scanner()],
         transcripts=transcripts_from(str(db_path)),
         scans=str(tmp_path / "scans"),
@@ -96,6 +89,18 @@ def test_worker_log_records_reach_parent_handlers_once(
         log_level="warning",
         display="none",
     )
+
+
+def test_worker_log_records_reach_parent_handlers_once(
+    tmp_path: Path,
+    application_handler: BufferingHandler,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Scout's logging init stops `inspect_scout` propagating, but only for the first
+    # scan in a process, and the suite's autouse fixture turns propagation back on.
+    monkeypatch.setattr(logging.getLogger("inspect_scout"), "propagate", False)
+
+    status = _scan_in_two_processes(tmp_path)
     assert status.complete
 
     expected = sorted(
@@ -110,3 +115,19 @@ def test_worker_log_records_reach_parent_handlers_once(
     ]
     assert sorted(record.getMessage() for record in forwarded) == expected
     assert all(record.process != os.getpid() for record in forwarded)
+
+
+class _FailingHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        raise RuntimeError("the application's handler failed")
+
+
+def test_a_failing_parent_handler_does_not_end_the_scan(tmp_path: Path) -> None:
+    handler = _FailingHandler()
+    logging.getLogger().addHandler(handler)
+    try:
+        status = _scan_in_two_processes(tmp_path)
+    finally:
+        logging.getLogger().removeHandler(handler)
+
+    assert status.complete

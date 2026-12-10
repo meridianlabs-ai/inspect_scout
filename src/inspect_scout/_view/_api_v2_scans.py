@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import anyio
 import pyarrow.ipc as pa_ipc
@@ -31,6 +31,7 @@ from .._query import Query, ScalarValue
 from .._query.order_by import OrderBy
 from .._recorder.active_scans_store import ActiveScanInfo, active_scans_store
 from .._recorder.factory import scan_recorder_for_location
+from .._recorder.recorder import ScanResultsDF
 from .._scanjob_config import ScanJobConfig
 from .._scanjobs import scan_jobs_view
 from .._scanresults import scan_results_arrow_async, scan_results_df_async
@@ -62,6 +63,35 @@ _REFERENCE_COLUMNS = [
     "transcript_task_repeat",
     "input_content",
 ]
+
+
+def encode_scan_row_json(row: dict[str, Any]) -> str:
+    """Encode scan result columns as a JSON object.
+
+    Columns in ``_SCAN_JSON_COLUMNS`` are pre-serialized JSON strings in
+    parquet and are embedded raw to avoid double-encoding; other columns
+    are serialized with ``json.dumps()``.
+    """
+    parts: list[str] = []
+    for col, value in row.items():
+        if value is None:
+            serialized = "null"
+        elif col in _SCAN_JSON_COLUMNS and isinstance(value, str) and value:
+            serialized = value
+        else:
+            serialized = json.dumps(value)
+        parts.append(json.dumps(col) + ":" + serialized)
+    return "{" + ",".join(parts) + "}"
+
+
+def strip_transcripts_data(status: ScanResultsDF) -> ScanResultsDF:
+    """Drop the inline transcripts data from a scan status before serving it."""
+    if status.spec.transcripts:
+        status.spec.transcripts = status.spec.transcripts.model_copy(
+            update={"data": None}
+        )
+    return status
+
 
 # TODO: temporary simulation tracking currently running scans (by location path)
 _running_scans: set[str] = set()
@@ -259,14 +289,7 @@ def create_scans_router(
                 str(scan_path), rows="transcripts"
             )
 
-            if recorder_status_with_df.spec.transcripts:
-                recorder_status_with_df.spec.transcripts = (
-                    recorder_status_with_df.spec.transcripts.model_copy(
-                        update={"data": None}
-                    )
-                )
-
-            return recorder_status_with_df
+            return strip_transcripts_data(recorder_status_with_df)
         except FileNotFoundError as err:
             raise HTTPException(
                 status_code=HTTP_404_NOT_FOUND,
@@ -408,23 +431,11 @@ def create_scans_router(
                         values["input_data"] = resolved.input_data
                 except InputReferenceUnavailable as ex:
                     input_error = {"reason": ex.reason, "message": ex.message}
-
-        # Build JSON manually: columns in JSON_COLUMNS are pre-serialized
-        # JSON strings in parquet and are embedded raw to avoid double-encoding.
-        parts: list[str] = []
-        for col, value in values.items():
-            if value is None:
-                serialized = "null"
-            elif col in _SCAN_JSON_COLUMNS and isinstance(value, str) and value:
-                serialized = value
-            else:
-                serialized = json.dumps(value)
-            parts.append(json.dumps(col) + ":" + serialized)
         if input_error is not None:
-            parts.append('"input_error":' + json.dumps(input_error))
+            values["input_error"] = input_error
 
         return Response(
-            content="{" + ",".join(parts) + "}",
+            content=encode_scan_row_json(values),
             media_type="application/json",
         )
 
@@ -470,7 +481,7 @@ def create_scans_router(
 
 def _build_scans_cursor(
     row: ScanRow,
-    order_columns: list[OrderBy],
+    order_columns: Sequence[OrderBy],
 ) -> dict[str, Any]:
     """Build cursor from ScanRow using sort columns."""
     cursor: dict[str, Any] = {}

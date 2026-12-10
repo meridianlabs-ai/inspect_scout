@@ -923,7 +923,6 @@ class TestTranscriptsPagination:
 
         client = TestClient(v2_api_app())
 
-        # Sort by score (None values treated as empty string)
         response = client.post(
             f"/transcripts/{base64url(str(tmp_path))}",
             json={
@@ -935,9 +934,8 @@ class TestTranscriptsPagination:
         assert response.status_code == 200
         data = response.json()
         assert len(data["items"]) == 2
-        # Database sorts None values last (SQL NULL behavior)
-        # First two results should be non-None scores
-        assert data["items"][0]["score"] is not None
+        # None sorts lowest, so ascending starts with the two None scores
+        assert [item["score"] for item in data["items"]] == [None, None]
         assert data["next_cursor"] is not None
 
     @pytest.mark.asyncio

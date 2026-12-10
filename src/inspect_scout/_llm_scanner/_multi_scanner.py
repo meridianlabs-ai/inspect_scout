@@ -34,7 +34,7 @@ from .types import AnswerMultiLabel, AnswerSpec
 
 # The built-in reducers that fit each kind of answer, the default first.
 _REDUCERS_FOR = {
-    "boolean": ("majority", "mode", "any"),
+    "boolean": ("majority", "mode", "any", "all"),
     "numeric": ("median", "mean", "max", "min", "majority", "mode"),
     "labels": ("majority", "mode"),
     "multi_label": ("union", "intersection", "majority", "mode"),
@@ -89,7 +89,8 @@ def multi_scanner(
         reducer: How to consolidate the members' results: the name of a
             `ResultReducer` method (``"majority"``, ``"mode"``, ``"mean"``,
             ``"median"``, ``"max"``, ``"min"``, ``"union"``,
-            ``"intersection"`` or ``"any"``) or your own reducer function.
+            ``"intersection"``, ``"any"`` or ``"all"``) or your own reducer
+            function.
             Defaults to ``"majority"`` for boolean and label answers,
             ``"median"`` for numeric answers and ``"union"`` for multi-label
             answers; other answers need a reducer. Each member first reduces

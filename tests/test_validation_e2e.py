@@ -978,6 +978,8 @@ async def test_validation_counts_errored_cases() -> None:
         summary = status.summary["erroring_scanner"]
         assert summary.errors == 2
         assert summary.validation is not None
+        # all four labelled cases are kept, the two errored ones included
+        assert len(summary.validation.entries) == 4
         metrics = summary.validation.metrics
         assert metrics is not None
         assert metrics.errored == 2

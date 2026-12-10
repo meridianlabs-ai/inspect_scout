@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 import duckdb
+import pandas as pd
 import pytest
 from inspect_ai.event import timeline_build
 from inspect_ai.log import read_eval_log, write_eval_log
@@ -245,7 +246,7 @@ def test_reference_mode_handle_path_records_reference() -> None:
         input_cell, storage, content, source_uri, transcript_id = rows[0]
         assert input_cell is None
         assert storage == "reference"
-        assert content is not None and "messages" in content
+        assert content == TranscriptContent(messages="all", events="all").to_json()
         assert source_uri and transcript_id
 
 
@@ -258,12 +259,6 @@ def test_reference_mode_materialized_path_records_reference() -> None:
         async def scan_fn(t: Transcript) -> Result:
             return Result(value=len(t.messages))
 
-        # This module's `from __future__ import annotations` makes
-        # `scan_fn`'s parameter annotation a string at runtime, but
-        # `create_implicit_loader` reads `inspect.signature(...).annotation`
-        # directly (no `get_type_hints`); restore the real class so it
-        # recognizes the identity (materializing) loader.
-        scan_fn.__annotations__["t"] = Transcript
         return scan_fn
 
     logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
@@ -383,8 +378,6 @@ def test_resolve_round_trips_what_the_scanner_saw(tmp_path: Path) -> None:
             seen.append(t)
             return Result(value=len(t.messages))
 
-        # See `test_reference_mode_materialized_path_records_reference`.
-        scan_fn.__annotations__["t"] = Transcript
         return scan_fn
 
     status = scan(
@@ -521,6 +514,43 @@ async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
     assert resolved.messages and resolved.events
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("input_content", "refused"),
+    [
+        (float("nan"), False),  # NULL in a NumPy-backed DataFrame
+        (pd.NA, False),  # NULL in an Arrow-backed one (`scan_results_df`)
+        ({"messages": ["user"], "events": None}, True),  # already decoded
+        (b'{"messages": ["user"], "events": null}', True),
+        ("", True),
+    ],
+)
+async def test_resolve_reads_only_null_input_content_as_full_content(
+    input_content: Any, refused: bool
+) -> None:
+    """Filters in any form but the stored JSON string are refused.
+
+    Reading them as NULL would return more than the scanner read.
+    """
+    from inspect_scout.aio import resolve_input_reference_async
+
+    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    async with transcripts_from(logs_dir).reader() as reader:
+        info = [i async for i in reader.index()][0]
+    row = {
+        "input_storage": "reference",
+        "transcript_source_uri": str(logs_dir),
+        "transcript_id": info.transcript_id,
+        "input_content": input_content,
+    }
+    if refused:
+        with pytest.raises(ValueError, match="input_content is neither"):
+            await resolve_input_reference_async(row)
+    else:
+        resolved = await resolve_input_reference_async(row)
+        assert resolved.messages and resolved.events
+
+
 def test_reference_resolves_to_the_metadata_the_scanner_received(
     tmp_path: Path,
 ) -> None:
@@ -548,8 +578,6 @@ def test_reference_resolves_to_the_metadata_the_scanner_received(
                 seen[name] = t.metadata["sample_metadata"]["big"]
                 return Result(value=1)
 
-            # See `test_reference_mode_materialized_path_records_reference`.
-            scan_fn.__annotations__["t"] = Transcript
             return scan_fn
 
         return factory()

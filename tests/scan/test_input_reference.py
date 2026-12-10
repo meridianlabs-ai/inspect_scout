@@ -138,6 +138,71 @@ def test_oversized_transcript_records_reference_and_scan_completes(
         assert content == TranscriptContent(messages="all", events="all").to_json()
 
 
+@pytest.mark.parametrize(
+    ("sibling_wants_metadata", "recorded"), [(True, None), (False, False)]
+)
+def test_reference_records_the_metadata_flag_of_the_shared_read(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    sibling_wants_metadata: bool,
+    recorded: bool | None,
+) -> None:
+    """A scanner that declined metadata receives it when a sibling wants it.
+
+    The transcript is read once for all scanners, so the reference records
+    the flag of that read: resolving it then returns what the scanner got.
+    """
+    monkeypatch.setattr(constants_mod, "SPOOL_THRESHOLD_BYTES", 0)  # force spooled
+    monkeypatch.setattr(
+        constants_mod, "RECORD_CELL_MAX_BYTES", 1000
+    )  # every cell "oversized"
+
+    def streaming(name: str, metadata: bool | None) -> Scanner[Transcript]:
+        @scanner(name=name, messages="all", events="all", metadata=metadata)
+        def factory() -> Scanner[Transcript]:
+            async def scan_fn(transcript: Transcript) -> Result:
+                return Result(value="ok")
+
+            mark_streaming_support(scan_fn, True)
+            return scan_fn
+
+        return factory()
+
+    scanners = [streaming("declined", False)]
+    if sibling_wants_metadata:
+        scanners.append(streaming("wanted", None))
+
+    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    status = scan(
+        scanners=scanners,
+        transcripts=transcripts_from(logs_dir),
+        scans=str(tmp_path),
+        limit=1,
+        max_processes=1,  # in-process so the monkeypatched constants apply
+        display="none",
+    )
+    assert status.complete
+    assert status.location is not None
+
+    rows = (
+        duckdb.connect()
+        .execute(
+            "SELECT input_storage, input_content FROM read_parquet(?)",
+            [(Path(status.location) / "declined.parquet").as_posix()],
+        )
+        .fetchall()
+    )
+    assert len(rows) == 1
+    storage, content = rows[0]
+    assert storage == "reference"
+    assert json.loads(content) == {
+        "messages": "all",
+        "events": "all",
+        "timeline": None,
+        "metadata": recorded,
+    }
+
+
 def test_reference_mode_handle_path_records_reference() -> None:
     """A streamed handle input is recorded as a reference with content filters."""
 

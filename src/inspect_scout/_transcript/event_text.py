@@ -237,7 +237,11 @@ def _score_edit_event_as_str(event: Event) -> str | None:
         result += f": {' '.join(header)}"
     # Free text on its own line, as in _score_event_as_str. None means the
     # field was cleared, which is itself an edit.
-    for field, value in (("answer", edit.answer), ("explanation", edit.explanation)):
+    for field, value in (
+        ("answer", edit.answer),
+        ("explanation", edit.explanation),
+        ("reason", edit.reason),
+    ):
         if value != UNCHANGED:
             result += f"\n  {field}: {'(cleared)' if value is None else value}"
     return result + "\n"

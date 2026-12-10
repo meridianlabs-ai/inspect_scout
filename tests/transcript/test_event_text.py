@@ -66,6 +66,11 @@ from inspect_scout._transcript.types import EventType
             "SCORE EDIT (acc)\n  answer: (cleared)\n",
             id="score-edit-clearing-answer-is-a-real-edit",
         ),
+        pytest.param(
+            ScoreEditEvent(score_name="acc", edit=ScoreEdit(reason="excluded")),
+            "SCORE EDIT (acc)\n  reason: excluded\n",
+            id="score-edit-reason-only",
+        ),
     ],
 )
 def test_event_as_str_renders_expected_text(event: Event, expected: str) -> None:

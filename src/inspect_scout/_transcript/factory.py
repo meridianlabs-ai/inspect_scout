@@ -74,28 +74,29 @@ async def transcripts_from_snapshot(snapshot: ScanTranscripts) -> Transcripts:
 def _location_type(location: str | PathLike[str]) -> Literal["eval_log", "database"]:
     """Determine the type of location based on its contents.
 
-    A location is treated as eval log(s) if it is a path to a `.eval` file
-    or a directory that contains any `.eval` files (recursively). Otherwise
-    it is treated as a transcript database. We invert the check this way
-    because users may bring their own parquet files with arbitrary names,
-    so the presence of parquet files is not a reliable signal of a
-    transcript database.
+    A location is treated as eval log(s) if it is a path to a `.eval` or
+    `.json` file, or a directory that contains any `.eval` files
+    (recursively). Otherwise it is treated as a transcript database. We
+    invert the check this way because users may bring their own parquet
+    files with arbitrary names, so the presence of parquet files is not a
+    reliable signal of a transcript database.
 
     Args:
         location: Path to location (local or S3 URI)
 
     Returns:
-        "eval_log" if the location is or contains `.eval` files, otherwise
-        "database".
+        "eval_log" if the location is a `.eval` or `.json` file or contains
+        `.eval` files, otherwise "database".
     """
     # ensure any filesystem dependencies (as we'll be probing the fs w/ UPath)
     ensure_filesystem_dependencies(str(location))
 
     location_path = UPath(location)
 
-    # A path to a single .eval file is itself an eval log. Check the suffix
+    # A path to a single .eval file is itself an eval log, and so is a single
+    # .json file (a transcript database is a directory). Check the suffix
     # first to avoid filesystem probing for remote URIs.
-    if location_path.suffix == ".eval":
+    if location_path.suffix in (".eval", ".json"):
         return TRANSCRIPT_SOURCE_EVAL_LOG
 
     # Treat a directory as eval logs only if it actually contains `.eval`

@@ -113,7 +113,7 @@ Whether a row is a copy or a reference is visible in the `input_storage` column,
 |---|---|---|
 | `input` | Serialized scanner input | NULL |
 | `input_data` | Pools/attachments, or NULL | NULL |
-| `input_content` | NULL | Content filters used to produce the input, as one JSON string (e.g. `{"messages": "all", "events": ["model"], "timeline": null, "metadata": null}`), or NULL |
+| `input_content` | NULL | Content filters that reproduce the input, as one JSON string (e.g. `{"messages": "all", "events": ["model"], "timeline": null, "metadata": null}`), or NULL. The message, event and timeline filters are the scanner's own. `metadata` is `false` only when every scanner in the scan declined metadata: a transcript is read once for all scanners, so a scanner that declined it receives it when another wants it. |
 
 A NULL `input_content` on a reference row means the filters weren't available when the row was recorded, and resolving the reference falls back to full content (`messages="all", events="all"`).
 

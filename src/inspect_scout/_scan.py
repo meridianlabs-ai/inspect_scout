@@ -2,6 +2,7 @@ import json
 import os
 import traceback
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from functools import partial
 from logging import getLogger
 from pathlib import Path
@@ -761,6 +762,7 @@ async def _scan_async_inner(
                                 scanner_name=scanner_names_list[idx],
                                 followers=followers,
                                 on_complete=on_complete,
+                                union_metadata=union_content.metadata,
                             )
 
                         # Run the first scanner alone for each transcript;
@@ -1190,12 +1192,14 @@ async def _transcript_for_record(handle: TranscriptHandle) -> ReportInput:
 
 
 def _reference_for_record(
-    transcript: TranscriptHandle | Transcript, scanner: Scanner[Any]
+    transcript: TranscriptHandle | Transcript, job: ScannerJob
 ) -> ReferenceTranscript:
-    # The scanner's own filters, not the shared handle's union, so resolving
-    # the reference reproduces exactly what this scanner saw.
+    # The scanner's own message, event and timeline filters, not the shared
+    # read's union, so resolving the reference reproduces what this scanner
+    # was given. `metadata` is the shared read's: a scanner that declined it
+    # is given what the read loaded for a sibling.
     info = transcript if isinstance(transcript, Transcript) else transcript.info
-    config = config_for_scanner(scanner)
+    config = config_for_scanner(job.scanner)
     # An unregistered (non-@loader) custom loader has no loader config; fall
     # back to the scanner's declared filters rather than failing the record.
     content = (
@@ -1206,7 +1210,7 @@ def _reference_for_record(
     return ReferenceTranscript(
         source_uri=info.source_uri,
         transcript_id=info.transcript_id,
-        content_json=content.to_json(),
+        content_json=replace(content, metadata=job.union_metadata).to_json(),
     )
 
 
@@ -1220,7 +1224,7 @@ def _stream_error_report(
     union = job.union_transcript
     report_input: ReportInput
     if record_input == "reference":
-        report_input = _reference_for_record(union, job.scanner)
+        report_input = _reference_for_record(union, job)
     elif isinstance(union, Transcript):
         report_input = union
     else:
@@ -1468,7 +1472,7 @@ async def _scan_item(
     report_input: ReportInput
     if handle_input is not None:
         if record_input == "reference":
-            report_input = _reference_for_record(handle_input, job.scanner)
+            report_input = _reference_for_record(handle_input, job)
         else:
             try:
                 report_input = await _transcript_for_record(handle_input)
@@ -1486,7 +1490,7 @@ async def _scan_item(
                     ex.cell,
                     ex.size,
                 )
-                report_input = _reference_for_record(handle_input, job.scanner)
+                report_input = _reference_for_record(handle_input, job)
             except Exception as ex:  # pylint: disable=W0718
                 if fail_on_error:
                     raise
@@ -1494,7 +1498,7 @@ async def _scan_item(
                 # the record. Keep whatever the scan produced and surface
                 # the read failure as this row's error -- never a clean
                 # result over a reference to unreadable content.
-                report_input = _reference_for_record(handle_input, job.scanner)
+                report_input = _reference_for_record(handle_input, job)
                 logger.warning(
                     "Unable to read transcript %s for the result record; "
                     "recording a reference to the source instead.",
@@ -1516,7 +1520,7 @@ async def _scan_item(
         # the source would not reproduce, so its output stays inline.
         and is_identity_loader(config_for_scanner(job.scanner).loader)
     ):
-        report_input = _reference_for_record(loader_input, job.scanner)
+        report_input = _reference_for_record(loader_input, job)
     else:
         # Not an assert: a loader yielding None is contained above and
         # this value goes unused, so it must not raise here.

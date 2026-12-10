@@ -460,15 +460,6 @@ async def reduce_timeline_results(
     return as_resultset(per_span)
 
 
-def _empty_result() -> "Result":
-    """Result for a transcript that produced no scannable segments."""
-    from inspect_scout._scanner.result import Result
-
-    # `value=None` rather than a reducer default: "no scannable content" is
-    # genuinely unknown rather than a negative finding.
-    return Result(value=None, explanation="No scannable content in transcript.")
-
-
 async def aggregate_results(
     *,
     results: list[tuple[str | None, Result]],
@@ -500,11 +491,6 @@ async def aggregate_results(
             :func:`default_reducer` is used.
         cache: The scanner's response cache policy, for the default reducer.
     """
-    if not results:
-        # A transcript with no scannable content yields no results, and the
-        # reducers index results[0]/results[-1].
-        return _empty_result()
-
     if len(results) == 1:
         return results[0][1]
 

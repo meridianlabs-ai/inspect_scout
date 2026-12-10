@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import tempfile
@@ -9,6 +10,8 @@ from pathlib import Path
 
 import duckdb
 import pytest
+from inspect_ai.event import timeline_build
+from inspect_ai.log import read_eval_log, write_eval_log
 from inspect_ai.model import ModelOutput
 from inspect_scout import Scanner, llm_scanner, scan, scanner
 from inspect_scout._concurrency.common import ScannerJob
@@ -237,33 +240,70 @@ def test_content_filters_round_trip_through_json() -> None:
     assert TranscriptContent.from_json(content.to_json()) == content
 
 
-@pytest.mark.asyncio
-async def test_resolve_round_trips_what_the_scanner_saw() -> None:
+def test_resolve_round_trips_what_the_scanner_saw(tmp_path: Path) -> None:
+    """A row written by a reference-mode scan resolves to the scanner's input."""
     from inspect_scout import resolve_input_reference
-    from inspect_scout._transcript.eval_log import EvalLogTranscriptsView
 
-    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
-    log = sorted(logs_dir.glob("*.eval"))[0]
-    content = TranscriptContent(messages="all", events=None, timeline=None)
+    # Give the log a stored timeline: a read that loads all events returns
+    # it whether or not the scanner asked for timelines.
+    examples = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    source = sorted(examples.glob("*.eval"))[0]
+    log = read_eval_log(str(source))
+    assert log.samples
+    log.samples = log.samples[:1]
+    log.samples[0].timelines = [timeline_build(log.samples[0].events)]
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    write_eval_log(log, str(logs_dir / source.name))
 
-    view = EvalLogTranscriptsView(str(log))
-    await view.connect()
-    try:
-        infos = [i async for i in view.select()]
-        expected = await view.read(infos[0], content)
-    finally:
-        await view.disconnect()
+    seen: list[Transcript] = []
 
-    row = {
-        "input_storage": "reference",
-        "transcript_source_uri": str(log),
-        "transcript_id": infos[0].transcript_id,
-        "input_content": content.to_json(),
-    }
-    resolved = await resolve_input_reference(row)
-    assert [m.model_dump() for m in resolved.messages] == [
-        m.model_dump() for m in expected.messages
-    ]
+    @scanner(messages="all", events="all")
+    def probe() -> Scanner[Transcript]:
+        async def scan_fn(t: Transcript) -> Result:
+            seen.append(t)
+            return Result(value=len(t.messages))
+
+        # See `test_reference_mode_materialized_path_records_reference`.
+        scan_fn.__annotations__["t"] = Transcript
+        return scan_fn
+
+    status = scan(
+        scanners=[probe()],
+        transcripts=transcripts_from(logs_dir),
+        scans=str(tmp_path / "scans"),
+        max_processes=1,
+        record_input="reference",
+        display="none",
+    )
+    assert status.complete
+    assert status.location is not None
+
+    files = list(Path(status.location).rglob("*.parquet"))
+    assert files
+    columns = (
+        "input_storage",
+        "input_content",
+        "transcript_source_uri",
+        "transcript_id",
+    )
+    (values,) = (
+        duckdb.connect()
+        .execute(
+            f"SELECT {', '.join(columns)} FROM read_parquet(?)",
+            [files[0].as_posix()],
+        )
+        .fetchall()
+    )
+    resolved = asyncio.run(
+        resolve_input_reference(dict(zip(columns, values, strict=True)))
+    )
+
+    (saw,) = seen
+    assert saw.messages and saw.events
+    assert resolved.messages == saw.messages
+    assert resolved.events == saw.events
+    assert resolved.timelines == saw.timelines
 
 
 @pytest.mark.asyncio

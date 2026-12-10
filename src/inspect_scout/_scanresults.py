@@ -25,6 +25,7 @@ from ._transcript.json.reducer import (
     ATTACHMENT_REF_LEN,
 )
 from ._transcript.types import Transcript, TranscriptContent
+from ._transcript.util import filter_transcript
 from ._validation.validate import is_positive_value
 
 logger = getLogger(__name__)
@@ -75,7 +76,9 @@ async def resolve_input_reference(
     async with transcripts_from(str(source_uri)).reader() as reader:
         async for info in reader.index():
             if info.transcript_id == transcript_id:
-                return await reader.read(info, content)
+                # A read can return more than `content` asks for (an eval
+                # log's stored timelines); the scan filtered that out.
+                return filter_transcript(await reader.read(info, content), content)
     raise ValueError(
         f"transcript {transcript_id} not found in {source_uri} "
         "(the source may have been replaced)"

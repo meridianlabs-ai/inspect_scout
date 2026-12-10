@@ -519,3 +519,69 @@ async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
 
     resolved = await resolve_input_reference_async({**row, "input_content": None})
     assert resolved.messages and resolved.events
+
+
+def test_reference_resolves_to_the_metadata_the_scanner_received(
+    tmp_path: Path,
+) -> None:
+    """A scanner that declined metadata receives what a sibling's read loaded."""
+    from inspect_scout import resolve_input_reference
+
+    examples = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    source = sorted(examples.glob("*.eval"))[0]
+    log = read_eval_log(str(source))
+    assert log.samples
+    log.samples = log.samples[:1]
+    # Longer than a log summary keeps, so a read that declines metadata differs.
+    big = "x" * 5000
+    log.samples[0].metadata = {"big": big}
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    write_eval_log(log, str(logs_dir / source.name))
+
+    seen: dict[str, Any] = {}
+
+    def probe(name: str, metadata: bool | None) -> Scanner[Transcript]:
+        @scanner(name=name, messages="all", metadata=metadata)
+        def factory() -> Scanner[Transcript]:
+            async def scan_fn(t: Transcript) -> Result:
+                seen[name] = t.metadata["sample_metadata"]["big"]
+                return Result(value=1)
+
+            # See `test_reference_mode_materialized_path_records_reference`.
+            scan_fn.__annotations__["t"] = Transcript
+            return scan_fn
+
+        return factory()
+
+    status = scan(
+        scanners=[probe("declined", False), probe("wanted", None)],
+        transcripts=transcripts_from(logs_dir),
+        scans=str(tmp_path / "scans"),
+        max_processes=1,
+        record_input="reference",
+        display="none",
+    )
+    assert status.complete
+    assert status.location is not None
+    assert seen == {"declined": big, "wanted": big}
+
+    columns = (
+        "scanner_name",
+        "input_storage",
+        "input_content",
+        "transcript_source_uri",
+        "transcript_id",
+    )
+    rows = (
+        duckdb.connect()
+        .execute(
+            f"SELECT {', '.join(columns)} FROM read_parquet(?)",
+            [(Path(status.location) / "*.parquet").as_posix()],
+        )
+        .fetchall()
+    )
+    assert sorted(row[0] for row in rows) == ["declined", "wanted"]
+    for values in rows:
+        resolved = resolve_input_reference(dict(zip(columns, values, strict=True)))
+        assert resolved.metadata["sample_metadata"]["big"] == big

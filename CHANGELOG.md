@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.7.1](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.0...0.7.1) (2026-12-08)
+
+
+### Features
+
+* export Scout projects as static websites ([#557](https://github.com/meridianlabs-ai/inspect_scout/issues/557)) ([a42edbb](https://github.com/meridianlabs-ai/inspect_scout/commit/a42edbb96ce195ca144e282703aa24c5a2dd7331))
+* llm_scanner can scan utility spans with include_utility ([#927](https://github.com/meridianlabs-ai/inspect_scout/issues/927)) ([15a47c4](https://github.com/meridianlabs-ai/inspect_scout/commit/15a47c49bfd20461fc1c18d48c664c253072a37b))
+* supply credentials again when resuming a scan ([#905](https://github.com/meridianlabs-ai/inspect_scout/issues/905)) ([ec6271a](https://github.com/meridianlabs-ai/inspect_scout/commit/ec6271a669191b4134e0c8dc014b93b3164622f9))
+
+
+### Bug Fixes
+
+* `scout scan --response-schema` now reaches the scan's model calls ([#888](https://github.com/meridianlabs-ai/inspect_scout/issues/888)) ([0089a7c](https://github.com/meridianlabs-ai/inspect_scout/commit/0089a7c02afad7c1f131dbf9f10b43623d96da92))
+* boolean multi_scanner(reducer="any") keeps a Yes from members that reduce segments with majority, mode or last ([#915](https://github.com/meridianlabs-ai/inspect_scout/issues/915)) ([6afd8d3](https://github.com/meridianlabs-ai/inspect_scout/commit/6afd8d3c1028656ae1b95a3439984acde40f0c8c))
+* leave scan generate config and scanner defaults out of bundle metadata ([#928](https://github.com/meridianlabs-ai/inspect_scout/issues/928)) ([14beeab](https://github.com/meridianlabs-ai/inspect_scout/commit/14beeab5a66154886458dcc8c49bcdc8802419a8))
+* Logfire import keeps Anthropic traces with tool calls recorded in logfire's default format ([#879](https://github.com/meridianlabs-ai/inspect_scout/issues/879)) ([70fabfc](https://github.com/meridianlabs-ai/inspect_scout/commit/70fabfcd6881e3826a10ff92b11494cfc445e337))
+* preserve boolean scores after transcript segmentation ([#771](https://github.com/meridianlabs-ai/inspect_scout/issues/771)) ([b7a5de9](https://github.com/meridianlabs-ai/inspect_scout/commit/b7a5de96903da309122ef177b65dea48f6dc5527))
+* resume keeps provider args from a prebuilt model ([#896](https://github.com/meridianlabs-ai/inspect_scout/issues/896)) ([e116576](https://github.com/meridianlabs-ai/inspect_scout/commit/e116576c1b8d00865c8a2e760feeb6bce3e3cfef))
+* scan reads YAML worklist files written as a flow sequence with single quotes ([#889](https://github.com/meridianlabs-ai/inspect_scout/issues/889)) ([abbe085](https://github.com/meridianlabs-ai/inspect_scout/commit/abbe085d9462c15dcde60f7352d5cf58e99c258b))
+* scan resume loses max_connections when the model isn't a string ([#886](https://github.com/meridianlabs-ai/inspect_scout/issues/886)) ([ef68bd2](https://github.com/meridianlabs-ai/inspect_scout/commit/ef68bd21f9a80d46f1d6aa5020e2657dca34483c))
+* scout view grids stop loading rows when sorted by a column with nulls ([#917](https://github.com/meridianlabs-ai/inspect_scout/issues/917)) ([94a8fef](https://github.com/meridianlabs-ai/inspect_scout/commit/94a8feff2f83d09c5e86827ef2b8c15e7512a906))
+
 ## [0.7.0](https://github.com/meridianlabs-ai/inspect_scout/compare/0.6.4...0.7.0) (2026-12-01)
 
 

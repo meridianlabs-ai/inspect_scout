@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 import duckdb
+import pandas as pd
 import pytest
 from inspect_ai.event import timeline_build
 from inspect_ai.log import read_eval_log, write_eval_log
@@ -519,6 +520,43 @@ async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
 
     resolved = await resolve_input_reference_async({**row, "input_content": None})
     assert resolved.messages and resolved.events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("input_content", "refused"),
+    [
+        (float("nan"), False),  # NULL in a NumPy-backed DataFrame
+        (pd.NA, False),  # NULL in an Arrow-backed one (`scan_results_df`)
+        ({"messages": ["user"], "events": None}, True),  # already decoded
+        (b'{"messages": ["user"], "events": null}', True),
+        ("", True),
+    ],
+)
+async def test_resolve_reads_only_null_input_content_as_full_content(
+    input_content: Any, refused: bool
+) -> None:
+    """Filters in any form but the stored JSON string are refused.
+
+    Reading them as NULL would return more than the scanner read.
+    """
+    from inspect_scout.aio import resolve_input_reference_async
+
+    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    async with transcripts_from(logs_dir).reader() as reader:
+        info = [i async for i in reader.index()][0]
+    row = {
+        "input_storage": "reference",
+        "transcript_source_uri": str(logs_dir),
+        "transcript_id": info.transcript_id,
+        "input_content": input_content,
+    }
+    if refused:
+        with pytest.raises(ValueError, match="input_content is neither"):
+            await resolve_input_reference_async(row)
+    else:
+        resolved = await resolve_input_reference_async(row)
+        assert resolved.messages and resolved.events
 
 
 def test_reference_resolves_to_the_metadata_the_scanner_received(

@@ -130,7 +130,7 @@ if row.get("input_storage") == "reference":
 
 In async code, use `resolve_input_reference_async()` from `inspect_scout.aio`.
 
-The row must include the `input_content` column, whether or not its value is NULL: a row without it (for example from a query that selects only some columns) raises a `ValueError` rather than resolving to full content.
+The row must include the `input_content` column, whether or not its value is NULL: a row without it (for example from a query that selects only some columns) raises a `ValueError` rather than resolving to full content. So does a value that is neither NULL nor the JSON string as stored (for example one already decoded into a mapping).
 
 If the scan read a transcript database, `transcript_source_uri` is each transcript's original source (e.g. the `.eval` it was imported from) rather than the database. Pass the database location instead with `resolve_input_reference(row, transcripts="<database location>")`.
 

@@ -200,7 +200,7 @@ def scan(
             "info", "warning", "error", "critical", or "notset" (defaults to "warning")
         fail_on_error: Re-raise exceptions instead of capturing them in results. Defaults to False.
         dry_run: Don't actually run the scan, just print the spec and return the status. Defaults to False.
-        record_input: How scanner input is recorded in results: a self-contained copy (default), or a reference to the source transcript resolved on read.
+        record_input: How a transcript input is recorded in results: a self-contained copy (default), or a reference to the source transcript, which `resolve_input_reference()` reads back. Inputs other than a transcript are always copied.
         deprecated: Deprecated arguments.
 
     Returns:
@@ -293,7 +293,7 @@ async def scan_async(
             "info", "warning", "error", "critical", or "notset" (defaults to "warning")
         fail_on_error: Re-raise exceptions instead of capturing them in results. Defaults to False.
         dry_run: Don't actually run the scan, just print the spec and return the status. Defaults to False.
-        record_input: How scanner input is recorded in results: a self-contained copy (default), or a reference to the source transcript resolved on read.
+        record_input: How a transcript input is recorded in results: a self-contained copy (default), or a reference to the source transcript, which `resolve_input_reference()` reads back. Inputs other than a transcript are always copied.
         deprecated: Deprecated arguments.
 
     Returns:
@@ -1458,8 +1458,9 @@ async def _scan_item(
             refusal=isinstance(ex, RefusalError),
         )
 
-    # Materialize a streamed handle for the record. Results must be
-    # self-contained (readable without the original logs), and a
+    # Materialize a streamed handle for the record. Results are
+    # self-contained (readable without the original logs) except where
+    # the handlers below degrade a row to a reference, and a
     # parquet cell is an atomic value, so the transcript has to exist
     # in full at write time. Doing it here -- after the scan, success
     # or error -- keeps it out of memory for the scan itself.

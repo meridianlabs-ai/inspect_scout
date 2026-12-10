@@ -105,17 +105,17 @@ status = scan(
 )
 ```
 
+Reference mode covers scanners whose input is a transcript. A reference holds the source transcript's location and id and the content filters, nothing more. Scanners whose input is a message, event or timeline, and scanners with a custom `@loader` (which may change the transcript it yields), record their input inline in either mode. The one exception is a transcript yielded by a custom `@loader` whose serialized form exceeds the parquet cell cap: it is recorded as a reference with full content, so resolving it returns the source transcript rather than what the loader yielded.
+
 Whether a row is a copy or a reference is visible in the `input_storage` column, and the two other input columns are populated accordingly:
 
 | Column | Inline row (`input_storage = "inline"`) | Reference row (`input_storage = "reference"`) |
 |---|---|---|
 | `input` | Serialized scanner input | NULL |
 | `input_data` | Pools/attachments, or NULL | NULL |
-| `input_content` | NULL | Content filters used to produce the input, as one JSON string (e.g. `{"messages": "all", "events": ["model"], "timeline": null}`), or NULL |
+| `input_content` | NULL | Content filters used to produce the input, as one JSON string (e.g. `{"messages": "all", "events": ["model"], "timeline": null, "metadata": null}`), or NULL |
 
 A NULL `input_content` on a reference row means the filters weren't available when the row was recorded, and resolving the reference falls back to full content (`messages="all", events="all"`).
-
-Only whole-transcript inputs are recorded by reference. Scanners whose input is a message, event or timeline, and scanners with a custom `@loader` (which may change the transcript it yields), record their input inline in either mode. The one exception is a transcript yielded by a custom `@loader` whose serialized form exceeds the parquet cell cap: it is recorded as a reference with full content, so resolving it returns the source transcript rather than what the loader yielded.
 
 Even a `record_input="copy"` scan can produce reference rows: when a transcript's serialized input is too large to store inline, or otherwise can't be read, Scout degrades that row to a reference rather than failing the scan. Filter by `input_storage == "reference"` to find these rows regardless of the scan's `record_input` setting.
 

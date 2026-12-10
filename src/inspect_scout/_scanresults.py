@@ -40,6 +40,8 @@ async def resolve_input_reference(
     by `transcript_id` (the sample uuid) and applying the content filters in
     `input_content`. A NULL `input_content` resolves to full content; filters
     that are all `null` resolve to an empty transcript, as the scan saw it.
+    For a scanner whose custom loader yields transcripts of its own, this is
+    the source transcript, not the item the loader yielded.
 
     Args:
         row: A result row (any mapping of column name to value).

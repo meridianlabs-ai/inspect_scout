@@ -105,13 +105,15 @@ status = scan(
 )
 ```
 
+Reference mode covers scanners whose input is a transcript. Message, event and timeline inputs are recorded as copies in either mode. A reference holds the source transcript's location and id and the content filters, nothing more. A scanner whose custom loader yields several transcripts for one source transcript therefore gets the same reference on each of those rows, and resolving it returns the source transcript rather than the item the loader yielded.
+
 Whether a row is a copy or a reference is visible in the `input_storage` column, and the two other input columns are populated accordingly:
 
 | Column | Inline row (`input_storage = "inline"`) | Reference row (`input_storage = "reference"`) |
 |---|---|---|
 | `input` | Serialized scanner input | NULL |
 | `input_data` | Pools/attachments, or NULL | NULL |
-| `input_content` | NULL | Content filters used to produce the input, as one JSON string (e.g. `{"messages": "all", "events": ["model"], "timeline": null}`), or NULL |
+| `input_content` | NULL | Content filters used to produce the input, as one JSON string (e.g. `{"messages": "all", "events": ["model"], "timeline": null, "metadata": null}`), or NULL |
 
 A NULL `input_content` on a reference row means the filters weren't available when the row was recorded, and resolving the reference falls back to full content (`messages="all", events="all"`).
 

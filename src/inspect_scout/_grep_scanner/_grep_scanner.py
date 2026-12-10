@@ -30,11 +30,7 @@ def grep_scanner(
     - Messages are searched if `transcript.messages` is populated
     - Events are searched if `transcript.events` is populated
     - Control population via `@scanner(messages=..., events=...)`
-    - Sample metadata is never searched. Passed directly to `scan()`,
-      `grep_scanner` declines it (`metadata=False`): transcripts carry the
-      log's summary metadata when every scanner in the scan declines. A
-      `@scanner` that wraps `grep_scanner` declines only if it passes
-      `metadata=False` itself
+    - Sample metadata is never searched; pass `metadata=False` to a wrapping `@scanner`
 
     Args:
         pattern: Pattern(s) to search for. Can be:
@@ -75,7 +71,7 @@ def grep_scanner(
             grep_scanner(r"https?://\S+", regex=True)
 
         Search both messages and events:
-            @scanner(messages="all", events=["tool", "error"])
+            @scanner(messages="all", events=["tool", "error"], metadata=False)
             def find_errors() -> Scanner[Transcript]:
                 return grep_scanner("error")
     """

@@ -843,6 +843,5 @@ async def test_word_boundaries_cover_alternation(
 
 
 def test_grep_scanner_declines_sample_metadata() -> None:
-    # Grep searches only messages and events; sample metadata can embed whole
-    # files, so reading it would cost GBs per transcript for nothing.
+    # sample metadata can run to GBs per transcript, and grep never searches it
     assert config_for_scanner(grep_scanner("error")).content.metadata is False

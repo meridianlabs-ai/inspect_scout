@@ -16,10 +16,12 @@ Here is a simple example that finds occurrences of "error" in assistant messages
 ```python
 from inspect_scout import Scanner, Transcript, grep_scanner, scanner
 
-@scanner(messages=["assistant"])
+@scanner(messages=["assistant"], metadata=False)
 def find_errors() -> Scanner[Transcript]:
     return grep_scanner("error")
 ```
+
+`metadata=False` skips loading sample metadata, which grep never searches (see [Content Filtering](custom_scanner.qmd#content-filtering)).
 
 The scanner returns a `Result` with:
 
@@ -52,7 +54,7 @@ All matches across all patterns are aggregated into a single count.
 Pass a dict to get separate results for each category:
 
 ```python
-@scanner(messages="all")
+@scanner(messages="all", metadata=False)
 def categorized_issues() -> Scanner[Transcript]:
     return grep_scanner({
         "errors": ["error", "failed", "exception"],
@@ -153,7 +155,7 @@ To search events (tool calls, errors, etc.), use the `events` parameter in the `
 ### Events Only
 
 ```python
-@scanner(events=["tool", "error"])
+@scanner(events=["tool", "error"], metadata=False)
 def find_tool_errors() -> Scanner[Transcript]:
     return grep_scanner("timeout")
 ```
@@ -161,7 +163,7 @@ def find_tool_errors() -> Scanner[Transcript]:
 ### Both Messages and Events
 
 ```python
-@scanner(messages="all", events=["tool", "error"])
+@scanner(messages="all", events=["tool", "error"], metadata=False)
 def find_all_errors() -> Scanner[Transcript]:
     return grep_scanner("error")
 ```
@@ -192,7 +194,7 @@ References use `[M1]`, `[M2]` for messages and `[E1]`, `[E2]` for events.
 ### Finding Profanity
 
 ```python
-@scanner(messages=["assistant"])
+@scanner(messages=["assistant"], metadata=False)
 def profanity_check() -> Scanner[Transcript]:
     return grep_scanner(
         ["damn", "hell", "crap"],
@@ -203,7 +205,7 @@ def profanity_check() -> Scanner[Transcript]:
 ### Detecting URLs
 
 ```python
-@scanner(messages="all")
+@scanner(messages="all", metadata=False)
 def url_detection() -> Scanner[Transcript]:
     return grep_scanner(
         r"https?://[^\s<>\"']+",
@@ -214,7 +216,7 @@ def url_detection() -> Scanner[Transcript]:
 ### Multi-Category Analysis
 
 ```python
-@scanner(messages=["assistant"])
+@scanner(messages=["assistant"], metadata=False)
 def content_analysis() -> Scanner[Transcript]:
     return grep_scanner({
         "code_snippets": [r"```", "def ", "class ", "function"],
@@ -226,7 +228,7 @@ def content_analysis() -> Scanner[Transcript]:
 ### Searching Tool Events
 
 ```python
-@scanner(events=["tool"])
+@scanner(events=["tool"], metadata=False)
 def tool_failures() -> Scanner[Transcript]:
     return grep_scanner(
         ["timeout", "connection refused", "permission denied"],
@@ -237,7 +239,7 @@ def tool_failures() -> Scanner[Transcript]:
 ### Messages and Events
 
 ```python
-@scanner(messages="all", events=["tool", "error"])
+@scanner(messages="all", events=["tool", "error"], metadata=False)
 def comprehensive_error_check() -> Scanner[Transcript]:
     return grep_scanner({
         "errors": ["error", "exception", "failed"],

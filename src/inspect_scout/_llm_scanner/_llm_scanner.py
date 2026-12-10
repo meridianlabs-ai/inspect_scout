@@ -24,6 +24,7 @@ from .._scanner.extract import (
     check_nonce,
     message_numbering,
 )
+from .._scanner.filter import normalize_events_filter
 from .._scanner.result import Result
 from .._scanner.scanner import (
     SCANNER_CONTENT_ATTR,
@@ -365,6 +366,10 @@ def llm_scanner(
     args = dict(locals())
 
     check_nonce(nonce)
+    # A name that matches no event would render no entries, silently. `[]`
+    # stays valid: it shows only the `MODEL (BRANCH)` entries.
+    if events is not None and (isinstance(events, str) or events):
+        normalize_events_filter(events)
     preprocessor = as_messages_preprocessor(preprocessor)
 
     # Resolve template form once at factory time.

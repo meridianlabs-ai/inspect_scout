@@ -1,4 +1,4 @@
-from typing import Iterable
+from typing import Iterable, cast
 
 import pytest
 from inspect_ai.event import (
@@ -264,6 +264,24 @@ def test_events_param_extends_loaded_events(
         ["model"],
         False,
     )
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        pytest.param(["scroe"], id="misspelled"),
+        pytest.param(["score", "step"], id="event-without-a-filter-name"),
+        pytest.param("score", id="bare-string"),
+    ],
+)
+def test_events_param_rejects_a_name_that_matches_no_event(events: object) -> None:
+    """Callers without a type checker (YAML, untyped code) get an error, not no entries."""
+    with pytest.raises(ValueError, match="events"):
+        llm_scanner(
+            question="q",
+            answer="boolean",
+            events=cast(EventsSpec, events),
+        )
 
 
 def test_selective_load_preserves_branch_structure() -> None:

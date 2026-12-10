@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from logging import getLogger
 from typing import Any, Literal
 
@@ -10,6 +10,7 @@ from inspect_ai._util.json import to_json_str_safe
 from inspect_ai.log import expand_events
 from upath import UPath
 
+from ._query import Column
 from ._recorder.factory import scan_recorder_type_for_location
 from ._recorder.file import LazyScannerMapping, _cast_value_column
 from ._recorder.recorder import (
@@ -124,23 +125,21 @@ async def resolve_input_reference_async(
         if isinstance(content_json, str) and content_json
         else TranscriptContent(messages="all", events="all", timeline=None)
     )
-    async with transcripts_from(str(source_uri)).reader() as reader:
-        index = reader.index()
-        try:
-            async for info in index:
-                if info.transcript_id == transcript_id:
-                    # A read can return more than `content` asks for (an eval
-                    # log's stored timelines); the scan filtered that out.
-                    return filter_transcript(await reader.read(info, content), content)
-        finally:
-            # Returning early leaves the index open. Close it in this task,
-            # or the garbage collector closes it later, in some other task.
-            if isinstance(index, AsyncGenerator):
-                await index.aclose()
-    raise ValueError(
-        f"transcript {transcript_id} not found in {source_uri} "
-        "(the source may have been replaced)"
+    source = transcripts_from(str(source_uri)).where(
+        Column("transcript_id") == transcript_id
     )
+    async with source.reader() as reader:
+        # Read the index to its end: an index left open is closed later by
+        # the garbage collector, in some other task.
+        infos = [info async for info in reader.index()]
+        if not infos:
+            raise ValueError(
+                f"transcript {transcript_id} not found in {source_uri} "
+                "(the source may have been replaced)"
+            )
+        # A read can return more than `content` asks for (an eval log's
+        # stored timelines); the scan filtered that out.
+        return filter_transcript(await reader.read(infos[0], content), content)
 
 
 def scan_status(scan_location: str) -> Status:

@@ -105,7 +105,7 @@ status = scan(
 )
 ```
 
-Reference mode covers scanners whose input is a transcript. A reference holds the source transcript's location and id and the content filters, nothing more. Scanners whose input is a message, event or timeline, and scanners with a custom `@loader` (which may change the transcript it yields), record their input inline in either mode. The one exception is a transcript yielded by a custom `@loader` whose serialized form exceeds the parquet cell cap: it is recorded as a reference with full content, so resolving it returns the source transcript rather than what the loader yielded.
+Reference mode covers scanners whose input is a transcript. A reference holds the source transcript's location and id and the content filters, nothing more. A message, event or timeline input, and a transcript yielded by a custom `@loader` (which may change it), are recorded inline in either mode. Two kinds of row refer to the source transcript even so, and resolve to it rather than to anything a loader yielded. A transcript yielded by a custom `@loader` whose serialized form exceeds the parquet cell cap is recorded as a reference with full content, in either mode. And when a loader raises, the error row's input is the transcript being loaded, which reference mode records as a reference.
 
 Whether a row is a copy or a reference is visible in the `input_storage` column, and the two other input columns are populated accordingly:
 

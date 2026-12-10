@@ -22,7 +22,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 _MARKER = "worker-log-e2e"
-_LOGGERS = ("inspect_scout.worker_log_e2e", _MARKER)
+_SCOUT_LOGGER = "inspect_scout.worker_log_e2e"
+_OTHER_LOGGER = _MARKER
 _TRANSCRIPT_IDS = [f"t-{i:03d}" for i in range(6)]
 
 
@@ -30,7 +31,7 @@ def _logging_scanner() -> Scanner[Transcript]:
     @scanner(name="logging_scanner", messages="all")
     def factory() -> Scanner[Transcript]:
         async def scan_transcript(transcript: Transcript) -> Result:
-            for name in _LOGGERS:
+            for name in (_SCOUT_LOGGER, _OTHER_LOGGER):
                 logging.getLogger(name).warning(
                     "%s %s %s", _MARKER, name, transcript.transcript_id
                 )
@@ -42,17 +43,18 @@ def _logging_scanner() -> Scanner[Transcript]:
 
 
 @pytest.fixture
-def application_handler() -> Iterator[BufferingHandler]:
-    """A handler where Scout's own is: on root and on `inspect_scout`, which does not propagate."""
-    handler = BufferingHandler(capacity=10_000)
-    loggers = [logging.getLogger(name) for name in ("", "inspect_scout")]
-    for logger in loggers:
-        logger.addHandler(handler)
+def application_handlers() -> Iterator[dict[str, BufferingHandler]]:
+    """A handler on the root logger and one on `inspect_scout`, which does not propagate."""
+    handlers = {
+        name: BufferingHandler(capacity=10_000) for name in ("", "inspect_scout")
+    }
+    for name, handler in handlers.items():
+        logging.getLogger(name).addHandler(handler)
     try:
-        yield handler
+        yield handlers
     finally:
-        for logger in loggers:
-            logger.removeHandler(handler)
+        for name, handler in handlers.items():
+            logging.getLogger(name).removeHandler(handler)
 
 
 def _scan_in_two_processes(tmp_path: Path) -> Status:
@@ -88,7 +90,7 @@ def _scan_in_two_processes(tmp_path: Path) -> Status:
 
 def test_worker_log_records_reach_parent_handlers_once(
     tmp_path: Path,
-    application_handler: BufferingHandler,
+    application_handlers: dict[str, BufferingHandler],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Scout's logging init stops `inspect_scout` propagating, but only for the first
@@ -98,18 +100,21 @@ def test_worker_log_records_reach_parent_handlers_once(
     status = _scan_in_two_processes(tmp_path)
     assert status.complete
 
-    expected = sorted(
-        f"{_MARKER} {name} {transcript_id}"
-        for name in _LOGGERS
-        for transcript_id in _TRANSCRIPT_IDS
-    )
-    forwarded = [
-        record
-        for record in application_handler.buffer
-        if record.getMessage().startswith(_MARKER)
-    ]
-    assert sorted(record.getMessage() for record in forwarded) == expected
-    assert all(record.process != os.getpid() for record in forwarded)
+    # Each handler gets the records of the loggers on its own path, and no others.
+    for handler_on, logger_name in (
+        ("inspect_scout", _SCOUT_LOGGER),
+        ("", _OTHER_LOGGER),
+    ):
+        forwarded = [
+            record
+            for record in application_handlers[handler_on].buffer
+            if record.getMessage().startswith(_MARKER)
+        ]
+        assert sorted(record.getMessage() for record in forwarded) == sorted(
+            f"{_MARKER} {logger_name} {transcript_id}"
+            for transcript_id in _TRANSCRIPT_IDS
+        )
+        assert all(record.process != os.getpid() for record in forwarded)
 
 
 class _FailsOnWorkerRecords(logging.Handler):
@@ -121,7 +126,9 @@ class _FailsOnWorkerRecords(logging.Handler):
             raise RuntimeError("the application's handler failed")
 
 
-def test_a_failing_parent_handler_does_not_end_the_scan(tmp_path: Path) -> None:
+def test_a_failing_parent_handler_does_not_end_the_scan(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     handler = _FailsOnWorkerRecords()
     logging.getLogger().addHandler(handler)
     try:
@@ -131,3 +138,4 @@ def test_a_failing_parent_handler_does_not_end_the_scan(tmp_path: Path) -> None:
 
     assert handler.failures
     assert status.complete
+    assert "the application's handler failed" in capsys.readouterr().err

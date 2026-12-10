@@ -16,6 +16,7 @@ See: https://stackoverflow.com/questions/75270606
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import multiprocessing
 import signal
@@ -298,9 +299,10 @@ def multi_process_strategy(
                                 logging.getLogger(record.name).handle(record)
                             except Exception:
                                 # A failing handler or filter must not end the scan.
-                                # Reported as logging reports a handler's own error.
+                                # The record is lost for it and the handlers after it.
                                 if logging.raiseExceptions:
-                                    traceback.print_exc()
+                                    with contextlib.suppress(OSError):
+                                        traceback.print_exc()
 
                         case SemaphoreRequest(name, concurrency, visible):
                             # Use parent registry to create and register semaphore

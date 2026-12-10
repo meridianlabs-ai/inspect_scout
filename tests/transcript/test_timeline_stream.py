@@ -464,8 +464,8 @@ def test_stub_tree_matches_full_tree_for_a_utility_request(acts: str | None) -> 
     full_tree = timeline_build(events)
     stub_tree = timeline_build([stub_event(e, interner) for e in events])
 
-    full_spans = list(_walk_spans(full_tree.root, depth=None))
-    stub_spans = list(_walk_spans(stub_tree.root, depth=None))
+    full_spans = [o.span for o in walk_owned_spans(full_tree.root)]
+    stub_spans = [o.span for o in walk_owned_spans(stub_tree.root)]
     assert [s.id for s in stub_spans] == [s.id for s in full_spans]
     for full_span, stub_span in zip(full_spans, stub_spans, strict=True):
         assert _span_model_event_uuids(stub_span) == _span_model_event_uuids(full_span)

@@ -155,12 +155,21 @@ def test_deprecated_event_filters() -> None:
 
 
 def test_event_type_covers_event_union() -> None:
-    """EventType should name every Event in the union but the deprecated ones."""
+    """EventType should name every Event in the union but the ones listed here.
+
+    StepEvent and SubtaskEvent are deprecated. CommunicationEvent and SwarmEvent
+    (inspect-ai 0.3.288) have no filter yet.
+    """
     from inspect_ai.event._event import Event
     from inspect_scout._scanner.validate import TYPE_TO_EVENT_FILTER
 
     unmapped = {t.__name__ for t in get_args(Event) if t not in TYPE_TO_EVENT_FILTER}
-    assert unmapped == {"StepEvent", "SubtaskEvent"}
+    assert unmapped == {
+        "StepEvent",
+        "SubtaskEvent",
+        "CommunicationEvent",
+        "SwarmEvent",
+    }
     assert set(get_args(EventType)) == set(TYPE_TO_EVENT_FILTER.values())
 
 

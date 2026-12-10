@@ -2,21 +2,20 @@
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import json
 import sys
 import tempfile
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 
 import duckdb
 import pytest
 from inspect_ai.event import timeline_build
 from inspect_ai.log import read_eval_log, write_eval_log
 from inspect_ai.model import ModelOutput
-from inspect_scout import Scanner, llm_scanner, scan, scanner
+from inspect_scout import Loader, Scanner, llm_scanner, loader, scan, scanner
 from inspect_scout._concurrency.common import ScannerJob
 from inspect_scout._scan import _scan_one
 from inspect_scout._scanner.result import ReferenceTranscript, Result
@@ -233,6 +232,58 @@ def test_reference_mode_materialized_path_records_reference() -> None:
         assert content == TranscriptContent(messages="all").to_json()
 
 
+@loader(name="first_message_loader", messages="all")
+def _first_message_loader() -> Loader[Transcript]:
+    async def load(transcript: Transcript) -> AsyncIterator[Transcript]:
+        yield transcript.model_copy(update={"messages": transcript.messages[:1]})
+
+    return load
+
+
+def test_reference_mode_records_custom_loader_output_inline() -> None:
+    """A custom loader's transcript is recorded inline, not by reference.
+
+    The loader may change what it yields, and resolving a reference re-reads
+    the unmodified source, so a reference would misreport the scanner's input.
+    """
+
+    @scanner(name="probe", loader=_first_message_loader())
+    def probe() -> Scanner[Transcript]:
+        async def scan_fn(t: Transcript) -> Result:
+            return Result(value=len(t.messages))
+
+        return scan_fn
+
+    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    with tempfile.TemporaryDirectory() as scans:
+        status = scan(
+            scanners=[probe()],
+            transcripts=transcripts_from(logs_dir),
+            scans=scans,
+            limit=1,
+            max_processes=1,
+            record_input="reference",
+            display="none",
+        )
+        assert status.complete
+        assert status.location is not None
+
+        files = list(Path(status.location).rglob("*.parquet"))
+        assert files
+        rows = (
+            duckdb.connect()
+            .execute(
+                "SELECT input, input_storage FROM read_parquet(?)",
+                [files[0].as_posix()],
+            )
+            .fetchall()
+        )
+        assert len(rows) == 1
+        input_cell, storage = rows[0]
+        assert storage == "inline"
+        assert len(json.loads(input_cell)["messages"]) == 1
+
+
 def test_content_filters_round_trip_through_json() -> None:
     content = TranscriptContent(
         messages="all", events=["model"], timeline=True, metadata=False
@@ -298,9 +349,7 @@ def test_resolve_round_trips_what_the_scanner_saw(tmp_path: Path) -> None:
         )
         .fetchall()
     )
-    resolved = asyncio.run(
-        resolve_input_reference(dict(zip(columns, values, strict=True)))
-    )
+    resolved = resolve_input_reference(dict(zip(columns, values, strict=True)))
 
     (saw,) = seen
     assert saw.messages and saw.events
@@ -312,7 +361,7 @@ def test_resolve_round_trips_what_the_scanner_saw(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_resolve_from_explicit_transcripts_location() -> None:
     """`transcripts=` overrides a stale/unreadable `transcript_source_uri`."""
-    from inspect_scout import resolve_input_reference
+    from inspect_scout.aio import resolve_input_reference_async
 
     logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
     async with transcripts_from(logs_dir).reader() as reader:
@@ -323,7 +372,7 @@ async def test_resolve_from_explicit_transcripts_location() -> None:
         "transcript_id": info.transcript_id,
         "input_content": TranscriptContent(messages="all").to_json(),
     }
-    resolved = await resolve_input_reference(row, transcripts=str(logs_dir))
+    resolved = await resolve_input_reference_async(row, transcripts=str(logs_dir))
     assert resolved.transcript_id == info.transcript_id
     assert resolved.messages
 
@@ -336,7 +385,7 @@ async def test_resolve_closes_the_source_index() -> None:
     a caller's `asyncio.run()` can end without running ("Task was destroyed
     but it is pending!").
     """
-    from inspect_scout import resolve_input_reference
+    from inspect_scout.aio import resolve_input_reference_async
 
     logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
     async with transcripts_from(logs_dir).reader() as reader:
@@ -352,7 +401,7 @@ async def test_resolve_closes_the_source_index() -> None:
 
     sys.set_asyncgen_hooks(firstiter=hooks.firstiter, finalizer=finalizer)
     try:
-        await resolve_input_reference(
+        await resolve_input_reference_async(
             {
                 "input_storage": "reference",
                 "transcript_source_uri": str(logs_dir),
@@ -368,12 +417,12 @@ async def test_resolve_closes_the_source_index() -> None:
 @pytest.mark.asyncio
 async def test_resolve_raises_when_transcript_is_not_in_source() -> None:
     """A replaced log must fail loudly rather than resolve to another sample."""
-    from inspect_scout import resolve_input_reference
+    from inspect_scout.aio import resolve_input_reference_async
 
     logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
     log = sorted(logs_dir.glob("*.eval"))[0]
     with pytest.raises(ValueError, match="not found"):
-        await resolve_input_reference(
+        await resolve_input_reference_async(
             {
                 "input_storage": "reference",
                 "transcript_source_uri": str(log),
@@ -381,3 +430,27 @@ async def test_resolve_raises_when_transcript_is_not_in_source() -> None:
                 "input_content": None,
             }
         )
+
+
+@pytest.mark.asyncio
+async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
+    """NULL filters mean full content; a row without the column is refused.
+
+    Reading a missing column as NULL would return more than the scanner read
+    whenever a query left the column out.
+    """
+    from inspect_scout.aio import resolve_input_reference_async
+
+    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    async with transcripts_from(logs_dir).reader() as reader:
+        info = [i async for i in reader.index()][0]
+    row = {
+        "input_storage": "reference",
+        "transcript_source_uri": str(logs_dir),
+        "transcript_id": info.transcript_id,
+    }
+    with pytest.raises(ValueError, match="no input_content column"):
+        await resolve_input_reference_async(row)
+
+    resolved = await resolve_input_reference_async({**row, "input_content": None})
+    assert resolved.messages and resolved.events

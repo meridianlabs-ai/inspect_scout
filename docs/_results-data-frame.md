@@ -105,7 +105,7 @@ status = scan(
 )
 ```
 
-Reference mode covers scanners whose input is a transcript. Message, event and timeline inputs are recorded as copies in either mode. A reference holds the source transcript's location and id and the content filters, nothing more. A scanner whose custom loader yields several transcripts for one source transcript therefore gets the same reference on each of those rows, and resolving it returns the source transcript rather than the item the loader yielded.
+Reference mode covers scanners whose input is a transcript. A reference holds the source transcript's location and id and the content filters, nothing more. Scanners whose input is a message, event or timeline, and scanners with a custom `@loader` (which may change the transcript it yields), record their input inline in either mode. The one exception is a transcript yielded by a custom `@loader` whose serialized form exceeds the parquet cell cap: it is recorded as a reference with full content, so resolving it returns the source transcript rather than what the loader yielded.
 
 Whether a row is a copy or a reference is visible in the `input_storage` column, and the two other input columns are populated accordingly:
 
@@ -121,14 +121,18 @@ A `record_input="reference"` scan also records `transcript_metadata` thinned, si
 
 Even a `record_input="copy"` scan can produce reference rows: when a transcript's serialized input is too large to store inline, or otherwise can't be read, Scout degrades that row to a reference rather than failing the scan. Filter by `input_storage == "reference"` to find these rows regardless of the scan's `record_input` setting.
 
-Use `resolve_input_reference()` to turn a reference row back into the `Transcript` the scanner saw. It re-reads the source named by `transcript_source_uri`, selects the sample by `transcript_id`, and applies the recorded `input_content` filters. It's an `async` function, and it accepts any mapping of column name to value — for example a row obtained from the `duckdb` connection returned by `scan_results_db()`, or from a record batch returned by `scan_results_arrow()`:
+Use `resolve_input_reference()` to turn a reference row back into the `Transcript` the scanner saw. It re-reads the source named by `transcript_source_uri`, selects the sample by `transcript_id`, and applies the recorded `input_content` filters. It accepts any mapping of column name to value — for example a row obtained from the `duckdb` connection returned by `scan_results_db()`, or from a record batch returned by `scan_results_arrow()`:
 
 ``` python
 from inspect_scout import resolve_input_reference
 
 if row.get("input_storage") == "reference":
-    transcript = await resolve_input_reference(row)
+    transcript = resolve_input_reference(row)
 ```
+
+In async code, use `resolve_input_reference_async()` from `inspect_scout.aio`.
+
+The row must include the `input_content` column, whether or not its value is NULL: a row without it (for example from a query that selects only some columns) raises a `ValueError` rather than resolving to full content.
 
 If the scan read a transcript database, `transcript_source_uri` is each transcript's original source (e.g. the `.eval` it was imported from) rather than the database. Pass the database location instead with `resolve_input_reference(row, transcripts="<database location>")`.
 

@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import sys
 import tempfile
+from collections.abc import AsyncGenerator
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pytest
@@ -323,6 +326,43 @@ async def test_resolve_from_explicit_transcripts_location() -> None:
     resolved = await resolve_input_reference(row, transcripts=str(logs_dir))
     assert resolved.transcript_id == info.transcript_id
     assert resolved.messages
+
+
+@pytest.mark.asyncio
+async def test_resolve_closes_the_source_index() -> None:
+    """The index is closed on return, not left for the garbage collector.
+
+    The event loop closes a collected generator in a task of its own, which
+    a caller's `asyncio.run()` can end without running ("Task was destroyed
+    but it is pending!").
+    """
+    from inspect_scout import resolve_input_reference
+
+    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    async with transcripts_from(logs_dir).reader() as reader:
+        info = [i async for i in reader.index()][0]
+
+    collected: list[AsyncGenerator[Any, Any]] = []
+    hooks = sys.get_asyncgen_hooks()
+
+    def finalizer(generator: AsyncGenerator[Any, Any]) -> None:
+        collected.append(generator)
+        if hooks.finalizer is not None:
+            hooks.finalizer(generator)
+
+    sys.set_asyncgen_hooks(firstiter=hooks.firstiter, finalizer=finalizer)
+    try:
+        await resolve_input_reference(
+            {
+                "input_storage": "reference",
+                "transcript_source_uri": str(logs_dir),
+                "transcript_id": info.transcript_id,
+                "input_content": TranscriptContent(messages="all").to_json(),
+            }
+        )
+    finally:
+        sys.set_asyncgen_hooks(firstiter=hooks.firstiter, finalizer=hooks.finalizer)
+    assert collected == []
 
 
 @pytest.mark.asyncio

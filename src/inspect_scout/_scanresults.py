@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Mapping, Sequence
 from logging import getLogger
 from typing import Any, Literal
 
@@ -74,11 +74,18 @@ async def resolve_input_reference(
         else TranscriptContent(messages="all", events="all", timeline=None)
     )
     async with transcripts_from(str(source_uri)).reader() as reader:
-        async for info in reader.index():
-            if info.transcript_id == transcript_id:
-                # A read can return more than `content` asks for (an eval
-                # log's stored timelines); the scan filtered that out.
-                return filter_transcript(await reader.read(info, content), content)
+        index = reader.index()
+        try:
+            async for info in index:
+                if info.transcript_id == transcript_id:
+                    # A read can return more than `content` asks for (an eval
+                    # log's stored timelines); the scan filtered that out.
+                    return filter_transcript(await reader.read(info, content), content)
+        finally:
+            # Returning early leaves the index open. Close it in this task,
+            # or the garbage collector closes it later, in some other task.
+            if isinstance(index, AsyncGenerator):
+                await index.aclose()
     raise ValueError(
         f"transcript {transcript_id} not found in {source_uri} "
         "(the source may have been replaced)"

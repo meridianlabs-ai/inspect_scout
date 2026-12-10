@@ -23,7 +23,7 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from types import TracebackType
-from typing import IO, Any, cast
+from typing import IO, Any, NamedTuple, cast
 
 import pyarrow.parquet as pq
 import zstandard
@@ -81,8 +81,13 @@ of a small read once locate() stopped doing so.
 # --- thrift compact protocol (just enough for PageHeader) ---
 
 
-def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
-    """Read one LEB128 varint at `pos`; returns (value, position after it).
+class _Varint(NamedTuple):
+    value: int
+    end: int
+
+
+def _read_varint(data: bytes, pos: int) -> _Varint:
+    """Read one LEB128 varint at `pos`; `end` is the position after it.
 
     Raises IndexError when the varint runs past the end of `data`.
     """
@@ -93,7 +98,7 @@ def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
         pos += 1
         result |= (b & 0x7F) << shift
         if not (b & 0x80):
-            return result, pos
+            return _Varint(value=result, end=pos)
         shift += 7
 
 
@@ -108,8 +113,9 @@ class _ThriftReader:
         return b
 
     def varint(self) -> int:
-        result, self.pos = _read_varint(self.buf, self.pos)
-        return result
+        varint = _read_varint(self.buf, self.pos)
+        self.pos = varint.end
+        return varint.value
 
     def zigzag(self) -> int:
         n = self.varint()
@@ -352,7 +358,8 @@ def _decode_rle_hybrid(data: bytes, bit_width: int, count: int) -> list[int]:
     out: list[int] = []
     pos = 0
     while pos < len(data) and len(out) < count:
-        header, pos = _read_varint(data, pos)
+        varint = _read_varint(data, pos)
+        header, pos = varint.value, varint.end
         if header & 1:  # bit-packed: (header >> 1) groups of 8 values
             n_groups = header >> 1
             n_bytes = n_groups * bit_width

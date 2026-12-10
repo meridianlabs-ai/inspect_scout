@@ -534,7 +534,7 @@ def test_materialized_handle_takes_the_batch_path() -> None:
     "make_transcript",
     [
         pytest.param(agentic_transcript, id="timeline"),
-        pytest.param(_score_only_transcript, id="flat"),
+        pytest.param(_flat_trim_transcript, id="flat"),
     ],
 )
 async def test_streamed_events_scan_projects_every_event_pass(

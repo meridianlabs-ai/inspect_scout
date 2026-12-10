@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from logging import getLogger
 from typing import Any, Literal, Mapping, cast
 
+import pandas as pd
 import zstandard
 from inspect_ai._util.async_zip import (
     AsyncZipReader,
@@ -88,15 +89,19 @@ class InputReference:
             raise InputReferenceUnavailable(
                 "not_found", "The result row does not identify its transcript."
             )
-        # A pandas row carries a NULL as NaN, so check for a non-empty string.
-        content_json = row.get("input_content")
+        # NULL means the filters were not recorded; a pandas row carries it as
+        # NaN or NA. No value, or one that is not the stored JSON string, is
+        # refused: full content would be more than the scanner read.
+        content: TranscriptContent | None
         try:
-            content = (
-                TranscriptContent.from_json(content_json)
-                if isinstance(content_json, str) and content_json
-                else None
-            )
-        except (ValueError, AttributeError) as ex:
+            content_json = row["input_content"]
+            if isinstance(content_json, str) and content_json:
+                content = TranscriptContent.from_json(content_json)
+            elif pd.api.types.is_scalar(content_json) and pd.isna(content_json):
+                content = None
+            else:
+                raise ValueError("input_content is neither NULL nor a JSON string")
+        except (KeyError, ValueError, AttributeError) as ex:
             raise InputReferenceUnavailable(
                 "unavailable", "The result row's content filters could not be read."
             ) from ex

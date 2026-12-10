@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from fastapi.testclient import TestClient
@@ -88,6 +89,17 @@ def legacy_inline_row(tmp_path_factory: pytest.TempPathFactory) -> ScanRow:
     return row
 
 
+@pytest.fixture(scope="module")
+def unreadable_content_row(tmp_path_factory: pytest.TempPathFactory) -> ScanRow:
+    """A reference row whose `input_content` is neither NULL nor the stored JSON."""
+    row = _scan(tmp_path_factory.mktemp("scans"), "reference")
+    table = pq.read_table(row.parquet, partitioning=None)
+    index = table.schema.get_field_index("input_content")
+    column = pa.array([""] * len(table), type=table.schema.field(index).type)
+    pq.write_table(table.set_column(index, "input_content", column), row.parquet)
+    return row
+
+
 def _get(client: TestClient, url: str) -> dict[str, Any]:
     response = client.get(url)
     assert response.status_code == 200
@@ -145,6 +157,21 @@ def test_resolution_failure_keeps_the_row(reference_row: ScanRow) -> None:
     assert body["input_error"] == {
         "reason": "forbidden",
         "message": "You can't see this sample.",
+    }
+
+
+def test_unreadable_content_filters_are_unavailable(
+    unreadable_content_row: ScanRow,
+) -> None:
+    client = TestClient(v2_api_app(input_reference_locator=source_uri_locator))
+
+    body = _get(client, unreadable_content_row.url())
+
+    assert body["input"] is None
+    assert body["scan_events"] is not None
+    assert body["input_error"] == {
+        "reason": "unavailable",
+        "message": "The result row's content filters could not be read.",
     }
 
 

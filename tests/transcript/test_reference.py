@@ -593,6 +593,17 @@ async def test_stored_timelines_are_filtered_as_in_copy_mode(
             ),
             id="pandas-null-content",
         ),
+        pytest.param(
+            {"transcript_id": "t1", "input_content": None},
+            InputReference(
+                transcript_id="t1",
+                transcript_source_uri=None,
+                transcript_task_id=None,
+                transcript_task_repeat=None,
+                content=None,
+            ),
+            id="null-content",
+        ),
     ],
 )
 def test_from_row(row: dict[str, Any], expected: InputReference) -> None:
@@ -607,6 +618,18 @@ def test_from_row(row: dict[str, Any], expected: InputReference) -> None:
             {"transcript_id": "t1", "input_content": "{not json"},
             "unavailable",
             id="bad-content",
+        ),
+        # Not NULL: full content would be more than the scanner read.
+        pytest.param({"transcript_id": "t1"}, "unavailable", id="no-content-key"),
+        pytest.param(
+            {"transcript_id": "t1", "input_content": ""},
+            "unavailable",
+            id="empty-content",
+        ),
+        pytest.param(
+            {"transcript_id": "t1", "input_content": {"messages": "all"}},
+            "unavailable",
+            id="decoded-content",
         ),
     ],
 )

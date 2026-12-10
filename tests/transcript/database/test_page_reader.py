@@ -437,6 +437,26 @@ def test_absent_column_raises_value_error(tmp_path: Path) -> None:
             reader.stream_cell(location, "messages")
 
 
+def test_nested_field_does_not_shadow_top_level_column(tmp_path: Path) -> None:
+    """A struct child named like a content column is not read in its place."""
+    path = str(tmp_path / "nested.parquet")
+    extra = pa.struct([pa.field("events", pa.large_string(), nullable=False)])
+    table = pa.table(
+        {
+            "transcript_id": pa.array(["tr_0000"], pa.large_string()),
+            "events": pa.array(['[{"top":"level"}]'], pa.large_string()),
+            "extra": pa.array([{"events": "[]"}], extra),
+        }
+    )
+    pq.write_table(table, path, compression="zstd")
+    with ParquetContentReader(path) as reader:
+        location = reader.locate("tr_0000")
+        assert location is not None
+        cell = reader.stream_cell(location, "events")
+        assert cell is not None
+        assert b"".join(cell) == b'[{"top":"level"}]'
+
+
 def test_init_failure_closes_handles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -548,8 +548,10 @@ class ParquetContentReader:
                 _metadata_cache[path] = metadata
                 while len(_metadata_cache) > _LOCATION_CACHE_MAX_FILES:
                     _metadata_cache.popitem(last=False)
+            # Keyed by path, not name: a nested leaf can share a top-level
+            # column's name, and its path cannot.
             self._column_index = {
-                metadata.schema.column(i).name: i for i in range(metadata.num_columns)
+                metadata.schema.column(i).path: i for i in range(metadata.num_columns)
             }
         except Exception:
             with contextlib.suppress(Exception):

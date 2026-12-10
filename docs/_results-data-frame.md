@@ -119,14 +119,16 @@ A NULL `input_content` on a reference row means the filters weren't available wh
 
 Even a `record_input="copy"` scan can produce reference rows: when a transcript's serialized input is too large to store inline, or otherwise can't be read, Scout degrades that row to a reference rather than failing the scan. Filter by `input_storage == "reference"` to find these rows regardless of the scan's `record_input` setting.
 
-Use `resolve_input_reference()` to turn a reference row back into the `Transcript` the scanner saw. It re-reads the source named by `transcript_source_uri`, selects the sample by `transcript_id`, and applies the recorded `input_content` filters. It's an `async` function, and it accepts any mapping of column name to value — for example a row obtained from the `duckdb` connection returned by `scan_results_db()`, or from a record batch returned by `scan_results_arrow()`:
+Use `resolve_input_reference()` to turn a reference row back into the `Transcript` the scanner saw. It re-reads the source named by `transcript_source_uri`, selects the sample by `transcript_id`, and applies the recorded `input_content` filters. It accepts any mapping of column name to value — for example a row obtained from the `duckdb` connection returned by `scan_results_db()`, or from a record batch returned by `scan_results_arrow()`:
 
 ``` python
 from inspect_scout import resolve_input_reference
 
 if row.get("input_storage") == "reference":
-    transcript = await resolve_input_reference(row)
+    transcript = resolve_input_reference(row)
 ```
+
+In async code, use `resolve_input_reference_async()` from `inspect_scout.aio`.
 
 The row must include the `input_content` column, whether or not its value is NULL: a row without it (for example from a query that selects only some columns) raises a `ValueError` rather than resolving to full content.
 

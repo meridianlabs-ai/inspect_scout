@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import json
 import sys
@@ -350,9 +349,7 @@ def test_resolve_round_trips_what_the_scanner_saw(tmp_path: Path) -> None:
         )
         .fetchall()
     )
-    resolved = asyncio.run(
-        resolve_input_reference(dict(zip(columns, values, strict=True)))
-    )
+    resolved = resolve_input_reference(dict(zip(columns, values, strict=True)))
 
     (saw,) = seen
     assert saw.messages and saw.events
@@ -364,7 +361,7 @@ def test_resolve_round_trips_what_the_scanner_saw(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_resolve_from_explicit_transcripts_location() -> None:
     """`transcripts=` overrides a stale/unreadable `transcript_source_uri`."""
-    from inspect_scout import resolve_input_reference
+    from inspect_scout.aio import resolve_input_reference_async
 
     logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
     async with transcripts_from(logs_dir).reader() as reader:
@@ -375,7 +372,7 @@ async def test_resolve_from_explicit_transcripts_location() -> None:
         "transcript_id": info.transcript_id,
         "input_content": TranscriptContent(messages="all").to_json(),
     }
-    resolved = await resolve_input_reference(row, transcripts=str(logs_dir))
+    resolved = await resolve_input_reference_async(row, transcripts=str(logs_dir))
     assert resolved.transcript_id == info.transcript_id
     assert resolved.messages
 
@@ -388,7 +385,7 @@ async def test_resolve_closes_the_source_index() -> None:
     a caller's `asyncio.run()` can end without running ("Task was destroyed
     but it is pending!").
     """
-    from inspect_scout import resolve_input_reference
+    from inspect_scout.aio import resolve_input_reference_async
 
     logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
     async with transcripts_from(logs_dir).reader() as reader:
@@ -404,7 +401,7 @@ async def test_resolve_closes_the_source_index() -> None:
 
     sys.set_asyncgen_hooks(firstiter=hooks.firstiter, finalizer=finalizer)
     try:
-        await resolve_input_reference(
+        await resolve_input_reference_async(
             {
                 "input_storage": "reference",
                 "transcript_source_uri": str(logs_dir),
@@ -420,12 +417,12 @@ async def test_resolve_closes_the_source_index() -> None:
 @pytest.mark.asyncio
 async def test_resolve_raises_when_transcript_is_not_in_source() -> None:
     """A replaced log must fail loudly rather than resolve to another sample."""
-    from inspect_scout import resolve_input_reference
+    from inspect_scout.aio import resolve_input_reference_async
 
     logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
     log = sorted(logs_dir.glob("*.eval"))[0]
     with pytest.raises(ValueError, match="not found"):
-        await resolve_input_reference(
+        await resolve_input_reference_async(
             {
                 "input_storage": "reference",
                 "transcript_source_uri": str(log),
@@ -442,7 +439,7 @@ async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
     Reading a missing column as NULL would return more than the scanner read
     whenever a query left the column out.
     """
-    from inspect_scout import resolve_input_reference
+    from inspect_scout.aio import resolve_input_reference_async
 
     logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
     async with transcripts_from(logs_dir).reader() as reader:
@@ -453,7 +450,7 @@ async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
         "transcript_id": info.transcript_id,
     }
     with pytest.raises(ValueError, match="no input_content column"):
-        await resolve_input_reference(row)
+        await resolve_input_reference_async(row)
 
-    resolved = await resolve_input_reference({**row, "input_content": None})
+    resolved = await resolve_input_reference_async({**row, "input_content": None})
     assert resolved.messages and resolved.events

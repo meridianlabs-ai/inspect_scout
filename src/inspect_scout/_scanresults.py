@@ -31,7 +31,43 @@ from ._validation.validate import is_positive_value
 logger = getLogger(__name__)
 
 
-async def resolve_input_reference(
+def resolve_input_reference(
+    row: Mapping[str, Any], transcripts: str | None = None
+) -> Transcript:
+    """Resolve a reference result row back into the transcript the scanner saw.
+
+    Re-reads the transcript from `transcript_source_uri`, selecting the sample
+    by `transcript_id` (the sample uuid) and applying the content filters in
+    `input_content`. A NULL `input_content` resolves to full content; filters
+    that are all `null` resolve to an empty transcript, as the scan saw it.
+    The row must have the `input_content` column, NULL or not.
+    A transcript yielded by a custom loader is recorded as a copy, so its row
+    is not a reference. The exception is one too large to store inline: its
+    row resolves to the source transcript, not the item the loader yielded.
+
+    Args:
+        row: A result row (any mapping of column name to value).
+        transcripts: Transcripts location to resolve from instead of the
+            row's `transcript_source_uri`. Pass the scan's transcripts
+            database location when the scan read a transcript database:
+            there `transcript_source_uri` is the transcript's original
+            source (e.g. the `.eval` it was imported from), which may have
+            moved or not be readable as a transcripts location at all.
+
+    Raises:
+        ValueError: If `row` is not a reference row (`input_storage !=
+            "reference"`), the row has no `transcript_id` or
+            `transcript_source_uri` to resolve from, the row has no
+            `input_content` column (e.g. the query that produced it left
+            the column out), or `transcript_id` is not found in the source
+            (e.g. the source was replaced since the scan ran). Genuine read
+            errors from the source (missing file, credentials, etc.)
+            propagate as themselves.
+    """
+    return run_coroutine(resolve_input_reference_async(row, transcripts))
+
+
+async def resolve_input_reference_async(
     row: Mapping[str, Any], transcripts: str | None = None
 ) -> Transcript:
     """Resolve a reference result row back into the transcript the scanner saw.

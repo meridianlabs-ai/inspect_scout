@@ -246,7 +246,7 @@ def test_reference_mode_handle_path_records_reference() -> None:
         input_cell, storage, content, source_uri, transcript_id = rows[0]
         assert input_cell is None
         assert storage == "reference"
-        assert content is not None and "messages" in content
+        assert content == TranscriptContent(messages="all", events="all").to_json()
         assert source_uri and transcript_id
 
 
@@ -259,12 +259,6 @@ def test_reference_mode_materialized_path_records_reference() -> None:
         async def scan_fn(t: Transcript) -> Result:
             return Result(value=len(t.messages))
 
-        # This module's `from __future__ import annotations` makes
-        # `scan_fn`'s parameter annotation a string at runtime, but
-        # `create_implicit_loader` reads `inspect.signature(...).annotation`
-        # directly (no `get_type_hints`); restore the real class so it
-        # recognizes the identity (materializing) loader.
-        scan_fn.__annotations__["t"] = Transcript
         return scan_fn
 
     logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
@@ -384,8 +378,6 @@ def test_resolve_round_trips_what_the_scanner_saw(tmp_path: Path) -> None:
             seen.append(t)
             return Result(value=len(t.messages))
 
-        # See `test_reference_mode_materialized_path_records_reference`.
-        scan_fn.__annotations__["t"] = Transcript
         return scan_fn
 
     status = scan(
@@ -586,8 +578,6 @@ def test_reference_resolves_to_the_metadata_the_scanner_received(
                 seen[name] = t.metadata["sample_metadata"]["big"]
                 return Result(value=1)
 
-            # See `test_reference_mode_materialized_path_records_reference`.
-            scan_fn.__annotations__["t"] = Transcript
             return scan_fn
 
         return factory()

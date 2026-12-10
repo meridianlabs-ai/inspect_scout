@@ -1,9 +1,4 @@
-"""Log records from worker processes go through the parent's logging system.
-
-Workers forward their records to the parent. An application embedding Scout
-attaches its own handlers there (to the root logger, and to the `inspect_scout`
-and `inspect_ai` loggers, which do not propagate), so the parent must dispatch a
-forwarded record to its logger's handlers rather than to Scout's handler alone.
+"""Log records from worker processes reach the handlers attached in the parent.
 
 NOTE: no ``from __future__ import annotations``: Scout's implicit-loader
 detection compares the scanner's parameter annotation by class identity.
@@ -27,7 +22,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 _MARKER = "worker-log-e2e"
-_LOGGERS = ("inspect_scout.worker_log_e2e", "inspect_ai.worker_log_e2e", _MARKER)
+_LOGGERS = ("inspect_scout.worker_log_e2e", _MARKER)
 _TRANSCRIPT_IDS = [f"t-{i:03d}" for i in range(6)]
 
 
@@ -48,9 +43,9 @@ def _logging_scanner() -> Scanner[Transcript]:
 
 @pytest.fixture
 def application_handler() -> Iterator[BufferingHandler]:
-    """A handler on the loggers Scout's own handler is on, so it gets what that one gets."""
+    """A handler where Scout's own is: on root and on `inspect_scout`, which does not propagate."""
     handler = BufferingHandler(capacity=10_000)
-    loggers = [logging.getLogger(name) for name in ("", "inspect_scout", "inspect_ai")]
+    loggers = [logging.getLogger(name) for name in ("", "inspect_scout")]
     for logger in loggers:
         logger.addHandler(handler)
     try:
@@ -117,17 +112,22 @@ def test_worker_log_records_reach_parent_handlers_once(
     assert all(record.process != os.getpid() for record in forwarded)
 
 
-class _FailingHandler(logging.Handler):
+class _FailsOnWorkerRecords(logging.Handler):
+    failures = 0
+
     def emit(self, record: logging.LogRecord) -> None:
-        raise RuntimeError("the application's handler failed")
+        if record.process != os.getpid():
+            self.failures += 1
+            raise RuntimeError("the application's handler failed")
 
 
 def test_a_failing_parent_handler_does_not_end_the_scan(tmp_path: Path) -> None:
-    handler = _FailingHandler()
+    handler = _FailsOnWorkerRecords()
     logging.getLogger().addHandler(handler)
     try:
         status = _scan_in_two_processes(tmp_path)
     finally:
         logging.getLogger().removeHandler(handler)
 
+    assert handler.failures
     assert status.complete

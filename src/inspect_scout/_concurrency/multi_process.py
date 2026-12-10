@@ -292,14 +292,13 @@ def multi_process_strategy(
                                 update_metrics(sum_metrics(all_metrics.values()))
 
                         case LoggingItem(record):
-                            # Through the logger, so that every handler attached in
-                            # this process sees a worker's records, not only ours.
+                            # Through the logger, so the application's handlers see
+                            # a worker's records too.
                             try:
                                 logging.getLogger(record.name).handle(record)
                             except Exception:
-                                # A handler or filter failed. That loses the record;
-                                # it must not end the scan. Reported as the standard
-                                # library reports a handler's own error.
+                                # A failing handler or filter must not end the scan.
+                                # Reported as logging reports a handler's own error.
                                 if logging.raiseExceptions:
                                     traceback.print_exc()
 

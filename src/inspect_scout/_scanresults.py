@@ -60,7 +60,8 @@ def resolve_input_reference(
             "reference"`), the row has no `transcript_id` or
             `transcript_source_uri` to resolve from, the row has no
             `input_content` column (e.g. the query that produced it left
-            the column out), or `transcript_id` is not found in the source
+            the column out) or holds anything there but the stored JSON
+            string or NULL, or `transcript_id` is not found in the source
             (e.g. the source was replaced since the scan ran; a process that
             opened that eval log before it was replaced still reads it
             through its cached index, so there the read fails with a decode
@@ -99,7 +100,8 @@ async def resolve_input_reference_async(
             "reference"`), the row has no `transcript_id` or
             `transcript_source_uri` to resolve from, the row has no
             `input_content` column (e.g. the query that produced it left
-            the column out), or `transcript_id` is not found in the source
+            the column out) or holds anything there but the stored JSON
+            string or NULL, or `transcript_id` is not found in the source
             (e.g. the source was replaced since the scan ran; a process that
             opened that eval log before it was replaced still reads it
             through its cached index, so there the read fails with a decode
@@ -125,12 +127,18 @@ async def resolve_input_reference_async(
             "exclude_columns names it)."
         )
     content_json = row["input_content"]
-    # A DataFrame row surfaces NULL as NaN, which is truthy.
-    content = (
-        TranscriptContent.from_json(content_json)
-        if isinstance(content_json, str) and content_json
-        else TranscriptContent(messages="all", events="all", timeline=None)
-    )
+    if isinstance(content_json, str) and content_json:
+        content = TranscriptContent.from_json(content_json)
+    elif pd.api.types.is_scalar(content_json) and pd.isna(content_json):
+        # NULL, which a DataFrame row surfaces as NA or NaN.
+        content = TranscriptContent(messages="all", events="all", timeline=None)
+    else:
+        # Not NULL either: full content would be more than the scanner read.
+        raise ValueError(
+            "reference row's input_content is neither a JSON string nor NULL "
+            f"(got {repr(content_json)[:80]}), so the content the scanner "
+            "read is unknown. Pass the column's value as stored."
+        )
     source = transcripts_from(str(source_uri)).where(
         Column("transcript_id") == transcript_id
     )

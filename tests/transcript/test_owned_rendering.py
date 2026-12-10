@@ -267,3 +267,43 @@ def test_branch_splices_at_an_anchor_event_not_only_a_message_id() -> None:
     assert texts.index("a1") < alt_pos < texts.index("a2"), (
         "branch must splice at its anchor, not append after the last turn"
     )
+
+
+def test_branches_anchored_after_the_same_turn_keep_their_order() -> None:
+    """Two forks after one turn have different anchors that resolve to one index."""
+    owner, _ = _cumulative_owner()
+
+    def mk_branch(anchor_id: str, text: str) -> TimelineSpan:
+        out = ModelOutput.from_content(model="mockllm", content=text)
+        branch = _span_of(
+            anchor_id,
+            "branch",
+            [
+                BranchEvent(from_anchor=anchor_id),
+                _model_event([ChatMessageUser(content="bq")], out),
+            ],
+        )
+        return branch.model_copy(update={"branched_from": anchor_id})
+
+    content = list(owner.content)
+    owner_wrapped = owner.model_copy(
+        update={
+            "content": [
+                content[0],
+                TimelineEvent(event=AnchorEvent(anchor_id="anchor-1")),
+                TimelineEvent(event=AnchorEvent(anchor_id="anchor-2")),
+                *content[1:],
+            ],
+            "branches": [mk_branch("anchor-1", "ALT1"), mk_branch("anchor-2", "ALT2")],
+        }
+    )
+
+    [rendered] = _render(owner_wrapped, events=[])
+    assert _texts(rendered) == [
+        "task",
+        "a1",
+        "MODEL (BRANCH):\nALT1\n",
+        "MODEL (BRANCH):\nALT2\n",
+        "next",
+        "a2",
+    ]

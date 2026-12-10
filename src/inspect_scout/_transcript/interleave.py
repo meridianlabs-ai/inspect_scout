@@ -467,8 +467,10 @@ def _splice_branches(
     matched: list[tuple[str, int]] = [
         (key, idx) for key, idx in resolved if idx is not None
     ]
-    # Back-to-front so earlier insertions don't shift later indexes.
-    for key, idx in sorted(matched, key=lambda pair: pair[1], reverse=True):
+    # Back-to-front so earlier insertions don't shift later indexes. Keys that
+    # resolve to one index go in last-first (the sort is stable), which leaves
+    # them in document order.
+    for key, idx in sorted(reversed(matched), key=lambda pair: pair[1], reverse=True):
         spliced[idx:idx] = groups[key]
     for unmatched_key, unmatched_idx in resolved:
         if unmatched_idx is None:

@@ -30,7 +30,11 @@ def grep_scanner(
     - Messages are searched if `transcript.messages` is populated
     - Events are searched if `transcript.events` is populated
     - Control population via `@scanner(messages=..., events=...)`
-    - Sample metadata is not read: transcripts carry the log's summary metadata
+    - Sample metadata is never searched. Passed directly to `scan()`,
+      `grep_scanner` declines it (`metadata=False`): transcripts carry the
+      log's summary metadata when every scanner in the scan declines. A
+      `@scanner` that wraps `grep_scanner` declines only if it passes
+      `metadata=False` itself
 
     Args:
         pattern: Pattern(s) to search for. Can be:

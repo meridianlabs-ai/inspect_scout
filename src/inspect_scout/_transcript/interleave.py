@@ -662,7 +662,10 @@ async def stream_interleave_events(
                 compaction_spans.add(
                     None if event.span_id is None else SpanId(event.span_id)
                 )
-                skeleton.append((position, event))
+                # An edit ends no region, so it must not split the run of
+                # ModelEvents collapsed below.
+                if event.type != "edit":
+                    skeleton.append((position, event))
             elif isinstance(event, ModelEvent):
                 # `span_messages` reads only each region's first ModelEvent
                 # (the trim prefix) and its last; mirror any change there.

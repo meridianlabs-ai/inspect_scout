@@ -172,6 +172,21 @@ def _flat_trim_transcript() -> Transcript:
     )
 
 
+def _flat_edit_transcript() -> Transcript:
+    """`_flat_trim_transcript` with an edit in the trim's place, which ends no region."""
+    transcript = _flat_trim_transcript()
+    return transcript.model_copy(
+        update={
+            "events": [
+                e.model_copy(update={"type": "edit"})
+                if isinstance(e, CompactionEvent)
+                else e
+                for e in transcript.events
+            ]
+        }
+    )
+
+
 def _spooled_handle_for(
     transcript: Transcript, spool_dir: Path, *, pooled: bool = False
 ) -> SpooledTranscriptHandle:
@@ -371,6 +386,13 @@ def _yes_model() -> Model:
             False,
             id="events-param-flat-trim-uuidless",
         ),
+        pytest.param(
+            _flat_edit_transcript,
+            {"events": ["score"]},
+            1,
+            False,
+            id="events-param-flat-edit",
+        ),
     ],
 )
 async def test_handle_scan_equivalent_to_transcript_scan(
@@ -565,3 +587,36 @@ async def test_streamed_events_scan_projects_every_event_pass(
     await _scan(scan_fn, _spooled_handle_for(make_transcript(), tmp_path, pooled=True))
     assert len(projections) >= 2
     assert None not in projections
+
+
+@pytest.mark.anyio
+async def test_flat_events_scan_reads_inputs_only_at_region_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An edit compaction ends no region, so the calls beside it keep their inputs unread.
+
+    Reading them would render the same prompts while holding every such
+    input in memory at once.
+    """
+    transcript = _flat_edit_transcript()
+    model_uuids = [e.uuid for e in transcript.events if isinstance(e, ModelEvent)]
+    read_with_input: set[str | None] = set()
+
+    def spy(
+        result: StreamParseResult, project: EventProjection | None = None
+    ) -> Iterator[Event]:
+        for event in replay_events(result, project):
+            if isinstance(event, ModelEvent) and event.input:
+                read_with_input.add(event.uuid)
+            yield event
+
+    monkeypatch.setattr("inspect_scout._transcript.handle.replay_events", spy)
+    scan_fn = llm_scanner(
+        question="Is this helpful?",
+        answer="boolean",
+        model=_yes_model(),
+        events=["score"],
+    )
+    await _scan(scan_fn, _spooled_handle_for(transcript, tmp_path, pooled=True))
+    assert len(model_uuids) == 4
+    assert read_with_input == {model_uuids[0], model_uuids[-1]}

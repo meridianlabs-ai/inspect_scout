@@ -232,9 +232,11 @@ async def test_file_missing_columns_reads_with_defaults(
         write_statistics=True,
     )
     infos = [info async for info in db.select()]
-    via_reader = {
-        info.transcript_id: await collect_messages_events(db, info) for info in infos
-    }
+    with assert_no_fallback(monkeypatch):
+        via_reader = {
+            info.transcript_id: await collect_messages_events(db, info)
+            for info in infos
+        }
     for payload in via_reader.values():
         parsed = json.loads(payload)
         assert parsed["events_data"] is None

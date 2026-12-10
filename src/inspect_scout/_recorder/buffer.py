@@ -689,8 +689,8 @@ _SERIALIZED_INPUT_COLUMNS = frozenset({"input", "input_data"})
 
 def _transcript_metadata_column(transcript: TranscriptInfo, *, thin: bool) -> Any:
     if thin:
-        # Reference rows are resolved from the source transcript, which holds the full
-        # metadata; skip serializing it at all (it can be gigabytes).
+        # A reference scan: the source transcript holds the full metadata, so skip
+        # serializing it at all (it can be gigabytes).
         return _normalize_scalar(
             "transcript_metadata", _thin_metadata(transcript.metadata)
         )

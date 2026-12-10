@@ -459,17 +459,22 @@ def _output_only_model_event(event: ModelEvent) -> ModelEvent:
     """Copy of `event` keeping only its first-choice output message.
 
     Enough for `_AnchorWalk` to render (or exclude) an off-thread event,
-    without retaining its potentially huge `input`, `tools`, or other choices.
+    without retaining its potentially huge `input`, `tools`, logprobs, or
+    other choices.
     `output_only_projection` mirrors the fields read here; change both together.
     """
     output = event.output
+    choices = [
+        choice.model_copy(update={"logprobs": None, "prompt_logprobs": None})
+        for choice in output.choices[:1]
+    ]
     return event.model_copy(
         update={
             "input": [],
             "input_refs": None,
             "tools": [],
             "call": None,
-            "output": output.model_copy(update={"choices": output.choices[:1]}),
+            "output": output.model_copy(update={"choices": choices}),
         }
     )
 

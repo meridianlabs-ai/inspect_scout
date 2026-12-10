@@ -24,6 +24,8 @@ from inspect_ai.model import (
     ChatMessageSystem,
     ChatMessageUser,
     GenerateConfig,
+    Logprob,
+    Logprobs,
     ModelOutput,
 )
 from inspect_scout._transcript.interleave import (
@@ -595,6 +597,23 @@ async def test_branch_resolution_never_uses_input_ids() -> None:
     _, text = streamed[0]
     assert "BRANCH-ALT" in text
     assert text.index("BRANCH-ALT") > text.index("a1")  # appended, not spliced
+
+
+def test_output_only_copy_drops_logprobs() -> None:
+    """Pass 2 holds a copy of every unselected ModelEvent, so each stays small.
+
+    Per-token logprob tables can dwarf the output message the copy is kept for.
+    """
+    event = _last_model_event(agentic_events())
+    choice = event.output.choices[0]
+    choice.logprobs = Logprobs(content=[Logprob(token="t", logprob=-0.1)])
+    choice.prompt_logprobs = choice.logprobs
+
+    kept = _output_only_model_event(event).output.choices[0]
+
+    assert kept.message == choice.message
+    assert kept.logprobs is None
+    assert kept.prompt_logprobs is None
 
 
 def _log_sample(log: Path) -> tuple[list[Event], dict[str, str]]:

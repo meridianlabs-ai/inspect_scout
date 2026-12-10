@@ -19,7 +19,7 @@ from ._recorder.recorder import (
     ScanResultsDF,
     Status,
 )
-from ._transcript.factory import transcripts_from
+from ._transcript.factory import _location_type, transcripts_from
 from ._transcript.json.reducer import (
     ATTACHMENT_PREFIX,
     ATTACHMENT_PREFIX_LEN,
@@ -65,9 +65,10 @@ def resolve_input_reference(
             (e.g. the source was replaced since the scan ran; a process that
             opened that eval log before it was replaced still reads it
             through its cached index, so there the read fails with a decode
-            error or returns the replacement's content instead). Genuine
-            read errors from the source (missing file, credentials, etc.)
-            propagate as themselves.
+            error or returns the replacement's content instead; or the
+            source is a local transcript database location that does not
+            exist, which is not created). Genuine read errors from the source
+            (missing log file, credentials, etc.) propagate as themselves.
     """
     return run_coroutine(resolve_input_reference_async(row, transcripts))
 
@@ -105,9 +106,10 @@ async def resolve_input_reference_async(
             (e.g. the source was replaced since the scan ran; a process that
             opened that eval log before it was replaced still reads it
             through its cached index, so there the read fails with a decode
-            error or returns the replacement's content instead). Genuine
-            read errors from the source (missing file, credentials, etc.)
-            propagate as themselves.
+            error or returns the replacement's content instead; or the
+            source is a local transcript database location that does not
+            exist, which is not created). Genuine read errors from the source
+            (missing log file, credentials, etc.) propagate as themselves.
     """
     if row.get("input_storage") != "reference":
         raise ValueError("row is not a reference (input_storage != 'reference')")
@@ -131,7 +133,7 @@ async def resolve_input_reference_async(
         content = TranscriptContent.from_json(content_json)
     elif pd.api.types.is_scalar(content_json) and pd.isna(content_json):
         # NULL, which a DataFrame row surfaces as NA or NaN.
-        content = TranscriptContent(messages="all", events="all", timeline=None)
+        content = TranscriptContent(messages="all", events="all", timeline="all")
     else:
         # Not NULL either: full content would be more than the scanner read.
         raise ValueError(
@@ -139,9 +141,20 @@ async def resolve_input_reference_async(
             f"(got {repr(content_json)[:80]}), so the content the scanner "
             "read is unknown. Pass the column's value as stored."
         )
-    source = transcripts_from(str(source_uri)).where(
-        Column("transcript_id") == transcript_id
-    )
+    location = str(source_uri)
+    source = transcripts_from(location).where(Column("transcript_id") == transcript_id)
+    # A database reader creates a local location that does not exist. (A
+    # missing log raises FileNotFoundError when it is read.)
+    path = UPath(location)
+    if (
+        path.protocol in ("", "file", "local")
+        and not path.exists()
+        and _location_type(location) == "database"
+    ):
+        raise ValueError(
+            f"transcript {transcript_id} not found in {source_uri} "
+            "(the path does not exist)"
+        )
     async with source.reader() as reader:
         # Read the index to its end: an index left open is closed later by
         # the garbage collector, in some other task.

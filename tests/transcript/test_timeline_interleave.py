@@ -21,6 +21,7 @@ from inspect_ai.model import (
     get_model,
 )
 from inspect_ai.scorer import Score
+from inspect_ai.tool import ToolCall
 from inspect_scout._scanner.extract import message_numbering
 from inspect_scout._transcript.interleave import EventsSpec
 from inspect_scout._transcript.messages import transcript_messages
@@ -35,6 +36,7 @@ from tests.transcript.fixtures_agentic import (
     _compaction_event,
     _span_begin,
     _span_end,
+    _tool_event,
     agentic_events,
 )
 from tests.transcript.fixtures_agentic import (
@@ -230,3 +232,65 @@ async def test_streamed_compaction_pruned_turns_stay_hidden() -> None:
     assert "turn1-output" not in combined
     assert combined.count("fork-output") == 1
     assert streamed == materialized
+
+
+def _utility_span_ending_in_compactions() -> list[Event]:
+    """A utility "helper" span [h1, tool, h2, summary, summary] in "main"'s tool loop.
+
+    h2's input embeds h1's output and no model call follows the compactions,
+    so with the last two regions kept h1 is recoverable only through h2's input.
+    """
+    main = _agentic_model_event(
+        label="uc-main",
+        system_prompt="MAIN",
+        output_text="main-output",
+        tool_call=ToolCall(id="uc-call-main", function="delegate", arguments={}),
+        span_id="main",
+    )
+    helper_1 = _agentic_model_event(
+        label="uc-h1",
+        system_prompt="HELPER",
+        output_text="helper1-output",
+        tool_call=ToolCall(id="uc-call-helper", function="lookup", arguments={}),
+        span_id="helper",
+    )
+    helper_2 = _agentic_model_event(
+        label="uc-h2",
+        system_prompt="HELPER",
+        output_text="helper2-output",
+        span_id="helper",
+        input_messages=[*helper_1.input, helper_1.output.choices[0].message],
+    )
+    return [
+        _span_begin(span_id="main", name="main", span_type="agent", parent_id=None),
+        main,
+        _span_begin(
+            span_id="helper", name="helper", span_type="agent", parent_id="main"
+        ),
+        helper_1,
+        _tool_event(label="uc-tool", function="lookup", payload="p", span_id="helper"),
+        helper_2,
+        _compaction_event(label="uc-c1", type="summary", span_id="helper"),
+        _compaction_event(label="uc-c2", type="summary", span_id="helper"),
+        _span_end(span_id="helper"),
+        _span_end(span_id="main"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_streamed_compaction_pruned_turns_stay_hidden_in_a_utility_span() -> None:
+    """A scanned utility span hides its pruned turns when streamed, as materialized.
+
+    Pass 2 must substitute the span's pruned region's last ModelEvent in full,
+    which it selects only by walking utility spans too.
+    """
+    events = _utility_span_ending_in_compactions()
+    streamed, materialized = await both_paths(
+        events, events_spec=["score"], compaction=2, include_utility=True
+    )
+
+    assert "helper1-output" not in "\n".join(text for _, text in streamed)
+    assert streamed == materialized
+    # non-vacuous: unscanned, the helper's calls render as the owner's branches
+    unscanned, _ = await both_paths(events, events_spec=["score"], compaction=2)
+    assert "helper1-output" in "\n".join(text for _, text in unscanned)

@@ -30,6 +30,7 @@ async def both_paths(
     events_spec: EventsSpec = "all",
     compaction: Literal["all", "last"] | int = "all",
     include_scorers: bool = False,
+    include_utility: bool = False,
 ) -> BothPaths:
     """Render `events` via `stream_timeline_messages` and `transcript_messages`.
 
@@ -53,6 +54,7 @@ async def both_paths(
             context_window=100_000,
             compaction=compaction,
             include_scorers=include_scorers,
+            include_utility=include_utility,
             events=events_spec,
         )
     ]
@@ -65,6 +67,7 @@ async def both_paths(
         context_window=100_000,
         compaction=compaction,
         include_scorers=include_scorers,
+        include_utility=include_utility,
         events=events_spec,
     ):
         assert isinstance(seg, TimelineMessages)

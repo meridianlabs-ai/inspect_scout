@@ -516,6 +516,42 @@ def test_unsupported_shapes_raise(
             reader.cell_size(location, "events")
 
 
+def test_page_declaring_more_values_than_rows_raises(tmp_path: Path) -> None:
+    """A page count beyond its row group's rows is rejected, not allocated for."""
+    path = tmp_path / "count.parquet"
+    schema = pa.schema(
+        [
+            pa.field("transcript_id", pa.large_string(), nullable=False),
+            pa.field("events", pa.large_string(), nullable=False),
+        ]
+    )
+    table = pa.table({"transcript_id": ["tr_0000"], "events": ["[]"]}, schema=schema)
+    pq.write_table(table, str(path), compression="zstd", use_dictionary=False)
+    raw = bytearray(path.read_bytes())
+    offset = first_page_offset(pq.ParquetFile(str(path)).metadata, 0, 1)
+    page = _parse_page_header(bytes(raw[offset : offset + 8 * 1024]), offset)
+
+    def crafted(padding: bytes) -> bytes:
+        return encode_page_header(
+            uncompressed=page.uncompressed_size,
+            compressed=page.compressed_size,
+            num_values=20_000_000,
+            extra=encode_field(9, 8, encode_varint(len(padding)) + padding),
+        )
+
+    # Padded to the original header's length so the page body stays in place:
+    # a reader that trusts the count then sizes a list from it and succeeds.
+    header = crafted(b"\x00" * (page.data_offset - offset - len(crafted(b""))))
+    assert len(header) == page.data_offset - offset
+    raw[offset : page.data_offset] = header
+    path.write_bytes(bytes(raw))
+    with ParquetContentReader(str(path)) as reader:
+        location = reader.locate("tr_0000")
+        assert location is not None
+        with pytest.raises(PageReaderUnsupportedError, match="20000000 values"):
+            reader.cell_size(location, "events")
+
+
 def test_memory_filesystem_matches_source() -> None:
     url = UPath("memory://page-reader-tests/data.parquet")
     values = sample_values()

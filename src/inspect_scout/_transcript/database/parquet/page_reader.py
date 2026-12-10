@@ -681,6 +681,7 @@ class ParquetContentReader:
             self._coalesce_threshold,
         )
         dictionary_page: _PageInfo | None = None
+        group_rows = metadata.row_group(location.row_group).num_rows
         rows_seen = 0
         for page in _walk_pages(chunk):
             if page.page_type == _PAGE_TYPE_DICTIONARY:
@@ -690,6 +691,14 @@ class ParquetContentReader:
                     )
                 dictionary_page = page
                 continue
+            # A flat column holds one value per row. An unchecked count would
+            # size the level list read below.
+            if page.num_values > group_rows - rows_seen:
+                raise PageReaderUnsupportedError(
+                    f"page declares {page.num_values} values with "
+                    f"{group_rows - rows_seen} rows left in row group "
+                    f"{location.row_group}"
+                )
             if rows_seen + page.num_values <= location.row_in_group:
                 rows_seen += page.num_values
                 continue

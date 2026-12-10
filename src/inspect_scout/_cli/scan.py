@@ -467,7 +467,7 @@ def scan_options(func: F) -> F:
     name="scan",
     cls=ScanGroup,
     invoke_without_command=True,
-    context_settings={"ignore_unknown_options": True, "allow_extra_args": True},
+    context_settings={"allow_extra_args": True},
 )
 @scan_options
 @common_options

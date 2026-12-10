@@ -333,6 +333,35 @@ scout scan scanner.py -T ./logs --fail-on-error
 
 With this flag, any exception will cause the entire scan to terminate immediately. This can be valuable when developing a scanner.
 
+#### Resuming with Credentials
+
+A scan does not record the value of a model argument or request header whose name marks it as a credential (for example `auth_token`, `Authorization` or `X-Api-Key`): it records `<redacted>`. A resume then refuses to start until the value is passed again:
+
+``` bash
+scout scan resume "scans/scan_id=iGEYSF6N7J3AoxzQmGgrZs" --model-config credentials.yaml
+scout scan resume "scans/scan_id=iGEYSF6N7J3AoxzQmGgrZs" -M "auth_token=$AUTH_TOKEN"
+```
+
+Use `-M` or `--model-config` for the model arguments of the scan's model, `--extra-headers` for its request headers (a JSON or YAML mapping, e.g. `--extra-headers '{X-Api-Key: value}'`), and `--model-role` for the model arguments and headers of a model role (e.g. `--model-role 'grader={extra_headers: {X-Api-Key: value}, model_args: {auth_token: value}}'`). From Python, pass `model_args`, `extra_headers` or `model_roles` to `scan_resume()`; a role takes a `Model` or a `ModelConfig`. Some notes:
+
+-   A value is used only for a redacted setting of the same name. Other settings of the scan are not added or changed.
+
+-   For a model role, only the request headers and model arguments are read, and no model is created from what you pass. On the command the model need not be named; a `ModelConfig` needs a `model`, which can be any name. A model name on its own gives no values. A role whose name has a hyphen can't be given on the command, which reads the name with an underscore: use `scan_resume()`.
+
+-   These options are not read from environment variables or from `scout.yaml`: the scan being resumed names the endpoint that the values are sent to (the provider's environment settings name it when the scan records no base URL), so resume only a scan you trust.
+
+-   Provider API keys (e.g. `OPENAI_API_KEY`) are read from the environment as usual. A scan does not record an `api_key` or `aws_*` model argument at all, so passing one on resume has no effect.
+
+-   A value typed on a command line is visible in the process list and in shell history. For model arguments, `--model-config` reads the values from a file instead. For request headers and model roles, use `scan_resume()`.
+
+-   For `-M`, quote numeric or boolean-looking strings inside YAML (for example `-M 'auth_token="0123456"'`). Quotes do not preserve commas in `-M`; pass comma-containing model arguments through `--model-config` or `scan_resume(model_args=...)`. In a `--model-role` mapping, quote numeric or boolean-looking string values, and values that contain a comma: unquoted, a model argument is cut at the comma.
+
+-   The check is made before the resume starts, for every model of the scan. A resume is refused even when the remaining work would not call the model whose credential is missing, and any value passes the check.
+
+-   A credential in a base URL, inside a list, in a role with more than one model, or in a model passed as a scanner argument can't be supplied again. Run the scan again instead.
+
+-   Redaction goes by the name of the setting, so check a scan before you share it. These are recorded as given: a credential under a name that does not look like one (for example a header named `X-Session-ID`), anything inside `extra_body`, the query string of a base URL, and everything in a scan written before credentials were redacted.
+
 ### Online Scanning
 
 Once you have developed a scanner that you find produces good results across a variety of transcripts, you may want run it "online" as part of evaluations. You can do this by using your `Scanner` directly as an Inspect `Scorer`.

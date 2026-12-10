@@ -490,6 +490,26 @@ async def test_resolve_raises_when_transcript_is_not_in_source() -> None:
         )
 
 
+def test_resolve_does_not_create_a_missing_database_location(tmp_path: Path) -> None:
+    """A local location that does not exist is reported, not created."""
+    from inspect_scout import resolve_input_reference
+
+    missing = tmp_path / "moved" / "db"
+    row = {
+        "input_storage": "reference",
+        "transcript_source_uri": "langsmith://not-a-path",
+        "transcript_id": "t1",
+        "input_content": None,
+    }
+    with pytest.raises(ValueError, match="does not exist"):
+        resolve_input_reference(row, transcripts=str(missing))
+    assert not missing.exists()
+
+    # A log that is missing still raises as itself.
+    with pytest.raises(FileNotFoundError):
+        resolve_input_reference(row, transcripts=str(tmp_path / "moved" / "log.eval"))
+
+
 @pytest.mark.asyncio
 async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
     """NULL filters mean full content; a row without the column is refused.

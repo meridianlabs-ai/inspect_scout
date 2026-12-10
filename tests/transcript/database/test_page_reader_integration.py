@@ -264,6 +264,8 @@ async def test_stream_abandonment_closes_reader(
     monkeypatch.setattr(ParquetContentReader, "close", tracking_close)
     infos = [info async for info in db.select()]
     result = await db.read_messages_events(infos[0])
+    # the size check above opened and closed a reader of its own
+    closed.clear()
     async with result.data as data:
         async for _chunk in data:
             break  # abandon mid-stream with bytes already emitted

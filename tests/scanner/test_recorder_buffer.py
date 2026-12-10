@@ -836,8 +836,10 @@ async def test_reference_scan_records_thinned_transcript_metadata(
             "model": "gpt-4",
             "config": '{"temperature": 0.7}',
             "files": json.dumps({"fixture.py": "x" * 2_000}),
+            # Deeper than Python 3.11's JSON decoder can parse.
+            "nested": "[" * 2_000 + "]" * 2_000,
         },
-        json_keys=["config", "files"],
+        json_keys=["config", "files", "nested"],
     )
     transcript = TranscriptInfo(
         transcript_id="ref-1",
@@ -865,4 +867,5 @@ async def test_reference_scan_records_thinned_transcript_metadata(
         "model": "gpt-4",
         "config": {"temperature": 0.7},
         "files": "Key removed from summary (> 1k)",
+        "nested": "Key removed from summary (> 1k)",
     }

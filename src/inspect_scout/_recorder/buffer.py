@@ -732,7 +732,12 @@ def _thin_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
                 and len(raw) - sum(map(raw.count, " \t\n\r"))
                 > _JSON_MAX_SHRINK * _THIN_MAX_JSON_CHARS
             )
-            resolved[key] = _THIN_REMOVED if too_big else metadata[key]
+            try:
+                resolved[key] = _THIN_REMOVED if too_big else metadata[key]
+            except RecursionError:
+                # Nested past the JSON decoder's limit (about 1,000 levels on
+                # Python 3.11), so its brackets alone are over 1 KB.
+                resolved[key] = _THIN_REMOVED
         metadata = resolved
     return thin_metadata(metadata)
 

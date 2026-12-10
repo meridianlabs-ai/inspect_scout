@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
+from collections import UserList
+from collections.abc import Sequence
+
 import pytest
 from inspect_ai.model import ChatMessageUser
 from inspect_scout._scanner.result import Result, ResultReport
-from inspect_scout._transcript.types import Transcript
+from inspect_scout._transcript.types import Transcript, TranscriptContent
 
 
 @pytest.mark.parametrize(
@@ -38,3 +42,10 @@ def test_parent_side_backstop_degrades_oversized_transcript(
     assert columns["input_storage"] == storage
     assert (columns["input"] is None) == (storage == "reference")
     assert columns["input_content"] is None
+
+
+@pytest.mark.parametrize("events", [("model", "tool"), UserList(["model", "tool"])])
+def test_input_content_records_any_sequence_filter(events: Sequence[str]) -> None:
+    """A filter may be any sequence, not only a list; recording it must not raise."""
+    content = TranscriptContent(messages="all", events=events)
+    assert json.loads(content.to_json())["events"] == ["model", "tool"]

@@ -129,7 +129,9 @@ class TranscriptContent:
                 "events": self.events,
                 "timeline": self.timeline,
                 "metadata": self.metadata,
-            }
+            },
+            # A filter may be any Sequence; json only encodes list and tuple.
+            default=list,
         )
 
 

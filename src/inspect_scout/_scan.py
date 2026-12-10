@@ -200,7 +200,7 @@ def scan(
             "info", "warning", "error", "critical", or "notset" (defaults to "warning")
         fail_on_error: Re-raise exceptions instead of capturing them in results. Defaults to False.
         dry_run: Don't actually run the scan, just print the spec and return the status. Defaults to False.
-        record_input: How a transcript input is recorded in results: a self-contained copy (default), or a reference to the source transcript, which `resolve_input_reference()` reads back. Inputs other than a transcript are always copied.
+        record_input: How a transcript input is recorded in results: a self-contained copy (default), or a reference to the source transcript, which `resolve_input_reference()` reads back. Inputs other than a transcript, and a transcript yielded by a custom loader, are copied in either mode.
         deprecated: Deprecated arguments.
 
     Returns:
@@ -293,7 +293,7 @@ async def scan_async(
             "info", "warning", "error", "critical", or "notset" (defaults to "warning")
         fail_on_error: Re-raise exceptions instead of capturing them in results. Defaults to False.
         dry_run: Don't actually run the scan, just print the spec and return the status. Defaults to False.
-        record_input: How a transcript input is recorded in results: a self-contained copy (default), or a reference to the source transcript, which `resolve_input_reference()` reads back. Inputs other than a transcript are always copied.
+        record_input: How a transcript input is recorded in results: a self-contained copy (default), or a reference to the source transcript, which `resolve_input_reference()` reads back. Inputs other than a transcript, and a transcript yielded by a custom loader, are copied in either mode.
         deprecated: Deprecated arguments.
 
     Returns:

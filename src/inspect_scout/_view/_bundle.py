@@ -918,10 +918,10 @@ async def _write_scan_item(
     status = strip_transcripts_data(
         await scan_results_df_async(location, rows="transcripts")
     )
-    _write_json(
-        item_dir / "status.json",
-        paths.status(_jsonable(_without_model_settings(status)), published_location),
-    )
+    status_json: dict[str, Any] = _jsonable(_without_model_settings(status))
+    # describes a scan call, not the stored scan; the live API leaves it out too
+    status_json.pop("interrupted", None)
+    _write_json(item_dir / "status.json", paths.status(status_json, published_location))
 
     arrow = await scan_results_arrow_async(location)
     for scanner in arrow.scanners:

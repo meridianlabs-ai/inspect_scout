@@ -521,6 +521,8 @@ class TestScans:
         item = items / _key(f"group/{recorded_scan.name}")
         status = json.loads((item / "status.json").read_text())
         assert status["complete"] is True
+        # like the live API, a bundle leaves out the flag that describes a scan call
+        assert "interrupted" not in status
         frame = _read_arrow(item / "scanners" / "bundle_test_scanner.arrow")
         assert frame.num_rows == 3
         assert "input" not in frame.column_names

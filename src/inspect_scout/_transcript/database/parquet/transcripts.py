@@ -168,10 +168,11 @@ class _PageReaderContent:
 
 
 class _ParquetStreamContextManager:
-    """Streams messages/events JSON from parquet using its own DuckDB connection.
+    """Streams messages/events JSON from one parquet file.
 
-    Creates a fresh DuckDB connection on __aenter__ and closes it on __aexit__.
-    This allows the parent view to close before data is consumed.
+    Reads through the page reader, or through a DuckDB connection of its own
+    when the reader cannot handle the file. Neither uses the parent view, so
+    the view can close before data is consumed.
     """
 
     def __init__(
@@ -888,7 +889,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
         content: TranscriptContent,
         max_bytes: int | None = None,
     ) -> Transcript:
-        """Load full transcript content using DuckDB.
+        """Load full transcript content.
 
         Args:
             t: TranscriptInfo identifying the transcript.

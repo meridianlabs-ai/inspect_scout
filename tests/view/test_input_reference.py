@@ -1,6 +1,7 @@
 """Tests for resolving reference-mode scan inputs in the viewer API."""
 
 import asyncio
+import functools
 import gc
 import json
 import threading
@@ -11,6 +12,7 @@ from typing import Any
 import anyio
 import pytest
 from anyio.lowlevel import _run_vars
+from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai.log import read_eval_log_sample_summaries
 from inspect_scout._scanner.result import _serialize_input
@@ -146,7 +148,9 @@ async def test_concurrency_is_limited(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_input_reference, "read_referenced_transcript", slow)
     resolver = InputReferenceResolver(source_uri_locator, concurrency=1)
 
-    await asyncio.gather(*(resolver.resolve(_request(), ROW) for _ in range(3)))
+    await tg_collect(
+        [functools.partial(resolver.resolve, _request(), ROW) for _ in range(3)]
+    )
 
     assert peak == 1
 

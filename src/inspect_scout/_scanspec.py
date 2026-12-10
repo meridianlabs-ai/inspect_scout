@@ -88,8 +88,8 @@ class ScanOptions(BaseModel):
     record_input: Literal["copy", "reference"] = Field(default="copy")
     """How a transcript input is recorded in results: a self-contained copy
     (default), or a reference to the source transcript, which
-    `resolve_input_reference()` reads back. Inputs other than a transcript
-    are always copied."""
+    `resolve_input_reference()` reads back. Inputs other than a transcript,
+    and a transcript yielded by a custom loader, are copied in either mode."""
 
 
 class TranscriptField(TypedDict, total=False):

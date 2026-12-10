@@ -61,8 +61,11 @@ def resolve_input_reference(
             `transcript_source_uri` to resolve from, the row has no
             `input_content` column (e.g. the query that produced it left
             the column out), or `transcript_id` is not found in the source
-            (e.g. the source was replaced since the scan ran). Genuine read
-            errors from the source (missing file, credentials, etc.)
+            (e.g. the source was replaced since the scan ran; a process that
+            opened that eval log before it was replaced still reads it
+            through its cached index, so there the read fails with a decode
+            error or returns the replacement's content instead). Genuine
+            read errors from the source (missing file, credentials, etc.)
             propagate as themselves.
     """
     return run_coroutine(resolve_input_reference_async(row, transcripts))
@@ -97,8 +100,11 @@ async def resolve_input_reference_async(
             `transcript_source_uri` to resolve from, the row has no
             `input_content` column (e.g. the query that produced it left
             the column out), or `transcript_id` is not found in the source
-            (e.g. the source was replaced since the scan ran). Genuine read
-            errors from the source (missing file, credentials, etc.)
+            (e.g. the source was replaced since the scan ran; a process that
+            opened that eval log before it was replaced still reads it
+            through its cached index, so there the read fails with a decode
+            error or returns the replacement's content instead). Genuine
+            read errors from the source (missing file, credentials, etc.)
             propagate as themselves.
     """
     if row.get("input_storage") != "reference":

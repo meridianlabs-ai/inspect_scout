@@ -143,8 +143,9 @@ class SerializedTranscript(BaseModel):
 class ReferenceTranscript(BaseModel):
     """A transcript recorded by reference instead of copied into the row.
 
-    `content_json` is the scanner's content filters; None means they were
-    unavailable and resolving the reference reads full content.
+    `content_json` is the content filters that reproduce the scanner's input;
+    None means they were unavailable and resolving the reference reads full
+    content.
     """
 
     source_uri: str | None

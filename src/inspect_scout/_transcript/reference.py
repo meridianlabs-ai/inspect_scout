@@ -137,7 +137,7 @@ async def read_referenced_transcript(
     """
     if not location.endswith(".eval"):
         raise InputReferenceUnavailable(
-            "unavailable", "Only inputs recorded from `.eval` logs can be shown."
+            "unavailable", "Only inputs recorded from .eval logs can be shown."
         )
     content = ref.content or TranscriptContent(messages="all", events="all")
     try:
@@ -161,7 +161,9 @@ async def read_referenced_transcript(
 def input_too_large(max_bytes: int) -> InputReferenceUnavailable:
     """The error for an input larger than the server's `max_bytes`."""
     size = (
-        f"{max_bytes / 2**20:.3g} MiB" if max_bytes >= 2**20 else f"{max_bytes:,} bytes"
+        f"{max_bytes / 2**20:,.1f}".removesuffix(".0") + " MiB"
+        if max_bytes >= 2**20
+        else f"{max_bytes:,} bytes"
     )
     return InputReferenceUnavailable(
         "too_large",

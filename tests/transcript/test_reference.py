@@ -27,6 +27,7 @@ from inspect_scout._transcript.eval_log import EvalLogTranscriptsView
 from inspect_scout._transcript.reference import (
     InputReference,
     InputReferenceUnavailable,
+    input_too_large,
     read_referenced_transcript,
 )
 from inspect_scout._transcript.types import TranscriptContent
@@ -217,6 +218,14 @@ async def test_over_cap_is_too_large_without_reading_the_body(
     assert ex.value.message == (
         "The input is larger than this server's 100 bytes limit for referenced inputs."
     )
+
+
+@pytest.mark.parametrize(
+    ("max_bytes", "limit"),
+    [(16 * 2**20, "16 MiB"), (3 * 2**19, "1.5 MiB"), (2**30, "1,024 MiB")],
+)
+def test_too_large_message_states_the_limit(max_bytes: int, limit: str) -> None:
+    assert f"this server's {limit} limit" in input_too_large(max_bytes).message
 
 
 @pytest.mark.asyncio

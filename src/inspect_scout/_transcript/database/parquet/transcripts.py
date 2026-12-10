@@ -1555,7 +1555,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
             # whatever it finds), only for efficiency. write_batch_size is a
             # global writer property — keep these kwargs local to this
             # writer.
-            use_dictionary=[  # type: ignore[arg-type]
+            use_dictionary=[  # type: ignore[arg-type]  # pyarrow-stubs says bool; pyarrow also takes a column list
                 column for column in table.column_names if column not in CONTENT_COLUMNS
             ],
             write_batch_size=1,

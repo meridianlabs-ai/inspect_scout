@@ -8,9 +8,6 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import zstandard
-from fsspec.implementations.memory import (  # type: ignore[import-untyped]
-    MemoryFileSystem,
-)
 from inspect_scout._transcript.database.parquet import page_reader
 from inspect_scout._transcript.database.parquet.page_reader import (
     _PAGE_TYPE_DATA,
@@ -455,7 +452,7 @@ def test_init_failure_closes_handles(
         return handle
 
     monkeypatch.setattr(builtins, "open", tracking_open)
-    with pytest.raises(Exception):  # noqa: B017
+    with pytest.raises(pa.ArrowInvalid):
         ParquetContentReader(path)
     assert opened, "raw handle was never opened"
     assert all(handle.closed for handle in opened)
@@ -534,21 +531,22 @@ def test_reader_opens_only_its_own_path(monkeypatch: pytest.MonkeyPatch) -> None
                 write_statistics=True,
             )
 
+    memory_fs = type(target.fs)
     opened: list[str] = []
-    original_open = MemoryFileSystem._open
+    original_open = memory_fs._open
 
-    def spy(self: MemoryFileSystem, path: str, *args: Any, **kwargs: Any) -> Any:
+    def spy(self: Any, path: str, *args: Any, **kwargs: Any) -> Any:
         opened.append(path)
         return original_open(self, path, *args, **kwargs)
 
-    monkeypatch.setattr(MemoryFileSystem, "_open", spy)
+    monkeypatch.setattr(memory_fs, "_open", spy)
     with ParquetContentReader(str(target)) as reader:
         location = reader.locate("tr_0000")
         assert location is not None
         cell = reader.stream_cell(location, "events")
         assert cell is not None
         b"".join(cell)
-    expected = MemoryFileSystem._strip_protocol(str(target))
+    expected = memory_fs._strip_protocol(str(target))
     assert set(opened) == {expected}
 
 

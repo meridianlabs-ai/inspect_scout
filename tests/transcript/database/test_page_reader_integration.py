@@ -319,7 +319,7 @@ async def test_read_uses_page_reader(
     db: ParquetTranscriptsDB, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls: list[str] = []
-    original = transcripts_module.ParquetContentReader  # type: ignore[attr-defined]
+    original = ParquetContentReader
 
     def counting(path: str, **kwargs: Any) -> ParquetContentReader:
         calls.append(path)

@@ -26,7 +26,8 @@ than the messages:
   three of its sources (tool-spawned, sibling-ToolEvent, bridge flow) come up
   empty.
 - Events pass 1 did *not* select stay stubs in the returned tree: pass 2
-  substitutes only the ``ModelEvent``s the message extraction reads.
+  substitutes only the ``ModelEvent``s and trailing ``ToolEvent``s the
+  message extraction reads.
 
 Harmless for this module's callers: they consume ``span.id`` and
 ``messages_str``, ``agent_result`` has no reader in inspect_ai outside
@@ -254,17 +255,44 @@ def stub_event(event: Event, interner: _PromptInterner) -> Event:
     return event
 
 
-def _require_uuid(event: ModelEvent) -> str:
+def _require_uuid(event: ModelEvent | ToolEvent) -> str:
     """Return `event.uuid`, or raise `_StubSkeletonUnsupported` if absent.
 
-    Pass 2 targets selected events by uuid, so a selected ModelEvent lacking
-    one fails loudly rather than silently dropping its content.
+    Pass 2 targets selected events by uuid, so a selected event lacking one
+    fails loudly rather than silently dropping its content.
     """
     if event.uuid is None:
         raise _StubSkeletonUnsupported(
-            "selected ModelEvent has no uuid; cannot target it for pass-2 substitution"
+            f"selected {type(event).__name__} has no uuid; "
+            "cannot target it for pass-2 substitution"
         )
     return event.uuid
+
+
+def _trailing_tool_event_uuids(span_events: list[Event]) -> set[str]:
+    """Select the ToolEvents `_trailing_tool_messages` may read for one span.
+
+    Mirrors its selection: ToolEvents after the span's last ModelEvent whose
+    ``message_id`` is set, in every ``compaction`` mode. That function also
+    skips an event answering a call the conversation already holds a tool
+    message for, which pass 1 cannot tell from stubs, so the set is a
+    superset of what is read.
+    """
+    last_call_index = next(
+        (
+            i
+            for i, event in reversed(list(enumerate(span_events)))
+            if isinstance(event, ModelEvent)
+        ),
+        None,
+    )
+    if last_call_index is None:
+        return set()
+    return {
+        _require_uuid(event)
+        for event in span_events[last_call_index + 1 :]
+        if isinstance(event, ToolEvent) and event.message_id is not None
+    }
 
 
 def _needed_uuids_for_span(
@@ -272,25 +300,30 @@ def _needed_uuids_for_span(
     *,
     compaction: Literal["all", "last"] | int,
 ) -> set[str]:
-    """Select the ModelEvents whose content `span_messages` reads for one span.
+    """Select the events whose content `span_messages` reads for one span.
 
     Mirrors `span_messages` (`_transcript/messages.py`) in merge mode, so the
     returned set is exactly the ModelEvents whose ``input``/``output`` that
-    function touches for ``compaction``. Any change to `span_messages`' kept-
-    region logic must be mirrored here.
+    function touches for ``compaction``, plus the trailing ToolEvents whose
+    ``result`` it may rebuild a tool message from (see
+    `_trailing_tool_event_uuids`). The message records it also reads are
+    never stubbed, so they need no selection. Any change to `span_messages`'
+    kept-region or trailing-result logic must be mirrored here.
 
     Args:
-        span_events: A span's DIRECT events, in order (non-Model/Compaction
-            events are ignored, as in ``span_messages``).
+        span_events: A span's DIRECT events, in order (other event kinds are
+            ignored, as in ``span_messages``).
         compaction: Same semantics as ``span_messages``' parameter.
 
     Returns:
-        The set of selected ModelEvent uuids. Raises
-        ``_StubSkeletonUnsupported`` if any selected ModelEvent lacks a uuid.
+        The set of selected event uuids. Raises ``_StubSkeletonUnsupported``
+        if any selected event lacks a uuid.
     """
     model_events = [e for e in span_events if isinstance(e, ModelEvent)]
     if not model_events:
         return set()
+
+    trailing = _trailing_tool_event_uuids(span_events)
 
     n: int | None
     if compaction == "last":
@@ -301,7 +334,7 @@ def _needed_uuids_for_span(
         n = compaction
 
     if n == 1:
-        return {_require_uuid(model_events[-1])}
+        return {_require_uuid(model_events[-1])} | trailing
 
     # Slice to the last n regions. The CompactionEvent at cut_index is
     # INCLUDED in the slice, matching span_messages.
@@ -345,22 +378,22 @@ def _needed_uuids_for_span(
     if current:
         needed.add(_require_uuid(current[-1]))
 
-    return needed
+    return needed | trailing
 
 
-def needed_model_event_uuids(
+def needed_event_uuids(
     root: TimelineSpan,
     *,
     compaction: Literal["all", "last"] | int,
     depth: int | None,
     include_utility: bool = False,
 ) -> set[str]:
-    """Select every ModelEvent whose content the scanning path reads.
+    """Select every event whose content the scanning path reads.
 
     Walks scannable spans like ``timeline_messages`` and, per span, mirrors
-    ``span_messages``' kept-region logic over the span's direct events. The
-    union across spans is the set of events whose full content pass 2 must
-    substitute back into the stub skeleton.
+    ``span_messages``' kept-region and trailing-result logic over the span's
+    direct events. The union across spans is the set of events whose full
+    content pass 2 must substitute back into the stub skeleton.
 
     Args:
         root: Root ``TimelineSpan`` of the built (stub) timeline.
@@ -369,10 +402,10 @@ def needed_model_event_uuids(
         include_utility: Whether utility spans are scannable.
 
     Returns:
-        The set of selected ModelEvent uuids across all scannable spans.
+        The set of selected event uuids across all scannable spans.
 
     Raises:
-        _StubSkeletonUnsupported: If any selected ModelEvent lacks a uuid.
+        _StubSkeletonUnsupported: If any selected event lacks a uuid.
     """
     needed: set[str] = set()
     for span in _walk_spans(root, depth=depth, include_utility=include_utility):
@@ -383,37 +416,37 @@ def needed_model_event_uuids(
     return needed
 
 
-def _collect_needed_model_events(
-    event: Event, needed: set[str], out: dict[str, ModelEvent]
+def _collect_needed_events(
+    event: Event, needed: set[str], out: dict[str, ModelEvent | ToolEvent]
 ) -> None:
-    """Recursively collect full `ModelEvent`s from `event` whose uuid is needed.
+    """Recursively collect full events from `event` whose uuid is needed.
 
-    Recurses into `ToolEvent.events` so nested tool-spawned-agent ModelEvents
-    are found too -- they never appear at the top level of a handle's flat
-    event stream. Only the matched `ModelEvent`s are retained (not their
-    enclosing `ToolEvent` payload).
+    Recurses into `ToolEvent.events` so nested tool-spawned-agent events are
+    found too -- they never appear at the top level of a handle's flat event
+    stream. Only the matched events are retained, not an enclosing
+    `ToolEvent`'s payload unless it was itself selected.
 
     Args:
         event: A full (non-stubbed) event from pass 2's stream.
-        needed: uuids selected by ``needed_model_event_uuids`` in pass 1.
-        out: Accumulator mapping uuid -> full `ModelEvent`, updated in place.
+        needed: uuids selected by ``needed_event_uuids`` in pass 1.
+        out: Accumulator mapping uuid -> full event, updated in place.
     """
-    if isinstance(event, ModelEvent):
+    if isinstance(event, (ModelEvent, ToolEvent)):
         if event.uuid is not None and event.uuid in needed:
             out[event.uuid] = event
-    elif isinstance(event, ToolEvent) and event.events:
+    if isinstance(event, ToolEvent) and event.events:
         for nested in event.events:
-            _collect_needed_model_events(nested, needed, out)
+            _collect_needed_events(nested, needed, out)
 
 
 def _substitute_full_events(
-    span: TimelineSpan, full_by_uuid: dict[str, ModelEvent]
+    span: TimelineSpan, full_by_uuid: dict[str, ModelEvent | ToolEvent]
 ) -> None:
-    """In-place: replace stub `ModelEvent`s in `span`'s tree with full ones.
+    """In-place: replace stub events in `span`'s tree with full ones.
 
     Walks `span.content`, recursing into nested `TimelineSpan`s, and replaces
-    every `TimelineEvent` wrapping a `ModelEvent` whose uuid is in
-    `full_by_uuid`. Reaches nested tool-spawned-agent events too, since the
+    every `TimelineEvent` wrapping a `ModelEvent` or `ToolEvent` whose uuid is
+    in `full_by_uuid`. Reaches nested tool-spawned-agent events too, since the
     tree builder expands such `ToolEvent`s into nested spans. `span.branches`
     is not walked: `full_by_uuid` is keyed by the uuids `_walk_spans` selected,
     and it does not descend into branches either.
@@ -421,7 +454,10 @@ def _substitute_full_events(
     for item in span.content:
         if isinstance(item, TimelineEvent):
             event = item.event
-            if isinstance(event, ModelEvent) and event.uuid in full_by_uuid:
+            if (
+                isinstance(event, (ModelEvent, ToolEvent))
+                and event.uuid in full_by_uuid
+            ):
                 item.event = full_by_uuid[event.uuid]
         else:
             _substitute_full_events(item, full_by_uuid)
@@ -441,7 +477,7 @@ async def stream_timeline_messages(
 ) -> AsyncIterator[TimelineMessages]:
     """Yield timeline message segments by streaming a `TranscriptHandle` twice.
 
-    Pass 1 builds a stub skeleton and selects which `ModelEvent`s the scanning
+    Pass 1 builds a stub skeleton and selects which events the scanning
     path reads; pass 2 re-streams the handle, substitutes those full events
     back in, and hands the skeleton to `timeline_messages`. The extracted
     messages match running `timeline_messages` on a fully materialized
@@ -470,8 +506,8 @@ async def stream_timeline_messages(
         docstring.
 
     Raises:
-        _StubSkeletonUnsupported: If pass 1 selects a `ModelEvent` lacking a
-            uuid (see `needed_model_event_uuids`). Raised before any segment
+        _StubSkeletonUnsupported: If pass 1 selects an event lacking a
+            uuid (see `needed_event_uuids`). Raised before any segment
             is yielded, so callers may fall back to a materialized scan.
         RuntimeError: If pass 2's stream does not contain a full event for
             every uuid pass 1 selected -- `handle.events()` returned different
@@ -483,16 +519,16 @@ async def stream_timeline_messages(
     if not include_scorers:
         tree = timeline_filter(tree, lambda s: s.span_type != "scorers")
 
-    needed = needed_model_event_uuids(
+    needed = needed_event_uuids(
         tree.root,
         compaction=compaction,
         depth=depth,
         include_utility=include_utility,
     )
 
-    full_by_uuid: dict[str, ModelEvent] = {}
+    full_by_uuid: dict[str, ModelEvent | ToolEvent] = {}
     async for ev in handle.events():
-        _collect_needed_model_events(ev, needed, full_by_uuid)
+        _collect_needed_events(ev, needed, full_by_uuid)
 
     missing = needed - full_by_uuid.keys()
     if missing:

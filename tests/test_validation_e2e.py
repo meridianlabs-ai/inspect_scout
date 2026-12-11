@@ -1,5 +1,6 @@
 """End-to-end tests for the validation feature."""
 
+import asyncio
 import json
 import tempfile
 from collections.abc import AsyncIterator
@@ -16,13 +17,17 @@ from inspect_scout import (
     ValidationSet,
     loader,
     scan,
+    scan_resume,
     scanner,
 )
 from inspect_scout._scanner.loader import Loader
 from inspect_scout._scanresults import scan_results_db, scan_results_df
 from inspect_scout._transcript.factory import transcripts_from
 from inspect_scout._transcript.types import Transcript
+from inspect_scout._util.refusal import RefusalError
 from pydantic import JsonValue
+
+from tests.helpers import temp_active_scans_store
 
 # Test data location
 LOGS_DIR = Path(__file__).parent / "recorder" / "logs"
@@ -931,3 +936,115 @@ async def test_validation_message_pairs_with_list_ids_e2e() -> None:
         assert all(isinstance(v, bool) for v in deserialized_results), (
             "All validation results should be boolean"
         )
+
+
+# ============================================================================
+# Errored Cases
+# ============================================================================
+
+
+@scanner(name="erroring_scanner", messages="all")
+def erroring_scanner_factory(refuse: str, crash: str) -> Scanner[Transcript]:
+    """Scanner that refuses one transcript, crashes on another, else says True."""
+
+    async def scan_transcript(transcript: Transcript) -> Result:
+        if transcript.transcript_id == refuse:
+            raise RefusalError("content filter refused the request")
+        if transcript.transcript_id == crash:
+            raise RuntimeError("judge crashed")
+        return Result(value=True)
+
+    return scan_transcript
+
+
+@pytest.mark.asyncio
+async def test_validation_counts_errored_cases() -> None:
+    """Labelled cases whose scan raised are counted as errored, not dropped."""
+    transcript_ids = await get_n_transcript_ids(4)
+    refused, crashed = transcript_ids[:2]
+    # The two cases that run both answer True: one target matches, one doesn't.
+    validation = create_validation_set(transcript_ids, [True, True, True, False])
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        status = scan(
+            scanners=[erroring_scanner_factory(refuse=refused, crash=crashed)],
+            transcripts=transcripts_from(LOGS_DIR),
+            validation=validation,
+            scans=tmpdir,
+            limit=4,
+            max_processes=1,
+        )
+
+        summary = status.summary["erroring_scanner"]
+        assert summary.errors == 2
+        assert summary.validation is not None
+        metrics = summary.validation.metrics
+        assert metrics is not None
+        assert metrics.errored == 2
+        # the confusion matrix covers only the two cases that were scored
+        assert (metrics.tp, metrics.fp, metrics.tn, metrics.fn) == (1, 1, 0, 0)
+        assert metrics.total == 2
+        assert metrics.precision == 0.5
+        errored_ids = {e.id for e in summary.validation.entries if e.errored}
+        assert errored_ids == {refused, crashed}
+
+        # the errored rows keep their target but carry no verdict
+        results = scan_results_df(status.location, scanner="erroring_scanner")
+        df = results.scanners["erroring_scanner"]
+        errored_rows = df[df["transcript_id"].isin([refused, crashed])]
+        assert len(errored_rows) == 2
+        assert errored_rows["scan_error"].notna().all()
+        assert errored_rows["validation_target"].tolist() == ["true", "true"]
+        assert errored_rows["validation_result"].isna().all()
+
+
+@scanner(name="flaky_validation_scanner", messages="all")
+def flaky_scanner_factory(flaky: str, marker: str) -> Scanner[Transcript]:
+    """Scanner that fails on one transcript until `marker` exists, else says True."""
+
+    async def scan_transcript(transcript: Transcript) -> Result:
+        if transcript.transcript_id == flaky and not Path(marker).exists():
+            raise RuntimeError("transient judge failure")
+        return Result(value=True)
+
+    return scan_transcript
+
+
+def test_resumed_case_replaces_its_errored_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A case that errors and then scores on scan_resume is counted once, as scored."""
+    monkeypatch.setenv("SCOUT_SCANBUFFER_DIR", str(tmp_path / "buffer"))
+    transcript_ids = asyncio.run(get_n_transcript_ids(3))
+    flaky = transcript_ids[0]
+    validation = create_validation_set(transcript_ids, [True, True, False])
+    marker = tmp_path / "recovered"
+
+    with temp_active_scans_store():
+        initial = scan(
+            scanners=[flaky_scanner_factory(flaky=flaky, marker=str(marker))],
+            transcripts=transcripts_from(LOGS_DIR),
+            validation=validation,
+            scans=str(tmp_path / "scans"),
+            limit=3,
+            max_processes=1,
+            display="none",
+        )
+        assert not initial.complete and len(initial.errors) == 1
+        before = initial.summary["flaky_validation_scanner"].validation
+        assert before is not None and before.metrics is not None
+        assert before.metrics.errored == 1
+
+        marker.touch()
+        resumed = scan_resume(initial.location, display="none")
+
+    assert resumed.complete and not resumed.errors
+    validation_results = resumed.summary["flaky_validation_scanner"].validation
+    assert validation_results is not None
+    assert len(validation_results.entries) == 3
+    assert not any(e.errored for e in validation_results.entries)
+    metrics = validation_results.metrics
+    assert metrics is not None
+    assert metrics.errored == 0
+    assert (metrics.tp, metrics.fp, metrics.tn, metrics.fn) == (2, 1, 0, 0)
+    assert metrics.total == 3

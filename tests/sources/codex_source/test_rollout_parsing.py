@@ -15,7 +15,7 @@ from inspect_scout.sources._codex.client import (
     discover_rollout_files,
     find_rollout_by_thread_id,
     load_thread_names,
-    peek_session_meta,
+    peek_first_line,
     read_rollout_lines,
     rollout_thread_id,
     sessions_root_for,
@@ -132,19 +132,18 @@ def test_sessions_root_for(tmp_path: Path) -> None:
     assert sessions_root_for(f2) == tmp_path / "fixtures"
 
 
-def test_peek_session_meta(tmp_path: Path) -> None:
+def test_peek_first_line(tmp_path: Path) -> None:
     f = _write_rollout(tmp_path / ROLLOUT_NAME, THREAD_ID)
-    peeked = peek_session_meta(f)
+    peeked = peek_first_line(f)
     assert peeked is not None
     assert peeked["payload"]["id"] == THREAD_ID
 
-    # legacy pre-envelope file: no session_meta envelope
-    legacy = (
+    not_json = (
         tmp_path
         / "rollout-2025-01-01T00-00-00-0199aaaa-0000-7000-8000-00000000000b.jsonl"
     )
-    legacy.write_text(json.dumps({"id": "x", "timestamp": "2025-01-01"}) + "\n")
-    assert peek_session_meta(legacy) is None
+    not_json.write_text("\nnot json\n" + json.dumps({"id": "x"}) + "\n")
+    assert peek_first_line(not_json) is None
 
 
 def test_read_zst_rollout(tmp_path: Path) -> None:
@@ -157,7 +156,7 @@ def test_read_zst_rollout(tmp_path: Path) -> None:
     lines = read_rollout_lines(compressed)
     assert len(lines) == 2
     assert lines[0]["payload"]["id"] == THREAD_ID
-    peeked = peek_session_meta(compressed)
+    peeked = peek_first_line(compressed)
     assert peeked is not None
 
     # uncompressed preferred when both forms exist
@@ -171,7 +170,7 @@ def test_read_corrupt_zst_rollout_is_skipped(tmp_path: Path) -> None:
     corrupt = tmp_path / (ROLLOUT_NAME + ".zst")
     corrupt.write_bytes(b"\x00\x01\x02 not a zstd frame")
     assert read_rollout_lines(corrupt) == []
-    assert peek_session_meta(corrupt) is None
+    assert peek_first_line(corrupt) is None
 
     import zstandard
 
@@ -180,7 +179,7 @@ def test_read_corrupt_zst_rollout_is_skipped(tmp_path: Path) -> None:
     )
     binary.write_bytes(zstandard.ZstdCompressor().compress(b"\xff\xfe\x00\x80"))
     assert read_rollout_lines(binary) == []
-    assert peek_session_meta(binary) is None
+    assert peek_first_line(binary) is None
 
 
 def test_read_rollout_skips_malformed_lines(tmp_path: Path) -> None:

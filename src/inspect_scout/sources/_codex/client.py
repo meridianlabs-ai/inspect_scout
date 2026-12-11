@@ -230,12 +230,11 @@ def read_rollout_lines(path: Path) -> list[dict[str, Any]]:
     return list(iter_rollout_lines(path))
 
 
-def peek_session_meta(path: Path) -> dict[str, Any] | None:
-    """Read the session_meta line (line 1) of a rollout file.
+def peek_first_line(path: Path) -> dict[str, Any] | None:
+    """Read the first line of a rollout file as a JSON object.
 
-    Returns the raw line dict (envelope + payload), or None if the file is
-    not an enveloped codex rollout (e.g. a pre-v0.33 legacy file or an
-    unrelated JSONL file).
+    Returns None when the file cannot be read or its first non-blank line is
+    not a JSON object.
     """
     try:
         with _open_rollout_text(path) as f:
@@ -247,13 +246,7 @@ def peek_session_meta(path: Path) -> dict[str, Any] | None:
                     parsed = json.loads(line)
                 except json.JSONDecodeError:
                     return None
-                if (
-                    isinstance(parsed, dict)
-                    and parsed.get("type") == "session_meta"
-                    and isinstance(parsed.get("payload"), dict)
-                ):
-                    return parsed
-                return None
+                return parsed if isinstance(parsed, dict) else None
     except _ROLLOUT_READ_ERRORS as e:
         logger.warning(f"Could not read rollout file {path}: {e}")
     return None

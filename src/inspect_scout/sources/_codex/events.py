@@ -1,6 +1,6 @@
 """Codex rollout event conversion — scout-specific child-thread loading.
 
-Most conversion logic lives in inspect_swe._codex_cli._events.rollout.
+Most conversion logic lives in inspect_swe._codex_cli._events.
 This module injects a file-based child-thread loader (spawned agents
 live in their own rollout files, located by thread id).
 """
@@ -9,12 +9,12 @@ from collections.abc import AsyncIterator, Sequence
 from logging import getLogger
 
 from inspect_ai.event import Event
-from inspect_swe._codex_cli._events.rollout import (
-    process_rollout_events as _swe_process_rollout_events,
-)
-from inspect_swe._codex_cli._events.rollout_models import (
+from inspect_swe._codex_cli._events import (
     RolloutEvent,
     parse_rollout_events,
+)
+from inspect_swe._codex_cli._events import (
+    process_rollout_events as _swe_process_rollout_events,
 )
 
 from .client import RolloutFinder, read_rollout_lines

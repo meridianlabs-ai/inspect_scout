@@ -25,13 +25,14 @@ from inspect_ai.model import ChatMessage
 if TYPE_CHECKING:
     from inspect_scout import Transcript
 
-from inspect_swe._codex_cli._events.rollout_extraction import sum_scout_tokens
-from inspect_swe._codex_cli._events.rollout_models import (
+from inspect_swe._codex_cli._events import (
     RolloutEvent,
     SessionMetaEvent,
-    TurnContextEvent,
-    parse_rollout_event,
+    first_model,
+    history_prefix,
     parse_rollout_events,
+    parse_session_meta,
+    sum_model_tokens,
 )
 
 from .._util import apply_stable_message_ids, get_source_uri, total_active_time
@@ -42,7 +43,7 @@ from .client import (
     discover_rollout_files,
     iter_rollout_lines,
     load_thread_names,
-    peek_session_meta,
+    peek_first_line,
     read_rollout_lines,
     related_rollout_roots,
     rollout_thread_id,
@@ -115,7 +116,8 @@ async def codex(
         if limit is not None and count >= limit:
             return
 
-        meta = _peek_meta_event(rollout_file)
+        first_line = peek_first_line(rollout_file)
+        meta = parse_session_meta(first_line) if first_line is not None else None
         if meta is None:
             logger.warning(
                 f"Skipping file without a session_meta line "
@@ -123,7 +125,7 @@ async def codex(
             )
             continue
 
-        if _skip_for_source(meta, rollout_file):
+        if not _imports_standalone(meta, rollout_file):
             continue
 
         roots = tuple(related_rollout_roots(rollout_file))
@@ -136,37 +138,17 @@ async def codex(
             count += 1
 
 
-def _peek_meta_event(rollout_file: Path) -> SessionMetaEvent | None:
-    """Parse the session_meta line of a rollout file."""
-    raw = peek_session_meta(rollout_file)
-    if raw is None:
-        return None
-    event = parse_rollout_event(raw)
-    return event if isinstance(event, SessionMetaEvent) else None
+def _imports_standalone(meta: SessionMetaEvent, rollout_file: Path) -> bool:
+    """Whether a rollout becomes a transcript of its own.
 
-
-def _skip_for_source(meta: SessionMetaEvent, rollout_file: Path) -> bool:
-    """Whether to skip a rollout at top level based on its source.
-
-    - thread_spawn sub-agents: nested inside their parent's transcript
-    - compaction / memory-consolidation / other internal threads: skipped
-    - review threads: imported standalone (their parent has no anchoring
-      tool call to nest them under)
+    Spawned sub-agents are nested inside their parent's transcript and
+    internal threads are dropped. Review threads import standalone: their
+    parent has no anchoring tool call to nest them under.
     """
-    if isinstance(meta.source, dict) and "internal" in meta.source:
-        logger.debug(f"Skipping internal rollout: {rollout_file}")
-        return True
-    subagent = meta.subagent_source()
-    if subagent is None:
+    kind = meta.thread_kind()
+    if kind in ("spawned", "internal"):
+        logger.debug(f"Skipping {kind} rollout: {rollout_file}")
         return False
-    if isinstance(subagent, dict):
-        if "thread_spawn" in subagent:
-            logger.debug(f"Skipping spawned sub-agent rollout: {rollout_file}")
-            return True
-        return False
-    if subagent == "review":
-        return False
-    logger.debug(f"Skipping internal subagent rollout ({subagent}): {rollout_file}")
     return True
 
 
@@ -203,20 +185,12 @@ def _resolve_history_base(
     end_ordinal_exclusive: int,
     finder: RolloutFinder,
 ) -> list[dict[str, Any]]:
-    """Load the inherited prefix of a parent rollout (by ordinal)."""
+    """Load the inherited prefix of a parent rollout."""
     parent_file = finder.find(parent_thread_id)
     if parent_file is None:
         logger.warning(f"Parent rollout for history_base not found: {parent_thread_id}")
         return []
-    prefix: list[dict[str, Any]] = []
-    for line in iter_rollout_lines(parent_file):
-        if line.get("type") == "session_meta":
-            continue
-        ordinal = line.get("ordinal")
-        if isinstance(ordinal, int) and ordinal >= end_ordinal_exclusive:
-            break
-        prefix.append(line)
-    return prefix
+    return history_prefix(iter_rollout_lines(parent_file), end_ordinal_exclusive)
 
 
 async def _create_transcript(
@@ -258,8 +232,8 @@ async def _create_transcript(
 
     apply_stable_message_ids(scout_events, messages)
 
-    model_name = _extract_model_name(events)
-    total_tokens = sum_scout_tokens(scout_events)
+    model_name = first_model(events)
+    total_tokens = sum_model_tokens(scout_events)
     total_time = total_active_time(timeline.root)
     first_timestamp = meta.timestamp or events[0].timestamp
 
@@ -287,14 +261,6 @@ async def _create_transcript(
         events=scout_events,
         metadata=_extract_metadata(meta),
     )
-
-
-def _extract_model_name(events: list[RolloutEvent]) -> str | None:
-    """The model in effect at the start of the thread (first turn_context)."""
-    for event in events:
-        if isinstance(event, TurnContextEvent) and event.model:
-            return event.model
-    return None
 
 
 def _extract_metadata(meta: SessionMetaEvent) -> dict[str, Any]:

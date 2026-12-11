@@ -18,7 +18,7 @@ from .._scanner.result import ResultReport
 from .._scanner.scanner import Scanner
 from .._transcript.handle import TranscriptHandle
 from .._transcript.transcripts import TranscriptsReader
-from .._transcript.types import Transcript, TranscriptInfo
+from .._transcript.types import MetadataFilter, Transcript, TranscriptInfo
 
 
 @dataclass
@@ -109,6 +109,10 @@ class ScannerJob(NamedTuple):
     It must be cheap and total: the drain runs it after the reader context
     manager has exited and swallows whatever it raises (`single_process.py`).
     """
+
+    union_metadata: MetadataFilter = None
+    """`metadata` filter `union_transcript` was read with: `False` only when
+    every scanner in the scan declined metadata."""
 
     @property
     def transcript_info(self) -> TranscriptInfo:

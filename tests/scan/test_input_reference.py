@@ -585,6 +585,32 @@ async def test_resolve_reads_only_null_input_content_as_full_content(
         assert resolved.messages and resolved.events
 
 
+@pytest.mark.parametrize("null", [pd.NA, float("nan")])
+@pytest.mark.parametrize(
+    ("column", "message"),
+    [
+        ("input_storage", "not a reference"),
+        ("transcript_source_uri", "no transcript_source_uri"),
+        ("transcript_id", "no transcript_id"),
+    ],
+)
+def test_resolve_reads_a_null_cell_of_a_dataframe_row_as_missing(
+    column: str, message: str, null: Any
+) -> None:
+    """A DataFrame row holds NA or NaN for NULL; it is reported as None is."""
+    from inspect_scout import resolve_input_reference
+
+    row = {
+        "input_storage": "reference",
+        "transcript_source_uri": "file:///log.eval",
+        "transcript_id": "t1",
+        "input_content": None,
+        column: null,
+    }
+    with pytest.raises(ValueError, match=message):
+        resolve_input_reference(row)
+
+
 def test_resolve_reads_null_input_content_with_stored_timelines(
     tmp_path: Path,
 ) -> None:

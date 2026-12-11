@@ -351,6 +351,73 @@ def test_reference_mode_records_custom_loader_output_inline() -> None:
         assert len(json.loads(input_cell)["messages"]) == 1
 
 
+def test_loader_error_row_refers_to_the_transcript_the_loader_was_given(
+    tmp_path: Path,
+) -> None:
+    """A loader is given the scan's shared read, so its error row resolves to it.
+
+    Here another scanner adds events to the read; the loader declared none.
+    """
+    from inspect_scout import resolve_input_reference
+
+    given: list[Transcript] = []
+
+    @loader(name="raising_loader", messages="all")
+    def raising_loader() -> Loader[Transcript]:
+        async def load(transcript: Transcript) -> AsyncIterator[Transcript]:
+            given.append(transcript)
+            raise RuntimeError("boom")
+            yield transcript  # pragma: no cover - makes this an async generator
+
+        return load
+
+    @scanner(name="raises", loader=raising_loader())
+    def raises() -> Scanner[Transcript]:
+        async def scan_fn(t: Transcript) -> Result:
+            return Result(value=1)
+
+        return scan_fn
+
+    @scanner(name="events", events="all")
+    def events() -> Scanner[Transcript]:
+        async def scan_fn(t: Transcript) -> Result:
+            return Result(value=1)
+
+        return scan_fn
+
+    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    status = scan(
+        scanners=[raises(), events()],
+        transcripts=transcripts_from(logs_dir),
+        scans=str(tmp_path),
+        limit=1,
+        max_processes=1,
+        record_input="reference",
+        display="none",
+    )
+    assert status.location is not None
+
+    columns = (
+        "input_storage",
+        "input_content",
+        "transcript_source_uri",
+        "transcript_id",
+    )
+    (values,) = (
+        duckdb.connect()
+        .execute(
+            f"SELECT {', '.join(columns)} FROM read_parquet(?)",
+            [(Path(status.location) / "raises.parquet").as_posix()],
+        )
+        .fetchall()
+    )
+    resolved = resolve_input_reference(dict(zip(columns, values, strict=True)))
+    (loader_input,) = given
+    assert loader_input.events
+    assert len(resolved.events) == len(loader_input.events)
+    assert len(resolved.messages) == len(loader_input.messages)
+
+
 def test_content_filters_round_trip_through_json() -> None:
     content = TranscriptContent(
         messages="all", events=["model"], timeline=True, metadata=False

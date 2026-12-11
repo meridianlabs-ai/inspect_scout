@@ -789,6 +789,7 @@ async def _scan_async_inner(
                         validation=scan.validation,
                         fail_on_error=fail_on_error,
                         record_input=scan.spec.options.record_input,
+                        union_content=union_content,
                     )
 
                 prefetch_multiple = 1.0
@@ -1215,7 +1216,10 @@ def _reference_for_record(
 
 
 def _stream_error_report(
-    job: ScannerJob, ex: Exception, record_input: Literal["copy", "reference"]
+    job: ScannerJob,
+    ex: Exception,
+    record_input: Literal["copy", "reference"],
+    union_content: TranscriptContent | None,
 ) -> ResultReport:
     """Error report for an exception raised lazily during iteration.
 
@@ -1225,6 +1229,12 @@ def _stream_error_report(
     report_input: ReportInput
     if record_input == "reference":
         report_input = _reference_for_record(union, job)
+        if union_content is not None:
+            # A loader is given the whole shared read, which is what copy
+            # mode records, not the scanner's own filters.
+            report_input = report_input.model_copy(
+                update={"content_json": union_content.to_json()}
+            )
     elif isinstance(union, Transcript):
         report_input = union
     else:
@@ -1255,12 +1265,14 @@ async def _ready_report(report: ResultReport) -> ResultReport:
 
 
 def _error_item(
-    job: ScannerJob, ex: Exception, record_input: Literal["copy", "reference"]
+    job: ScannerJob,
+    ex: Exception,
+    record_input: Literal["copy", "reference"],
+    union_content: TranscriptContent | None,
 ) -> LoaderItemJob:
     """An item whose scan returns the error report for `ex`."""
-    return LoaderItemJob(
-        job, partial(_ready_report, _stream_error_report(job, ex, record_input))
-    )
+    report = _stream_error_report(job, ex, record_input, union_content)
+    return LoaderItemJob(job, partial(_ready_report, report))
 
 
 def _init_item_context() -> tuple["InspectTranscript", dict[str, ModelUsage]]:
@@ -1288,6 +1300,7 @@ async def _scan_one(
     validation: dict[str, ValidationSet] | None = None,
     fail_on_error: bool = False,
     record_input: Literal["copy", "reference"] = "copy",
+    union_content: TranscriptContent | None = None,
 ) -> AsyncGenerator[LoaderItemJob, None]:
     """Pull the items of a single scanner's loader over a single transcript.
 
@@ -1305,7 +1318,9 @@ async def _scan_one(
 
     `record_input="reference"` records transcript inputs (handle or
     materialized) as references without serializing them, except a custom
-    loader's `Transcript`, which is recorded inline.
+    loader's `Transcript`, which is recorded inline. The error row of a
+    loader that raised refers to the transcript as read with `union_content`,
+    the filters of the scan's shared read.
     """
     # the code below might get called many times (e.g. if the scanner
     # task message or event or list[message], list[event] or if it has
@@ -1336,7 +1351,7 @@ async def _scan_one(
             except Exception as ex:  # pylint: disable=W0718
                 if fail_on_error:
                     raise
-                yield _error_item(job, ex, record_input)
+                yield _error_item(job, ex, record_input, union_content)
                 return
             loader_iterations = loader(transcript)
 
@@ -1355,7 +1370,7 @@ async def _scan_one(
             except Exception as ex:  # pylint: disable=W0718
                 if fail_on_error:
                     raise
-                yield _error_item(job, ex, record_input)
+                yield _error_item(job, ex, record_input, union_content)
                 return
 
             yield LoaderItemJob(

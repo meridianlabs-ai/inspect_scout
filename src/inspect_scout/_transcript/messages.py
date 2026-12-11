@@ -523,7 +523,12 @@ def span_messages(
               last ``ModelEvent``'s input + output.
             - ``int``: keep the last *N* compaction regions.  ``1`` is
               equivalent to ``"last"``.  If *N* exceeds the number of
-              regions the result is the same as ``"all"``.
+              regions the result is the same as ``"all"``.  An edit does
+              not start a region unless ``split_compactions`` is ``True``.
+
+            A failed compaction (one whose ``metadata`` has an
+            ``"error"``) left the conversation as it was, so it is
+            ignored.
         split_compactions: When ``True``, return one inner list per
             compaction region instead of merging into a flat list.
             The ``compaction`` parameter still controls how many regions
@@ -537,7 +542,7 @@ def span_messages(
     if not split_compactions:
         return span_conversation(source, compaction=compaction).messages
 
-    events = _compaction_regions(_span_events(source), compaction)
+    events = _compaction_regions(_span_events(source), compaction, split=True)
     if events is None:
         return []
 
@@ -581,7 +586,7 @@ def span_conversation(
     `compaction`), also returning the model events whose input and output
     the messages were taken from.
     """
-    events = _compaction_regions(_span_events(source), compaction)
+    events = _compaction_regions(_span_events(source), compaction, split=False)
     if events is None:
         return SpanConversation(messages=[], model_events=[])
 
@@ -642,13 +647,44 @@ def _span_events(source: Timeline | TimelineSpan | list[Event]) -> list[Event]:
     return source
 
 
+def _compaction_failed(event: CompactionEvent) -> bool:
+    """Whether `event` records a compaction that failed (its `metadata` has an `"error"`).
+
+    A failed compaction left the conversation as it was, so it is not a
+    boundary in the conversation.
+    """
+    return event.metadata is not None and "error" in event.metadata
+
+
+def _region_boundary(event: Event, *, split: bool) -> bool:
+    """Whether `event` separates two compaction regions.
+
+    A failed compaction never does. An edit does only when regions are split
+    (`split_compactions`): merging treats it as transparent, so it does not
+    start a region there either.
+    """
+    return (
+        isinstance(event, CompactionEvent)
+        and not _compaction_failed(event)
+        and (split or event.type != "edit")
+    )
+
+
 def _compaction_regions(
-    events: list[Event], compaction: Literal["all", "last"] | int
+    events: list[Event], compaction: Literal["all", "last"] | int, *, split: bool
 ) -> list[Event] | None:
-    """Slice events to the compaction regions kept, or None if no model events."""
+    """Slice events to the compaction regions kept, or None if no model events.
+
+    Failed compactions are dropped from the result.
+    """
     model_events = [event for event in events if isinstance(event, ModelEvent)]
     if not model_events:
         return None
+    events = [
+        event
+        for event in events
+        if not (isinstance(event, CompactionEvent) and _compaction_failed(event))
+    ]
 
     # Normalize compaction to n: int | None
     n: int | None
@@ -664,10 +700,9 @@ def _compaction_regions(
         return [model_events[-1]]
 
     # If n is specified, slice events to keep only the last n regions.
-    # Regions are separated by CompactionEvents.
     if n is not None:
         compaction_indices = [
-            i for i, event in enumerate(events) if isinstance(event, CompactionEvent)
+            i for i, event in enumerate(events) if _region_boundary(event, split=split)
         ]
         num_regions = len(compaction_indices) + 1
         if n < num_regions:

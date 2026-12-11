@@ -59,6 +59,7 @@ from inspect_ai.model import (
     Model,
 )
 
+from inspect_scout._transcript.messages import _compaction_failed, _region_boundary
 from inspect_scout._transcript.timeline import (
     TimelineMessages,
     _walk_spans,
@@ -305,10 +306,14 @@ def _needed_uuids_for_span(
 
     # Slice to the last n regions. The CompactionEvent at cut_index is
     # INCLUDED in the slice, matching span_messages.
-    events = span_events
+    events = [
+        event
+        for event in span_events
+        if not (isinstance(event, CompactionEvent) and _compaction_failed(event))
+    ]
     if n is not None:
         compaction_indices = [
-            i for i, event in enumerate(events) if isinstance(event, CompactionEvent)
+            i for i, event in enumerate(events) if _region_boundary(event, split=False)
         ]
         num_regions = len(compaction_indices) + 1
         if n < num_regions:

@@ -5,7 +5,10 @@
 > `rollout.py` — branch `claude/codex-rollout-events`); the scout source is
 > `sources/_codex/` with tests in `tests/sources/codex_source/`. Landing on
 > main requires an inspect-swe release + pin bump (the scout source imports
-> `inspect_swe._codex_cli._events.*`). Fixtures were cross-validated against
+> from `inspect_swe._codex_cli._events`). Sections 1–3 are the research as
+> of August 2026, and section 1 describes the Claude Code importer as it
+> was then. Section 6 records the decisions, including the ones made after
+> the proposal. Fixtures were cross-validated against
 > the real codex 0.146.1 binary (`codex exec resume <thread-id>` loads every
 > fixture without parse errors). Notable deltas from the plan below:
 > `thread_rolled_back` carries `num_turns` (user turns to drop), so rollback
@@ -270,19 +273,20 @@ took the scout-first path and then had to migrate — see
 **inspect_swe** (`src/inspect_swe/_codex_cli/_events/` — new modules beside the
 existing bridge-only `consumer.py`/`detection.py`/`toolview.py`):
 
-- `models.py` — Pydantic models for `RolloutLine`, `RolloutItem` payloads,
-  `ResponseItem` variants, persisted `EventMsg`s; `extra="ignore"`, unknown
-  `type`s dropped (same forward-compat posture as Claude Code).
-- `rollout.py` (or extend `detection.py`) — sniffing, pseudo-message
-  classification, turn grouping, rollback replay, dedup of event/response pairs.
-- `extraction.py` — content conversion (ContentText/Reasoning/Image, ToolCall),
-  usage from `token_count`, metadata from session_meta/turn_context/
-  environment_context.
-- `events.py` — `_RolloutProcessor` mirroring `_EventProcessor`: accumulated
-  messages, monotonic timestamps, pending-call map keyed on `call_id`,
-  tool/agent span emission, CompactionEvent, plus an `AgentEventLoader`-style
-  Protocol for child-rollout loading. Reuse `toolview.py` for exec/apply_patch/
-  spawn_agent/web_search views.
+- `rollout_models.py` — Pydantic models for the line envelope, `session_meta`,
+  `response_item` variants and persisted `event_msg`s; `extra="ignore"`, unknown
+  `type`s dropped (same forward-compat posture as Claude Code). Also what a
+  caller needs to know about a file before converting it: the thread kind,
+  the parent-history prefix, the first model.
+- `rollout_extraction.py` — content conversion (ContentText/Reasoning/Image,
+  ToolCall), injected-context classification, usage from `token_count`.
+- `rollout.py` — `_RolloutProcessor` mirroring `_EventProcessor`: accumulated
+  messages, monotonic timestamps, turn grouping, rollback replay, pending-call
+  map keyed on `call_id`, tool/agent span emission, CompactionEvent, plus the
+  `ChildThreadLoader` Protocol for child-rollout loading. Reuses `toolview.py`
+  for exec/apply_patch/spawn_agent/web_search views.
+- `__init__.py` — the names scout imports. Scout imports nothing else from
+  the package.
 
 **inspect_scout** (`src/inspect_scout/sources/_codex/`):
 
@@ -294,9 +298,9 @@ existing bridge-only `consumer.py`/`detection.py`/`toolview.py`):
 - `events.py` — the child-rollout loader injected into the inspect_swe
   converter (recursion + re-parenting, max depth).
 - `transcripts.py` — `async def codex(path, session_id, from_time, to_time,
-  limit)`; fork/`history_base` backfill; transcript assembly identical in shape
-  to Claude Code's (`timeline_build` → `span_messages(compaction="all")` →
-  `stable_message_ids`).
+  limit)`; fork/`history_base` backfill; transcript assembly close to
+  Claude Code's (`timeline_build` for timing, `span_conversation(root events,
+  compaction="all")` for messages and `messages_from`; see decisions 10 and 12).
 - Registration in `sources/__init__.py`; docs stanzas in
   `docs/reference/sources.qmd` and `docs/db_importing.qmd`.
 
@@ -340,7 +344,7 @@ token counts and ids chosen so tests assert `== 300`, not `> 0`):
 - multi-item assistant turn (reasoning + commentary message + 2 function_calls)
   → single consolidated ModelEvent
 - pseudo-user messages (`environment_context`, `user_instructions`,
-  `## My request for Codex:` wrapper) → filtered/classified, not user speech
+  `## My request for Codex:` wrapper) → system messages, not user speech
 - duplicate `user_message`/`agent_message` events → deduped against
   response_items
 - local compaction (`compacted` with `replacement_history`) → CompactionEvent +
@@ -348,9 +352,8 @@ token counts and ids chosen so tests assert `== 300`, not `> 0`):
   encrypted compaction
 - interrupted turn (`turn_aborted`, dangling function_call) → flushed pending
   tool
-- review-mode pair (parent + child rollout with
-  `source: {subagent: "review"}`) → nested agent span; thread_spawn multi-agent
-  pair
+- review thread (`source: {subagent: "review"}`) → standalone transcript;
+  thread_spawn multi-agent pair → nested agent span
 - copied fork (second `session_meta` mid-file, `forked_from_id`) — first meta
   wins; referenced fork (`history_base`) → parent backfill incl. the
   `os.utime`-backdated time-filter defeat test (port of
@@ -412,3 +415,41 @@ source, so fixtures alone prove self-consistency, not fidelity):
 7. **Support `.zst`** — `zstandard; python_version < '3.14'` + stdlib
    `compression.zstd` on 3.14+ (precedent: the conditional `zipfile-zstd` dev
    dependency).
+
+Decisions made after the proposal:
+
+8. **Imports stay additive; no refresh on re-import.** A resumed session
+   appends to the same rollout under the same thread id, so its new turns
+   don't reach a database that already holds the transcript. An earlier
+   revision replaced the stored transcript on re-import and was backed out:
+   it left the superseded rows live in shared parquet files, which broke the
+   one-row-per-transcript-id invariant that index rebuild, dedup and the
+   no-index read path depend on. Refresh should come back as a general
+   mechanism that a source declares and the database layer implements.
+   Until then the importing docs tell users to re-create the database.
+9. **Review threads import standalone**; spawned sub-agents nest. A review
+   thread's parent has no tool call to anchor an agent span on. Internal
+   threads (compaction, memory consolidation) are skipped.
+10. **Messages come from root-scoped events, not `timeline.root`.** This
+    differs from the Claude Code source. `timeline_build` can classify a
+    post-compaction model call as a utility agent when its refreshed system
+    prompt differs from the first one, and that inferred span is not a
+    thread boundary. Spawned children carry an explicit `span_id` and stay
+    excluded.
+11. **Injected context becomes system messages.** Codex writes
+    `<user_instructions>`, `<environment_context>` and similar blocks with
+    `role: user`. They convert to system messages, so the log keeps them and
+    a transcript's user messages are what the user said.
+12. **Ids come from the rollout.** A message takes its rollout item's id and
+    a model event takes its response's first item's id; a file without item
+    ids gets the thread id plus the item's position. `messages_from` names
+    the model calls behind `Transcript.messages`, as in the other sources.
+13. **inspect_swe owns the line format, scout owns the disk layout.** Format
+    rules that scout first carried (the sub-agent source taxonomy, cutting
+    a parent's history at an ordinal, recognizing a `session_meta` line) now
+    sit behind `inspect_swe._codex_cli._events`.
+
+Known gap: section 3 treats `legacy` as the default history mode, but every
+rollout that `codex exec` 0.171–0.174 wrote on the development machine is
+`paginated`. The paginated-only records (`item_completed`,
+`token_usage_record`, `world_state`, `task_complete`) are not read yet.

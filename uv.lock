@@ -1970,7 +1970,7 @@ requires-dist = [
     { name = "uvicorn" },
     { name = "wrapt", specifier = ">=1.16.0" },
     { name = "zipfile-zstd", marker = "python_full_version < '3.14' and extra == 'dev'", specifier = ">=0.0.4" },
-    { name = "zstandard", specifier = ">=0.20.0" },
+    { name = "zstandard", specifier = ">=0.22.0" },
 ]
 provides-extras = ["dev", "doc"]
 

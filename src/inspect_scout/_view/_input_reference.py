@@ -1,5 +1,6 @@
 """Resolving reference-mode scan inputs for the viewer API."""
 
+import contextlib
 import contextvars
 import functools
 from logging import getLogger
@@ -7,6 +8,7 @@ from typing import Any, Awaitable, Callable, Mapping, NamedTuple
 
 import anyio
 from inspect_ai._util._async import _anyio_run_released
+from inspect_ai._util.file import http_redirects_refused, refuse_http_redirects
 from inspect_ai.log import condense_events
 from starlette.requests import Request
 
@@ -65,7 +67,9 @@ class InputReferenceResolver:
 
     Reads run in worker threads, each on a private event loop with a fresh
     context, at most `concurrency` at a time, so a large parse neither blocks
-    the server's loop nor touches objects bound to it (it may be uvloop).
+    the server's loop nor touches objects bound to it (it may be uvloop). Of
+    the caller's context only inspect_ai's `refuse_http_redirects()` policy
+    applies to the read.
 
     Args:
         locator: Where to read a reference from (see `InputReferenceLocator`).
@@ -110,11 +114,19 @@ class InputReferenceResolver:
     def _read(self, location: str, ref: InputReference) -> ResolvedInput:
         # A fresh context: the request's copied context can hold the host's
         # shared AsyncFilesystem, whose S3 client is bound to the server loop.
-        # `_anyio_run_released` drops anyio's per-loop state after the run,
-        # which would otherwise keep the loop and its result alive forever.
-        return contextvars.Context().run(
-            _anyio_run_released, functools.partial(self._read_async, location, ref)
-        )
+        # Only the host's `refuse_http_redirects()` policy is carried into it,
+        # so that the read's own filesystem is created under that policy.
+        refuse = http_redirects_refused()
+
+        def run() -> ResolvedInput:
+            # `_anyio_run_released` drops anyio's per-loop state after the run,
+            # which would otherwise keep the loop and its result alive forever.
+            with refuse_http_redirects() if refuse else contextlib.nullcontext():
+                return _anyio_run_released(
+                    functools.partial(self._read_async, location, ref)
+                )
+
+        return contextvars.Context().run(run)
 
     async def _read_async(self, location: str, ref: InputReference) -> ResolvedInput:
         attachments: dict[str, str] = {}

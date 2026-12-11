@@ -3,9 +3,11 @@
 import asyncio
 import functools
 import gc
+import http.server
 import json
 import threading
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +16,7 @@ import pytest
 from anyio.lowlevel import _run_vars
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.file import refuse_http_redirects
 from inspect_ai.log import read_eval_log_sample_summaries
 from inspect_scout._scanner.result import _serialize_input
 from inspect_scout._transcript.eval_log import EvalLogTranscriptsView
@@ -110,6 +113,68 @@ async def test_reads_off_the_server_loop(monkeypatch: pytest.MonkeyPatch) -> Non
     assert seen["thread"] != threading.get_ident()
     assert seen["loop"] is not asyncio.get_running_loop()
     assert seen["fs"] is not server_fs
+
+
+@pytest.fixture
+def redirecting_url() -> Iterator[tuple[str, list[str]]]:
+    """A loopback URL that redirects to `/target.eval`, and the paths requested."""
+    requested: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requested.append(self.path)
+            redirect = self.path == "/source.eval"
+            self.send_response(302 if redirect else 404)
+            if redirect:
+                self.send_header("Location", "/target.eval")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_HEAD = do_GET
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/source.eval", requested
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.asyncio
+async def test_hosts_redirect_policy_applies_to_the_read(
+    redirecting_url: tuple[str, list[str]],
+) -> None:
+    url, requested = redirecting_url
+    row = ROW | {"transcript_source_uri": url}
+
+    # The policy is a context variable, and the read runs in a context of its own.
+    with refuse_http_redirects():
+        with pytest.raises(InputReferenceUnavailable) as ex:
+            await InputReferenceResolver(source_uri_locator).resolve(_request(), row)
+
+    assert set(requested) == {"/source.eval"}
+    # fsspec reports a failed HTTP lookup, here the refused redirect, as a
+    # missing file.
+    assert ex.value.reason == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_redirect_is_followed_without_the_hosts_policy(
+    redirecting_url: tuple[str, list[str]],
+) -> None:
+    url, requested = redirecting_url
+    row = ROW | {"transcript_source_uri": url}
+
+    with pytest.raises(InputReferenceUnavailable) as ex:
+        await InputReferenceResolver(source_uri_locator).resolve(_request(), row)
+
+    assert ex.value.reason == "not_found"
+    assert "/target.eval" in requested
 
 
 @pytest.mark.asyncio

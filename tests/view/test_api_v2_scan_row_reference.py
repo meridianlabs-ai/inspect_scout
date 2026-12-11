@@ -130,6 +130,14 @@ def test_resolves_only_the_requested_columns(reference_row: ScanRow) -> None:
     assert len(body["input"]["messages"]) == 2
 
 
+def test_input_data_resolves_when_requested_alone(reference_row: ScanRow) -> None:
+    client = TestClient(v2_api_app(input_reference_locator=source_uri_locator))
+
+    body = _get(client, reference_row.url(["input_data"]))
+
+    assert body == {"input_data": {"messages": [], "calls": []}}
+
+
 def test_reference_row_is_not_resolved_by_default(reference_row: ScanRow) -> None:
     body = _get(TestClient(v2_api_app()), reference_row.url())
 

@@ -399,7 +399,7 @@ def create_scans_router(
                 detail=f"Scanner '{scanner}' not found in scan results",
             )
 
-        resolve_input = "input" in requested
+        resolve_input = "input" in requested or "input_data" in requested
         fetch = (
             list(dict.fromkeys(requested + _REFERENCE_COLUMNS))
             if resolve_input
@@ -426,7 +426,8 @@ def create_scans_router(
             else:
                 try:
                     resolved = await input_reference_resolver.resolve(request, row)
-                    values["input"] = resolved.input
+                    if "input" in values:
+                        values["input"] = resolved.input
                     if "input_data" in values:
                         values["input_data"] = resolved.input_data
                 except InputReferenceUnavailable as ex:

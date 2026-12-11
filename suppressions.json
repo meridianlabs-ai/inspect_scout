@@ -156,6 +156,9 @@
     }
   },
   "src/inspect_scout/_transcript/database/parquet/transcripts.py": {
+    "type: ignore[arg-type]": {
+      "count": 1
+    },
     "type: ignore[call-overload]": {
       "count": 1,
       "undescribed": 1

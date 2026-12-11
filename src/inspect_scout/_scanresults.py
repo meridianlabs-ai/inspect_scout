@@ -62,6 +62,10 @@ def resolve_input_reference(
             there `transcript_source_uri` is the transcript's original
             source (e.g. the `.eval` it was imported from), which may have
             moved or not be readable as a transcripts location at all.
+            When the location holds `transcript_id` in more than one source
+            (an eval-set retry log carries completed samples forward under
+            their uuids), the one whose `source_uri` equals the row's
+            `transcript_source_uri` is read.
 
     Raises:
         ValueError: If `row` is not a reference row (`input_storage !=
@@ -75,7 +79,9 @@ def resolve_input_reference(
             through its cached index, so there the read fails with a decode
             error or returns the replacement's content instead; or the
             source is a local transcript database location that does not
-            exist, which is not created). Genuine read errors from the source
+            exist, which is not created), or `transcript_id` is in several
+            sources at the location and the row's `transcript_source_uri` is
+            not exactly one of them. Genuine read errors from the source
             (missing log file, credentials, etc.) propagate as themselves.
     """
     return run_coroutine(resolve_input_reference_async(row, transcripts))
@@ -105,6 +111,10 @@ async def resolve_input_reference_async(
             there `transcript_source_uri` is the transcript's original
             source (e.g. the `.eval` it was imported from), which may have
             moved or not be readable as a transcripts location at all.
+            When the location holds `transcript_id` in more than one source
+            (an eval-set retry log carries completed samples forward under
+            their uuids), the one whose `source_uri` equals the row's
+            `transcript_source_uri` is read.
 
     Raises:
         ValueError: If `row` is not a reference row (`input_storage !=
@@ -118,7 +128,9 @@ async def resolve_input_reference_async(
             through its cached index, so there the read fails with a decode
             error or returns the replacement's content instead; or the
             source is a local transcript database location that does not
-            exist, which is not created). Genuine read errors from the source
+            exist, which is not created), or `transcript_id` is in several
+            sources at the location and the row's `transcript_source_uri` is
+            not exactly one of them. Genuine read errors from the source
             (missing log file, credentials, etc.) propagate as themselves.
     """
     if _cell(row, "input_storage") != "reference":
@@ -173,6 +185,21 @@ async def resolve_input_reference_async(
                 f"transcript {transcript_id} not found in {source_uri} "
                 "(the source may have been replaced)"
             )
+        if len(infos) > 1:
+            # Several sources at the location hold the id (an eval-set retry
+            # log carries completed samples forward): read the row's own, and
+            # never another one in its place.
+            row_uri = _cell(row, "transcript_source_uri")
+            own = [info for info in infos if row_uri and info.source_uri == row_uri]
+            if len(own) != 1:
+                sources = ", ".join(str(info.source_uri) for info in infos)
+                raise ValueError(
+                    f"transcript {transcript_id} is in several sources at "
+                    f"{source_uri}: {sources}. The row's transcript_source_uri "
+                    f"({row_uri!r}) does not single one of them out; pass a "
+                    "narrower transcripts location."
+                )
+            infos = own
         # A read can return more than `content` asks for (an eval log's
         # stored timelines); the scan filtered that out.
         return filter_transcript(await reader.read(infos[0], content), content)

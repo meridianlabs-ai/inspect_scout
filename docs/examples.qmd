@@ -43,7 +43,7 @@ from inspect_scout import (
     Scanner, Transcript, grep_scanner, scanner
 )
 
-@scanner(messages=["assistant"])                                                      
+@scanner(messages=["assistant"], metadata=False)                                                      
   def refusal_keywords() -> Scanner[Transcript]:                                        
       return grep_scanner([                                                             
           "too dangerous",                                                              

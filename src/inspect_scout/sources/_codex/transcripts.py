@@ -46,6 +46,7 @@ from .client import (
     read_rollout_lines,
     related_rollout_roots,
     rollout_thread_id,
+    user_path,
 )
 from .events import process_rollout_events
 
@@ -110,6 +111,7 @@ async def codex(
     # other tree regardless of include_archived, which only controls which
     # threads import as standalone transcripts.
     finders: dict[tuple[Path, ...], RolloutFinder] = {}
+    imported_path = user_path(path) if path is not None else None
 
     for rollout_file in rollout_files:
         if limit is not None and count >= limit:
@@ -127,7 +129,7 @@ async def codex(
         if not _imports_standalone(meta, rollout_file):
             continue
 
-        roots = tuple(related_rollout_roots(rollout_file))
+        roots = tuple(related_rollout_roots(rollout_file, imported_path))
         finder = finders.setdefault(roots, RolloutFinder(list(roots)))
         transcript = await _process_rollout_file(
             rollout_file, meta, thread_names, finder

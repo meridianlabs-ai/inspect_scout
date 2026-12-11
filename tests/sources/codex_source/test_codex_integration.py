@@ -324,6 +324,21 @@ async def test_spawn_agent_session(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_spawn_agent_child_found_anywhere_under_the_imported_directory(
+    tmp_path: Path,
+) -> None:
+    """A copied tree need not be named sessions for a child to be found."""
+    export = tmp_path / "export"
+    _copy_fixtures(export / "2026" / "08" / "01", [TID4])
+    _copy_fixtures(export / "2026" / "08" / "02", [TID4C])
+
+    transcripts = await _import_all(export)
+
+    assert [t.transcript_id for t in transcripts] == [TID4]
+    assert transcripts[0].total_tokens == 500 + 200 + 150
+
+
+@pytest.mark.asyncio
 async def test_spawn_agent_child_found_in_archived_sessions(tmp_path: Path) -> None:
     """A spawned child archived after its parent still nests into the parent."""
     codex_home = tmp_path / "codex-home"
@@ -573,8 +588,8 @@ async def test_message_ids_and_messages_from_agree_with_events(
 
 @pytest.mark.asyncio
 async def test_reimport_produces_identical_ids(fixtures_dir: Path) -> None:
-    # A re-import replaces a transcript by its id, so its messages and model
-    # events have to keep the ids that `messages_from` and scan results name.
+    # Results that name a message or a model call stay valid when the same
+    # rollouts are imported into another database.
     first = await _import_all(fixtures_dir)
     second = await _import_all(fixtures_dir)
     assert _all_ids(first) == _all_ids(second)

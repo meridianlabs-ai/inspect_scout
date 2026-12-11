@@ -14,7 +14,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import datetime
 from logging import getLogger
 from os import PathLike
@@ -41,8 +41,9 @@ _ROLLOUT_FILE_RE = re.compile(
 )
 
 # Errors reading a rollout file can raise: filesystem failures, corrupt zstd
-# frames, and non-UTF-8 content.
-_ROLLOUT_READ_ERRORS = (OSError, ZstdError, UnicodeDecodeError)
+# frames, a zstd frame cut short (EOFError from the stdlib reader), and
+# non-UTF-8 content.
+_ROLLOUT_READ_ERRORS = (OSError, ZstdError, EOFError, UnicodeDecodeError)
 
 
 def default_codex_home() -> Path:
@@ -57,6 +58,11 @@ def rollout_thread_id(rollout_file: Path) -> str | None:
     """Extract the thread id (UUID) from a rollout filename."""
     match = _ROLLOUT_FILE_RE.match(rollout_file.name)
     return match.group(1) if match else None
+
+
+def user_path(path: str | PathLike[str]) -> Path:
+    """A user-supplied path as an absolute path, with ``~`` expanded."""
+    return Path(path).expanduser().resolve()
 
 
 def discover_rollout_files(
@@ -81,7 +87,8 @@ def discover_rollout_files(
             applies when path is None)
 
     Returns:
-        List of rollout file paths, sorted by modification time (newest first)
+        List of rollout file paths, one per thread, sorted by modification
+        time (newest first)
     """
     rollout_files: list[Path] = []
 
@@ -92,18 +99,21 @@ def discover_rollout_files(
             roots.append(codex_home / ARCHIVED_SESSIONS_SUBDIR)
         if not roots[0].exists():
             logger.warning(f"Codex sessions directory not found: {roots[0]}")
-        for root in roots:
-            if root.exists():
-                rollout_files.extend(_find_rollouts_in_directory(root))
+        rollout_files = _one_per_thread(
+            f
+            for root in roots
+            if root.exists()
+            for f in _find_rollouts_in_directory(root)
+        )
     else:
-        search_path = Path(path).expanduser()
+        search_path = user_path(path)
         if not search_path.exists():
             logger.warning(f"Path does not exist: {search_path}")
             return []
         if search_path.is_file():
             rollout_files.append(search_path)
         elif search_path.is_dir():
-            rollout_files.extend(_find_rollouts_in_directory(search_path))
+            rollout_files = _one_per_thread(_find_rollouts_in_directory(search_path))
 
     if session_id:
         rollout_files = [f for f in rollout_files if rollout_thread_id(f) == session_id]
@@ -120,13 +130,35 @@ def _find_rollouts_in_directory(directory: Path) -> list[Path]:
     ]
 
 
+def _by_thread_id(rollout_files: Iterable[Path]) -> dict[str, Path]:
+    """Index rollout files by thread id, preferring an uncompressed copy.
+
+    A thread can be on disk more than once: as ``.jsonl`` beside its
+    ``.jsonl.zst``, or in both ``sessions`` and ``archived_sessions``.
+    """
+    index: dict[str, Path] = {}
+    for f in rollout_files:
+        thread_id = rollout_thread_id(f)
+        if thread_id is None:
+            continue
+        existing = index.get(thread_id)
+        if existing is None or (
+            existing.name.endswith(".zst") and not f.name.endswith(".zst")
+        ):
+            index[thread_id] = f
+    return index
+
+
+def _one_per_thread(rollout_files: Iterable[Path]) -> list[Path]:
+    return list(_by_thread_id(rollout_files).values())
+
+
 class RolloutFinder:
     """Locates rollout files by thread id.
 
     Child threads may live in a different date partition than their parent,
     so each search root is scanned recursively — once, on first lookup — and
-    subsequent lookups are dict hits. Prefers the uncompressed file when
-    both forms exist.
+    subsequent lookups are dict hits.
     """
 
     def __init__(self, search_roots: list[Path]) -> None:
@@ -135,24 +167,13 @@ class RolloutFinder:
 
     def find(self, thread_id: str) -> Path | None:
         if self._index is None:
-            self._index = {}
-            for root in self._search_roots:
-                if not root.is_dir():
-                    continue
-                for f in _find_rollouts_in_directory(root):
-                    tid = rollout_thread_id(f)
-                    assert tid is not None  # guaranteed by _find_rollouts_in_directory
-                    existing = self._index.get(tid)
-                    if existing is None or (
-                        existing.name.endswith(".zst") and not f.name.endswith(".zst")
-                    ):
-                        self._index[tid] = f
+            self._index = _by_thread_id(
+                f
+                for root in self._search_roots
+                if root.is_dir()
+                for f in _find_rollouts_in_directory(root)
+            )
         return self._index.get(thread_id)
-
-
-def find_rollout_by_thread_id(thread_id: str, search_roots: list[Path]) -> Path | None:
-    """Locate the rollout file for a thread id (single-use RolloutFinder)."""
-    return RolloutFinder(search_roots).find(thread_id)
 
 
 def sessions_root_for(rollout_file: Path) -> Path:
@@ -180,22 +201,33 @@ def codex_home_for(rollout_file: Path) -> Path | None:
     return None
 
 
-def related_rollout_roots(rollout_file: Path) -> list[Path]:
+def related_rollout_roots(
+    rollout_file: Path, imported_path: Path | None = None
+) -> list[Path]:
     """Roots to search for rollouts related to a file (children, history parents).
 
     Threads are archived individually, so a related thread may live in the
     other tree of the same codex home: both ``sessions`` and
     ``archived_sessions`` are returned when the file belongs to a codex home.
-    Falls back to the file's own directory otherwise.
+    Otherwise the search covers the directory the import was pointed at (a
+    copied tree under any name), or the file's own directory.
+
+    Args:
+        rollout_file: The rollout whose related threads are wanted.
+        imported_path: The path the import was pointed at, if one was given.
     """
     home = codex_home_for(rollout_file)
-    if home is None:
-        return [rollout_file.parent]
-    return [
-        root
-        for root in (home / SESSIONS_SUBDIR, home / ARCHIVED_SESSIONS_SUBDIR)
-        if root.is_dir()
-    ] or [rollout_file.parent]
+    if home is not None:
+        roots = [
+            root
+            for root in (home / SESSIONS_SUBDIR, home / ARCHIVED_SESSIONS_SUBDIR)
+            if root.is_dir()
+        ]
+        if roots:
+            return roots
+    if imported_path is not None and imported_path.is_dir():
+        return [imported_path]
+    return [rollout_file.parent]
 
 
 def _open_rollout_text(path: Path) -> TextIO:

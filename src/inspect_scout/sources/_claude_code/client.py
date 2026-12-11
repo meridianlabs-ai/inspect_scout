@@ -200,7 +200,6 @@ def discover_session_files(
     if session_id:
         session_files = [f for f in session_files if f.stem == session_id]
 
-    # Filter by time range and sort by modification time (newest first)
     return filter_and_sort_by_mtime(session_files, from_time, to_time)
 
 

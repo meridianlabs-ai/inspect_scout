@@ -45,8 +45,15 @@ def filter_and_sort_by_mtime(
             return False
         return True
 
-    stamped = [(f.stat().st_mtime, f) for f in files]
-    stamped = [(mtime, file) for mtime, file in stamped if in_range(mtime)]
+    stamped: list[tuple[float, Path]] = []
+    for file in files:
+        try:
+            mtime = file.stat().st_mtime
+        except FileNotFoundError:
+            # Removed since it was listed (a session archived or compressed).
+            continue
+        if in_range(mtime):
+            stamped.append((mtime, file))
     stamped.sort(key=lambda pair: pair[0], reverse=True)
     return [file for _, file in stamped]
 

@@ -293,8 +293,8 @@ existing bridge-only `consumer.py`/`detection.py`/`toolview.py`):
 - `client.py` — discovery under `$CODEX_HOME/sessions` (+ optional
   `archived_sessions`), date-partition walk, mtime filter, newest-first,
   `.zst` handling, bounded peek of the `session_meta` line (line 1 — cheaper
-  than Claude Code's 10-line peek), child/internal-rollout exclusion,
-  `find_child_rollout(thread_id)`.
+  than Claude Code's 10-line peek), and `RolloutFinder` for locating a
+  child or parent rollout by thread id.
 - `events.py` — the child-rollout loader injected into the inspect_swe
   converter (recursion + re-parenting, max depth).
 - `transcripts.py` — `async def codex(path, session_id, from_time, to_time,
@@ -412,9 +412,8 @@ source, so fixtures alone prove self-consistency, not fidelity):
    False` (`-P include_archived=true`).
 6. **Include `exec`/`mcp`-sourced rollouts**, recording `source` in metadata —
    codex's pickers hide them, but headless runs are exactly what scout analyzes.
-7. **Support `.zst`** — `zstandard; python_version < '3.14'` + stdlib
-   `compression.zstd` on 3.14+ (precedent: the conditional `zipfile-zstd` dev
-   dependency).
+7. **Support `.zst`** — stdlib `compression.zstd` on Python 3.14+, the
+   `zstandard` package (already a scout dependency) before that.
 
 Decisions made after the proposal:
 

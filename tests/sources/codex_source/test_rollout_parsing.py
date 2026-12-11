@@ -12,8 +12,8 @@ from typing import Any
 
 import pytest
 from inspect_scout.sources._codex.client import (
+    RolloutFinder,
     discover_rollout_files,
-    find_rollout_by_thread_id,
     load_thread_names,
     peek_first_line,
     read_rollout_lines,
@@ -116,11 +116,38 @@ def test_discover_rollout_files_expands_home_directory(
     assert discover_rollout_files("~/.codex/sessions/2026/08") == [f1]
 
 
-def test_find_rollout_by_thread_id(tmp_path: Path) -> None:
+def test_discover_rollout_files_resolves_relative_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    partition = tmp_path / "sessions" / "2026" / "08" / "01"
+    f1 = _write_rollout(partition / ROLLOUT_NAME, THREAD_ID)
+    monkeypatch.chdir(partition)
+
+    assert discover_rollout_files(ROLLOUT_NAME) == [f1]
+
+
+def test_discover_rollout_files_returns_one_file_per_thread(tmp_path: Path) -> None:
+    import zstandard
+
+    home = tmp_path / "codex-home"
+    plain = _write_rollout(home / "sessions" / ROLLOUT_NAME, THREAD_ID)
+    for copy in (
+        home / "sessions" / (ROLLOUT_NAME + ".zst"),
+        home / "archived_sessions" / (ROLLOUT_NAME + ".zst"),
+    ):
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes(zstandard.ZstdCompressor().compress(plain.read_bytes()))
+
+    # the uncompressed file wins, whichever copy is newest
+    assert discover_rollout_files(home) == [plain]
+
+
+def test_rollout_finder(tmp_path: Path) -> None:
     sessions = tmp_path / "sessions"
     f1 = _write_rollout(sessions / "2026" / "08" / "01" / ROLLOUT_NAME, THREAD_ID)
-    assert find_rollout_by_thread_id(THREAD_ID, [sessions]) == f1
-    assert find_rollout_by_thread_id("missing-id", [sessions]) is None
+    finder = RolloutFinder([sessions])
+    assert finder.find(THREAD_ID) == f1
+    assert finder.find("missing-id") is None
 
 
 def test_sessions_root_for(tmp_path: Path) -> None:
@@ -160,9 +187,9 @@ def test_read_zst_rollout(tmp_path: Path) -> None:
     assert peeked is not None
 
     # uncompressed preferred when both forms exist
-    assert find_rollout_by_thread_id(THREAD_ID, [tmp_path]) == f
+    assert RolloutFinder([tmp_path]).find(THREAD_ID) == f
     f.unlink()
-    assert find_rollout_by_thread_id(THREAD_ID, [tmp_path]) == compressed
+    assert RolloutFinder([tmp_path]).find(THREAD_ID) == compressed
 
 
 def test_read_corrupt_zst_rollout_is_skipped(tmp_path: Path) -> None:
@@ -180,6 +207,24 @@ def test_read_corrupt_zst_rollout_is_skipped(tmp_path: Path) -> None:
     binary.write_bytes(zstandard.ZstdCompressor().compress(b"\xff\xfe\x00\x80"))
     assert read_rollout_lines(binary) == []
     assert peek_first_line(binary) is None
+
+
+@pytest.mark.parametrize("kept", [0.1, 0.5, 0.9])
+def test_read_truncated_zst_rollout_does_not_raise(tmp_path: Path, kept: float) -> None:
+    """A .zst cut off mid-frame (still being written, partly copied) is not fatal."""
+    import zstandard
+
+    f = tmp_path / ROLLOUT_NAME
+    lines = [_line("session_meta", {"id": THREAD_ID})] + [
+        _line("event_msg", {"type": "token_count", "n": n}) for n in range(2000)
+    ]
+    f.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    whole = zstandard.ZstdCompressor().compress(f.read_bytes())
+    truncated = tmp_path / (ROLLOUT_NAME + ".zst")
+    truncated.write_bytes(whole[: int(len(whole) * kept)])
+
+    assert len(read_rollout_lines(truncated)) < len(lines)
+    peek_first_line(truncated)
 
 
 def test_read_rollout_skips_malformed_lines(tmp_path: Path) -> None:

@@ -280,6 +280,13 @@ class RecorderBuffer:
                 [result.error for result in results if result.error is not None],
             )
 
+    async def record_error(self, error: Error) -> None:
+        async with self._state.lock:
+            assert self._state.summary is not None  # set in __init__
+            self._state.summary._report_error(error.scanner)
+            _persist_scan_summary(self._buffer_dir, self._state.summary)
+            self._replace_errors(error.transcript_id, error.scanner, [error])
+
     async def record_metrics(
         self,
         scanner: str,

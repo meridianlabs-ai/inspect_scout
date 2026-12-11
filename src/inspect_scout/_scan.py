@@ -897,7 +897,31 @@ async def _scan_async_inner(
                         results: Sequence[ResultReport],
                     ) -> None:
                         metrics = accumulate_metrics(scanner, results)
-                        await recorder.record(transcript, scanner, results, metrics)
+                        try:
+                            await recorder.record(transcript, scanner, results, metrics)
+                        except Exception as ex:
+                            if fail_on_error:
+                                raise
+                            report = _error_report(transcript, scanner, ex)
+                            assert report.error is not None
+                            results = [report]
+                            try:
+                                # an error row, so that the error outlasts a
+                                # resume that stops before the retry
+                                await recorder.record(
+                                    transcript, scanner, results, metrics
+                                )
+                            except Exception:
+                                # no row can be written when the cause is the
+                                # transcript's own fields (e.g. its metadata)
+                                # or the disk: record the error alone
+                                logger.warning(
+                                    "Unable to record an error row for transcript "
+                                    "%s; recording the error without one.",
+                                    transcript.transcript_id,
+                                    exc_info=True,
+                                )
+                                await recorder.record_error(report.error)
                         scan_display.results(transcript, scanner, results, metrics)
                         active_store.put_scanner_results(
                             scan.spec.scan_id, scanner, results
@@ -1157,7 +1181,10 @@ async def _single_item_iter(item: Any) -> AsyncIterator[Any]:
 def _info_placeholder_transcript(info: TranscriptInfo) -> Transcript:
     """An empty `Transcript` carrying only `info`'s metadata."""
     return Transcript.model_construct(
-        **info.model_dump(), messages=[], events=[], timelines=[]
+        **info.model_dump(include=set(TranscriptInfo.model_fields)),
+        messages=[],
+        events=[],
+        timelines=[],
     )
 
 
@@ -1527,27 +1554,35 @@ def _streaming_eligible(
 def _reports_for_parse_error(
     job: ParseJob, exception: Exception, scanner_names: list[str]
 ) -> list[ResultReport]:
-    # Create placeholder transcript since parse failed
-    placeholder_transcript = _info_placeholder_transcript(job.transcript_info)
     return [
-        ResultReport(
-            input_type="transcript",
-            input_ids=[job.transcript_info.transcript_id],
-            input=placeholder_transcript,
-            result=None,
-            validation=None,
-            error=Error(
-                transcript_id=job.transcript_info.transcript_id,
-                scanner=scanner_names[idx],
-                error=str(exception),
-                traceback=traceback.format_exc(),
-                refusal=False,
-            ),
-            events=[],
-            model_usage={},
-        )
+        _error_report(job.transcript_info, scanner_names[idx], exception)
         for idx in job.scanner_indices
     ]
+
+
+def _error_report(
+    info: TranscriptInfo, scanner: str, exception: Exception
+) -> ResultReport:
+    """Error report standing in for a transcript's results.
+
+    Call from an `except` block: it records the traceback being handled.
+    """
+    return ResultReport(
+        input_type="transcript",
+        input_ids=[info.transcript_id],
+        input=_info_placeholder_transcript(info),
+        result=None,
+        validation=None,
+        error=Error(
+            transcript_id=info.transcript_id,
+            scanner=scanner,
+            error=str(exception),
+            traceback=traceback.format_exc(),
+            refusal=False,
+        ),
+        events=[],
+        model_usage={},
+    )
 
 
 async def _resolve_worklist(

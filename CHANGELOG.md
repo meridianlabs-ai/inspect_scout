@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.7.2](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.1...0.7.2) (2026-12-11)
+
+
+### Features
+
+* add an all reducer for boolean answers ([#934](https://github.com/meridianlabs-ai/inspect_scout/issues/934)) ([c4bffe7](https://github.com/meridianlabs-ai/inspect_scout/commit/c4bffe7884298dead62533c562ab578c5f5005ff))
+* report whether a scan was interrupted on its status ([#746](https://github.com/meridianlabs-ai/inspect_scout/issues/746)) ([ac8e35d](https://github.com/meridianlabs-ai/inspect_scout/commit/ac8e35d6dada9ab7a29779ff276fd4a8c6f590f7))
+
+
+### Bug Fixes
+
+* grep_scanner reads sample metadata it never searches ([#741](https://github.com/meridianlabs-ai/inspect_scout/issues/741)) ([3e27c12](https://github.com/meridianlabs-ai/inspect_scout/commit/3e27c1297471e1904e7e14385bb918fccea3b9d1))
+* streaming llm_scanner sees provider-side tool use and later choices when it builds the timeline ([#935](https://github.com/meridianlabs-ai/inspect_scout/issues/935)) ([3ca6064](https://github.com/meridianlabs-ai/inspect_scout/commit/3ca6064354645ab3567dd92510c4822a71b7b277))
+
 ## [0.7.1](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.0...0.7.1) (2026-12-08)
 
 

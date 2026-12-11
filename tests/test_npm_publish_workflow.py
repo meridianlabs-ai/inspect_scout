@@ -3,9 +3,11 @@
 The build job installs the ts-mono workspace, runs its checks and packs the
 viewer without the publishing id-token. The publish job holds the id-token,
 runs nothing from the repository, and uploads the packed tarball only after
-checking its name and version.
+checking its members, name and version. The publish command, not the
+manifest, chooses the dist-tag and registry.
 """
 
+import io
 import json
 import os
 import pathlib
@@ -134,7 +136,19 @@ def test_publish_job_publishes_only_a_checked_release() -> None:
     }
     publish = next(s for s in steps if s.get("name") == "Publish to NPM")
     assert publish["if"] == "${{ steps.npm-version.outputs.published != 'true' }}"
-    assert "${{ inputs.prerelease && '--tag beta' || '' }}" in publish["run"]
+
+
+def test_publish_command_always_sets_the_dist_tag_and_registry() -> None:
+    # The package check refuses a manifest that sets these, and the command
+    # sets both for every release, so the manifest never chooses them.
+    publish = next(s for s in job_steps("publish") if s.get("name") == "Publish to NPM")
+    assert (
+        publish["env"]["DIST_TAG"] == "${{ inputs.prerelease && 'beta' || 'latest' }}"
+    )
+    command = shlex.split(publish["run"])
+    assert command[:2] == ["npm", "publish"]
+    assert command[command.index("--tag") + 1] == "$DIST_TAG"
+    assert command[command.index("--registry") + 1] == "https://registry.npmjs.org/"
 
 
 def test_build_runs_prepublish_before_packing() -> None:
@@ -165,6 +179,25 @@ class PackageCheck(NamedTuple):
     outputs: dict[str, str]
 
 
+def member(
+    name: str,
+    data: bytes = b"",
+    kind: bytes = tarfile.REGTYPE,
+    linkname: str = "",
+) -> tuple[tarfile.TarInfo, bytes]:
+    """A tarball member: a regular file with `data`, or a link to `linkname`."""
+    info = tarfile.TarInfo(name)
+    info.type = kind
+    info.linkname = linkname
+    if kind == tarfile.REGTYPE:
+        info.size = len(data)
+    return info, data
+
+
+def manifest(name: str = PACKAGE_NAME, version: str = "0.6.2", **fields: Any) -> bytes:
+    return json.dumps({"name": name, "version": version, **fields}).encode()
+
+
 def run_package_check(
     tmp_path: pathlib.Path,
     version: str,
@@ -172,17 +205,19 @@ def run_package_check(
     prerelease: str = "",
     name: str = PACKAGE_NAME,
     tarballs: int = 1,
+    members: list[tuple[tarfile.TarInfo, bytes]] | None = None,
 ) -> PackageCheck:
-    """Run the publish job's "Check the package" script on packed tarballs."""
-    package = tmp_path / "package"
-    package.mkdir()
-    (package / "package.json").write_text(
-        json.dumps({"name": name, "version": version})
-    )
+    """Run the publish job's "Check the package" script on packed tarballs.
+
+    Each tarball holds `members`, by default only `package/package.json`.
+    """
+    if members is None:
+        members = [member("package/package.json", manifest(name, version))]
     (tmp_path / "npm-package").mkdir()
     for i in range(tarballs):
         with tarfile.open(tmp_path / "npm-package" / f"pkg{i}.tgz", "w:gz") as tar:
-            tar.add(package, arcname="package")
+            for info, data in members:
+                tar.addfile(info, io.BytesIO(data) if info.isreg() else None)
     output = tmp_path / "github_output"
     output.touch()
 
@@ -249,6 +284,109 @@ def test_package_check_rejects_anything_but_one_viewer_tarball(
     tmp_path: pathlib.Path, name: str, tarballs: int, error: str
 ) -> None:
     check = run_package_check(tmp_path, "0.6.2", "0.6.2", name=name, tarballs=tarballs)
+    assert check.returncode != 0
+    assert f"::error::{error}" in check.stdout
+    assert check.outputs == {}
+
+
+_MANIFEST = member("package/package.json", manifest())
+
+
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+def test_package_check_accepts_files_under_package(tmp_path: pathlib.Path) -> None:
+    members = [
+        _MANIFEST,
+        member("package/lib/index.js", b"export {};"),
+        member("package/lib/assets/font.woff2", b"font"),
+    ]
+    check = run_package_check(tmp_path, "0.6.2", "0.6.2", members=members)
+    assert check.returncode == 0, check.stdout
+    assert check.outputs["version"] == "0.6.2"
+
+
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.parametrize(
+    "members,error",
+    [
+        pytest.param(
+            [_MANIFEST, member("other/package.json", manifest())],
+            "Package member 'other/package.json' is outside package/",
+            id="second-manifest-outside-package",
+        ),
+        pytest.param(
+            [_MANIFEST, member("package/lib/package.json", manifest())],
+            "Unexpected manifest 'package/lib/package.json'",
+            id="second-manifest-inside-package",
+        ),
+        pytest.param(
+            [_MANIFEST, _MANIFEST],
+            "Package member 'package/package.json' appears more than once",
+            id="duplicate-manifest",
+        ),
+        pytest.param(
+            [_MANIFEST, member("lib/index.js")],
+            "Package member 'lib/index.js' is outside package/",
+            id="outside-package",
+        ),
+        pytest.param(
+            [_MANIFEST, member("/package/lib/index.js")],
+            "Package member '/package/lib/index.js' has an absolute path",
+            id="absolute",
+        ),
+        pytest.param(
+            [_MANIFEST, member("package/../index.js")],
+            "Package member 'package/../index.js' has an empty, '.' or '..' path component",
+            id="dot-dot",
+        ),
+        pytest.param(
+            [_MANIFEST, member("package/lib", kind=tarfile.SYMTYPE, linkname="/etc")],
+            "Package member 'package/lib' is not a regular file",
+            id="symlink",
+        ),
+        pytest.param(
+            [
+                _MANIFEST,
+                member(
+                    "package/lib/index.js",
+                    kind=tarfile.LNKTYPE,
+                    linkname="package/package.json",
+                ),
+            ],
+            "Package member 'package/lib/index.js' is not a regular file",
+            id="hard-link",
+        ),
+        pytest.param(
+            [member("package/package.json", manifest(tag="next"))],
+            "package/package.json sets 'tag'",
+            id="manifest-tag",
+        ),
+        pytest.param(
+            [
+                member(
+                    "package/package.json", manifest(publishConfig={"access": "public"})
+                )
+            ],
+            "package/package.json sets 'publishConfig'",
+            id="manifest-publish-config",
+        ),
+        pytest.param(
+            [member("package/package.json", manifest() + manifest(tag="next"))],
+            "package/package.json is not one JSON object",
+            id="manifest-two-objects",
+        ),
+        pytest.param(
+            [member("package/lib/index.js")],
+            "Package has no package/package.json",
+            id="no-manifest",
+        ),
+    ],
+)
+def test_package_check_rejects_unexpected_members_and_manifest_fields(
+    tmp_path: pathlib.Path,
+    members: list[tuple[tarfile.TarInfo, bytes]],
+    error: str,
+) -> None:
+    check = run_package_check(tmp_path, "0.6.2", "0.6.2", members=members)
     assert check.returncode != 0
     assert f"::error::{error}" in check.stdout
     assert check.outputs == {}

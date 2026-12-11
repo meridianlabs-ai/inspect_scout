@@ -32,6 +32,12 @@ from ._validation.validate import is_positive_value
 logger = getLogger(__name__)
 
 
+def _cell(row: Mapping[str, Any], column: str) -> Any:
+    """A row's value, reading the NA or NaN a DataFrame row holds for NULL as None."""
+    value = row.get(column)
+    return None if pd.api.types.is_scalar(value) and pd.isna(value) else value
+
+
 def resolve_input_reference(
     row: Mapping[str, Any], transcripts: str | None = None
 ) -> Transcript:
@@ -42,6 +48,8 @@ def resolve_input_reference(
     `input_content`. A NULL `input_content` resolves to full content; filters
     that are all `null` resolve to an empty transcript, as the scan saw it.
     The row must have the `input_content` column, NULL or not.
+    The transcript is read as the source stores it, without any change a
+    scanner made to it in memory.
     A transcript yielded by a custom loader is recorded as a copy, so its row
     is not a reference. The exception is one too large to store inline: its
     row resolves to the source transcript, not the item the loader yielded.
@@ -83,6 +91,8 @@ async def resolve_input_reference_async(
     `input_content`. A NULL `input_content` resolves to full content; filters
     that are all `null` resolve to an empty transcript, as the scan saw it.
     The row must have the `input_content` column, NULL or not.
+    The transcript is read as the source stores it, without any change a
+    scanner made to it in memory.
     A transcript yielded by a custom loader is recorded as a copy, so its row
     is not a reference. The exception is one too large to store inline: its
     row resolves to the source transcript, not the item the loader yielded.
@@ -111,12 +121,12 @@ async def resolve_input_reference_async(
             exist, which is not created). Genuine read errors from the source
             (missing log file, credentials, etc.) propagate as themselves.
     """
-    if row.get("input_storage") != "reference":
+    if _cell(row, "input_storage") != "reference":
         raise ValueError("row is not a reference (input_storage != 'reference')")
-    source_uri = transcripts or row.get("transcript_source_uri")
+    source_uri = transcripts or _cell(row, "transcript_source_uri")
     if not source_uri:
         raise ValueError("reference row has no transcript_source_uri to resolve from")
-    transcript_id = row.get("transcript_id")
+    transcript_id = _cell(row, "transcript_id")
     if not transcript_id:
         raise ValueError("reference row has no transcript_id to resolve from")
     if "input_content" not in row:
@@ -128,11 +138,10 @@ async def resolve_input_reference_async(
             "produced the row (the results functions return it unless "
             "exclude_columns names it)."
         )
-    content_json = row["input_content"]
+    content_json = _cell(row, "input_content")
     if isinstance(content_json, str) and content_json:
         content = TranscriptContent.from_json(content_json)
-    elif pd.api.types.is_scalar(content_json) and pd.isna(content_json):
-        # NULL, which a DataFrame row surfaces as NA or NaN.
+    elif content_json is None:
         content = TranscriptContent(messages="all", events="all", timeline="all")
     else:
         # Not NULL either: full content would be more than the scanner read.

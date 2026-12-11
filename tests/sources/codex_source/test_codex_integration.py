@@ -91,9 +91,10 @@ async def test_simple_session(fixtures_dir: Path) -> None:
     assert t.metadata["gitBranch"] == "main"
     assert t.metadata["originator"] == "codex_cli_rs"
 
-    # environment context + user question + assistant answer
+    # environment context (injected, so a system message) + user question +
+    # assistant answer
     assert t.message_count == 3
-    assert [m.role for m in t.messages] == ["user", "user", "assistant"]
+    assert [m.role for m in t.messages] == ["system", "user", "assistant"]
     assert t.messages[1].text == "What is 2+2?"
     assert t.messages[2].text == "2+2 = 4."
 

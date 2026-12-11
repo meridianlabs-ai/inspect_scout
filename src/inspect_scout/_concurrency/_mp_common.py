@@ -38,8 +38,8 @@ if TYPE_CHECKING:
         ParseFunctionResult,
         ParseJob,
         ReaderCMFactory,
+        ScanFunction,
         ScanMetrics,
-        ScannerJob,
     )
 
 
@@ -114,7 +114,7 @@ def scout_dumps(obj: Any) -> bytes:
 
 
 class DillCallable:
-    """Wrapper for callables that uses dill for pickling.
+    """Wrapper for callables that uses cloudpickle for pickling.
 
     This allows closures and other complex callables to be serialized
     for use with spawn multiprocessing context.
@@ -127,6 +127,7 @@ class DillCallable:
             func: The callable to wrap (can be closure, lambda, etc)
         """
         self._pickled_func: bytes = scout_dumps(func)
+        self._func: Callable[..., Any] | None = None
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Call the wrapped function.
@@ -138,8 +139,10 @@ class DillCallable:
         Returns:
             Result from calling the wrapped function
         """
-        func = cloudpickle.loads(self._pickled_func)
-        return func(*args, **kwargs)
+        # Cached: a worker calls this for every transcript.
+        if self._func is None:
+            self._func = cloudpickle.loads(self._pickled_func)
+        return self._func(*args, **kwargs)
 
     def __getstate__(self) -> bytes:
         """Get state for pickling.
@@ -156,6 +159,7 @@ class DillCallable:
             state: Pickled function bytes
         """
         self._pickled_func = state
+        self._func = None
 
 
 @dataclass(frozen=True)
@@ -206,6 +210,18 @@ class WorkerComplete:
 
 
 @dataclass(frozen=True)
+class WorkerError:
+    """Detached diagnostics for a fatal worker exception."""
+
+    worker_id: int
+    type_name: str
+    message: str
+    traceback: str
+    status_code: int | None = None
+    request_id: str | None = None
+
+
+@dataclass(frozen=True)
 class ShutdownSentinel:
     """Emergency shutdown signal injected by parent during forced termination."""
 
@@ -220,7 +236,7 @@ UpstreamQueueItem: TypeAlias = (
     | WorkerReady
     | WorkerComplete
     | ShutdownSentinel
-    | Exception
+    | WorkerError
 )
 
 
@@ -242,8 +258,8 @@ class IPCContext:
     ]
     """Function that executes a parse job yielding scanner jobs."""
 
-    scan_function: Callable[[ScannerJob], Awaitable[list[ResultReport]]]
-    """Function that executes a scanner job and returns results."""
+    scan_function: ScanFunction
+    """Function that pulls a scanner job's loader items, one `LoaderItemJob` each."""
 
     reader_cm_factory: ReaderCMFactory
     """Factory that yields a context-managed `TranscriptsReader` for this worker."""
@@ -319,7 +335,7 @@ class IPCContext:
     model_config: ModelConfig
     """Configuration specifying which model provider and settings to use."""
 
-    model_roles: dict[str, ModelConfig] | None
+    model_roles: dict[str, ModelConfig | list[ModelConfig]] | None
     """Optional mapping of role names to serializable ModelConfig instances."""
 
     generate_config: GenerateConfig

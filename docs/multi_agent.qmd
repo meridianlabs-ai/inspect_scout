@@ -111,7 +111,7 @@ Because context-window segmentation can produce multiple results from a single s
 | `"boolean"`        | `ResultReducer.any`   |
 | `"numeric"`        | `ResultReducer.mean`  |
 | `"string"`         | `ResultReducer.llm()` |
-| labels             | `ResultReducer.majority` |
+| labels             | `ResultReducer.mode`  |
 | `AnswerMultiLabel` | `ResultReducer.union` |
 | `AnswerStructured` | `ResultReducer.last`  |
 
@@ -129,7 +129,7 @@ def synthesized_analysis():
     )
 ```
 
-Built-in reducers include `ResultReducer.any`, `.mean`, `.median`, `.mode`, `.max`, `.min`, `.union`, `.majority`, `.last`.
+Built-in reducers include `ResultReducer.any`, `.all`, `.mean`, `.median`, `.mode`, `.max`, `.min`, `.union`, `.intersection`, `.majority`, `.last`.
 
 Note that reduction applies only within a single span when context-window segmentation is needed. When scanning multiple spans (depth \> 1), each span produces its own result independently, and these are collected into a `ResultSet` — no reduction occurs across spans.
 

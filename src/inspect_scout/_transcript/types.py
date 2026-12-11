@@ -1,7 +1,7 @@
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from os import PathLike
-from typing import Any, Literal, Protocol, Sequence, TypeAlias
+from typing import Any, Literal, Protocol, Sequence, TypeAlias, cast
 
 from inspect_ai._util.zip_common import ZipCompressionMethod
 from inspect_ai.event import Timeline
@@ -10,7 +10,14 @@ from inspect_ai.log._file import (
     EvalLogInfo,
 )
 from inspect_ai.model._chat_message import ChatMessage
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    field_serializer,
+)
 
 MessageType = Literal["system", "user", "assistant", "tool"]
 """Message types."""
@@ -49,6 +56,7 @@ EventType = Literal[
     "compaction",
     "branch",
     "approval",
+    "sentinel",
     "sandbox",
     "info",
     "store",
@@ -62,6 +70,7 @@ EventType = Literal[
 MessageFilter: TypeAlias = Literal["all"] | Sequence[MessageType] | None
 EventFilter: TypeAlias = Literal["all"] | Sequence[EventType | str] | None
 TimelineFilter: TypeAlias = Literal[True] | Literal["all"] | Sequence[EventType] | None
+MetadataFilter: TypeAlias = bool | None
 
 LogPaths: TypeAlias = (
     PathLike[str] | str | EvalLogInfo | Sequence[PathLike[str] | str | EvalLogInfo]
@@ -72,8 +81,9 @@ LogPaths: TypeAlias = (
 class TranscriptContent:
     """Content filters for transcript loading.
 
-    Specifies which messages, events, and timeline data to include
-    when loading transcript content for scanning.
+    Specifies which messages, events, and timeline data to include when loading
+    transcript content for scanning, and whether to read the sample's metadata,
+    target and scores from the log body.
     """
 
     messages: MessageFilter = field(default=None)
@@ -84,6 +94,16 @@ class TranscriptContent:
 
     timeline: TimelineFilter = field(default=None)
     """Filter for which timeline events to include."""
+
+    metadata: MetadataFilter = field(default=None)
+    """Read the sample's full metadata, target and scores from the log body.
+
+    None and True (the default) read them. False leaves the log's summary
+    values in place: metadata thinned to about 1 KB per key, target as a
+    single string, and scores as ``score_*`` values only. Declining is
+    honored when every scanner in the scan declines; a scanner sharing a
+    read with one that wants metadata receives it anyway.
+    """
 
 
 class BytesContextManager:
@@ -185,6 +205,17 @@ class TranscriptInfo(BaseModel):
     score: JsonValue | None = Field(default=None)
     """Value indicating score on task."""
 
+    score_explanation: str | None = Field(default=None)
+    """Scorer's account of how it reached `score`, where it gave one.
+
+    The value alone says what the verdict was; this says why. For a scorer that
+    runs a test suite it is the suite's own output — which tests were required,
+    which passed, which are missing — and that is frequently the only evidence
+    that distinguishes a task the agent genuinely failed from one where the
+    grading itself misfired. A scanner asked to judge whether a score can be
+    trusted cannot answer from the number.
+    """
+
     success: bool | None = Field(default=None)
     """Boolean reduction of score to succeeded/failed."""
 
@@ -203,6 +234,18 @@ class TranscriptInfo(BaseModel):
     limit: str | None = Field(default=None)
     """Limit that caused the task to exit (e.g. "tokens", "messages, etc.)."""
 
+    trust_content: bool | None = Field(default=None)
+    """Whether the viewer may render this transcript's model output richly (markdown, syntax highlighting, ANSI colors, media, links).
+
+    `False` shows it as plain text. `None` (the default) and `True` are trusted, subject to the viewer-wide `trust_content` setting. For eval logs this is the task's `ViewerConfig(trust_content=...)`.
+    """
+
+    messages_from: list[str] | None = Field(default=None)
+    """`uuid`s of the `ModelEvent`s whose conversation `messages` is.
+
+    `messages` is taken from these calls' input and output, in order (a trimming compaction keeps only part of an earlier call's), possibly followed by messages added after the last call. Usually one call; more than one when the conversation is spliced together across compactions or sessions. `None` when the source doesn't say (e.g. eval logs, where `messages` is the sample's own conversation).
+    """
+
     metadata: dict[str, Any] = Field(default_factory=dict)
     """Transcript source specific metadata."""
 
@@ -220,3 +263,16 @@ class Transcript(TranscriptInfo):
 
     timelines: list[Timeline] = Field(default_factory=list)
     """Timeline views over the transcript."""
+
+    @field_serializer("metadata", mode="wrap")
+    def _serialize_metadata(
+        self, metadata: dict[str, Any], handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        from .util import LazyJSONDict
+
+        return cast(
+            dict[str, Any],
+            handler(
+                metadata.to_dict() if isinstance(metadata, LazyJSONDict) else metadata
+            ),
+        )

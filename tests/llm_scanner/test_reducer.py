@@ -1,5 +1,6 @@
 """Tests for ResultReducer and reducer dispatch."""
 
+from collections.abc import Awaitable, Callable
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
@@ -15,7 +16,7 @@ from inspect_scout._llm_scanner._reducer import (
 )
 from inspect_scout._llm_scanner.types import AnswerMultiLabel, AnswerStructured
 from inspect_scout._scanner.result import Reference, Result
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 # ---------------------------------------------------------------------------
 # Numeric reducers
@@ -64,18 +65,6 @@ class TestMedian:
         assert r.value == 4.0
 
 
-class TestMode:
-    @pytest.mark.anyio
-    async def test_mode(self) -> None:
-        results = [
-            Result(value=3.0, answer="3"),
-            Result(value=3.0, answer="3"),
-            Result(value=5.0, answer="5"),
-        ]
-        r = await ResultReducer.mode(results)
-        assert r.value == 3.0
-
-
 class TestMax:
     @pytest.mark.anyio
     async def test_max(self) -> None:
@@ -106,6 +95,92 @@ class TestMin:
 
 
 class TestAny:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fallback_first", [False, True])
+    async def test_failed_subgroup_does_not_replace_converted_negative(
+        self, fallback_first: bool
+    ) -> None:
+        negative = Result(value=3.0, parsed=False, answer="No")
+        fallback = await ResultReducer.any([Result(value=False), Result(value=False)])
+        assert fallback.parsed is None
+        results = [fallback, negative] if fallback_first else [negative, fallback]
+        result = await ResultReducer.any(results)
+        assert result.value == 3.0
+        assert isinstance(result.value, float)
+        assert result.parsed is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fallback_first", [False, True])
+    async def test_parsed_negative_survives_parse_failure(
+        self, fallback_first: bool
+    ) -> None:
+        negative = Result(value=3.0, parsed=False, answer="No")
+        fallback = Result(value=False)
+        results = [fallback, negative] if fallback_first else [negative, fallback]
+        result = await ResultReducer.any(results)
+        assert result.value == 3.0
+        assert isinstance(result.value, float)
+        assert result.parsed is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("inner_fallback_first", [False, True])
+    @pytest.mark.parametrize("outer_fallback_first", [False, True])
+    async def test_nested_reduction_keeps_converted_negative(
+        self, inner_fallback_first: bool, outer_fallback_first: bool
+    ) -> None:
+        negative = Result(value=3.0, parsed=False, answer="No")
+        inner_results = [Result(value=False), negative]
+        if not inner_fallback_first:
+            inner_results.reverse()
+        inner = await ResultReducer.any(inner_results)
+        outer_results = [Result(value=False), inner]
+        if not outer_fallback_first:
+            outer_results.reverse()
+        result = await ResultReducer.any(outer_results)
+        assert result.value == 3.0
+        assert isinstance(result.value, float)
+        assert result.parsed is False
+        assert result.answer == "No"
+
+    @pytest.mark.asyncio
+    async def test_all_unparsed_results_stay_unparsed(self) -> None:
+        inner = await ResultReducer.any([Result(value=False), Result(value=False)])
+        result = await ResultReducer.any([inner, Result(value=False)])
+        for reduced in (inner, result):
+            assert reduced.value is False
+            assert reduced.parsed is None
+            assert reduced.answer == "No"
+
+    @pytest.mark.asyncio
+    async def test_reducing_converted_results_twice_preserves_boolean(self) -> None:
+        positive = Result(value=0.0, parsed=True, answer="Yes")
+        negative = Result(value=1.0, parsed=False, answer="No")
+        first = await ResultReducer.any([negative, positive])
+        result = await ResultReducer.any([first, negative])
+        assert result.value == 0.0
+        assert result.parsed is True
+        assert result.answer == "Yes"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "first",
+        [ResultReducer.majority, ResultReducer.mode, ResultReducer.last],
+    )
+    async def test_converted_boolean_survives_a_picking_reducer(
+        self, first: Callable[[list[Result]], Awaitable[Result]]
+    ) -> None:
+        positive = Result(value=0.0, parsed=True, answer="Yes")
+        result = await ResultReducer.any([await first([positive, positive])])
+        assert result.value == 0.0
+        assert result.parsed is True
+        assert result.answer == "Yes"
+
+    @pytest.mark.asyncio
+    async def test_unparsed_numeric_values_are_not_boolean_answers(self) -> None:
+        result = await ResultReducer.any([Result(value=1.0), Result(value=None)])
+        assert result.value is False
+        assert result.answer == "No"
+
     @pytest.mark.anyio
     async def test_any_all_false(self) -> None:
         results = [
@@ -126,6 +201,96 @@ class TestAny:
         r = await ResultReducer.any(results)
         assert r.value is True
         assert r.answer == "Yes"
+
+
+class TestAll:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("values", "expected"),
+        [
+            pytest.param([True, True], True, id="every_yes"),
+            pytest.param([True, False, True], False, id="one_no"),
+            pytest.param([False, False], False, id="every_no"),
+            pytest.param([True, None, 1.0], True, id="non_boolean_left_out"),
+            pytest.param([None, 1.0], False, id="no_boolean_answer"),
+            pytest.param([], False, id="empty"),
+        ],
+    )
+    async def test_all(self, values: list[JsonValue], expected: bool) -> None:
+        r = await ResultReducer.all([Result(value=v) for v in values])
+        assert r.value is expected
+        assert r.answer == ("Yes" if expected else "No")
+
+    @pytest.mark.asyncio
+    async def test_converted_yes_keeps_its_value(self) -> None:
+        positive = Result(value=0.0, parsed=True, answer="Yes")
+        result = await ResultReducer.all([positive, positive])
+        assert result.value == 0.0
+        assert result.parsed is True
+        assert result.answer == "Yes"
+
+    @pytest.mark.asyncio
+    async def test_converted_no_decides(self) -> None:
+        positive = Result(value=0.0, parsed=True, answer="Yes")
+        negative = Result(value=3.0, parsed=False, answer="No")
+        result = await ResultReducer.all([positive, negative, positive])
+        assert result.value == 3.0
+        assert result.parsed is False
+        assert result.answer == "No"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fallback_first", [False, True])
+    async def test_parsed_no_replaces_parse_failure(self, fallback_first: bool) -> None:
+        negative = Result(value=3.0, parsed=False, answer="No")
+        fallback = Result(value=False)
+        results = [fallback, negative] if fallback_first else [negative, fallback]
+        result = await ResultReducer.all(results)
+        assert result.value == 3.0
+        assert result.parsed is False
+        assert result.answer == "No"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("inner_fallback_first", [False, True])
+    @pytest.mark.parametrize("outer_fallback_first", [False, True])
+    async def test_nested_reduction_keeps_converted_no(
+        self, inner_fallback_first: bool, outer_fallback_first: bool
+    ) -> None:
+        negative = Result(value=3.0, parsed=False, answer="No")
+        inner_results = [Result(value=False), negative]
+        if not inner_fallback_first:
+            inner_results.reverse()
+        inner = await ResultReducer.all(inner_results)
+        outer_results = [Result(value=False), inner]
+        if not outer_fallback_first:
+            outer_results.reverse()
+        result = await ResultReducer.all(outer_results)
+        assert result.value == 3.0
+        assert result.parsed is False
+        assert result.answer == "No"
+
+    @pytest.mark.asyncio
+    async def test_first_converted_no_is_kept(self) -> None:
+        first = Result(value=3.0, parsed=False, answer="No")
+        second = Result(value=7.0, parsed=False, answer="No")
+        result = await ResultReducer.all([first, second])
+        assert result.value == 3.0
+        assert result.parsed is False
+
+    @pytest.mark.asyncio
+    async def test_first_converted_yes_is_kept(self) -> None:
+        first = Result(value=0.0, parsed=True, answer="Yes")
+        second = Result(value=5.0, parsed=True, answer="Yes")
+        result = await ResultReducer.all([Result(value=True), first, second])
+        assert result.value == 0.0
+        assert result.parsed is True
+
+    @pytest.mark.asyncio
+    async def test_parse_failure_counts_as_no(self) -> None:
+        positive = Result(value=0.0, parsed=True, answer="Yes")
+        result = await ResultReducer.all([positive, Result(value=False)])
+        assert result.value is False
+        assert result.parsed is None
+        assert result.answer == "No"
 
 
 # ---------------------------------------------------------------------------
@@ -164,57 +329,99 @@ class TestUnion:
 
 
 # ---------------------------------------------------------------------------
-# Last reducer
+# Voting and set reducers
 # ---------------------------------------------------------------------------
 
 
-class TestMajority:
-    @pytest.mark.anyio
-    async def test_clear_winner(self) -> None:
-        results = [
-            Result(value="A", answer="A"),
-            Result(value="A", answer="A"),
-            Result(value="B", answer="B"),
-        ]
-        r = await ResultReducer.majority(results)
-        assert r.value == "A"
-        assert r.answer == "A"
+def _results(values: list[JsonValue]) -> list[Result]:
+    return [Result(value=v, answer=None if v is None else str(v)) for v in values]
 
-    @pytest.mark.anyio
-    async def test_tie_broken_by_last(self) -> None:
-        results = [
-            Result(value="A", answer="A"),
-            Result(value="B", answer="B"),
-        ]
-        r = await ResultReducer.majority(results)
-        assert r.value == "B"
-        assert r.answer == "B"
 
-    @pytest.mark.anyio
-    async def test_all_different(self) -> None:
-        results = [
-            Result(value="A", answer="A"),
-            Result(value="B", answer="B"),
-            Result(value="C", answer="C"),
-        ]
-        r = await ResultReducer.majority(results)
-        assert r.value == "C"
-        assert r.answer == "C"
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        pytest.param(["A", "A", "B"], "A", id="two_of_three"),
+        pytest.param(["A", "B"], None, id="one_of_two"),
+        pytest.param(["A", "A", "B", "B", "C"], None, id="tie"),
+        pytest.param(["A", None], None, id="none_counts_in_total"),
+        pytest.param(["A", "A", None], "A", id="majority_despite_none"),
+        pytest.param([False, False, True], False, id="falsy_value_wins"),
+        pytest.param([["A", "B"], ["C"], ["B", "A"]], ["A", "B"], id="label_order"),
+        pytest.param([None, None], None, id="no_values"),
+    ],
+)
+async def test_majority_is_strict(values: list[JsonValue], expected: JsonValue) -> None:
+    r = await ResultReducer.majority(_results(values))
+    assert r.value == expected
+    assert r.answer == (None if expected is None else str(expected))
 
-    @pytest.mark.anyio
-    async def test_tie_last_result_not_in_winners(self) -> None:
-        """When last result isn't among tied winners, pick last tied winner."""
-        results = [
-            Result(value="A", answer="A"),
-            Result(value="A", answer="A"),
-            Result(value="B", answer="B"),
-            Result(value="B", answer="B"),
-            Result(value="C", answer="C"),
-        ]
-        r = await ResultReducer.majority(results)
-        # A and B are tied; last tied winner is B (index 3), not C (index 4)
-        assert r.value == "B"
-        assert r.answer == "B"
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        pytest.param(["A", "B", "B"], "B", id="most_common"),
+        pytest.param([3.0, 3.0, 5.0], 3.0, id="numeric"),
+        pytest.param([2.0, 1, 1.0], 1, id="equal_numbers_are_one_vote"),
+        pytest.param([2, "1", "1", 1, 1.0, True], "1", id="types_vote_apart"),
+        pytest.param(
+            [["a", 1], ["b"], [1, "a"]], ["a", 1], id="other_lists_keep_order"
+        ),
+        pytest.param(["A", "B"], "A", id="tie_to_first"),
+        pytest.param([None, None, "A"], "A", id="none_does_not_vote"),
+        pytest.param([True, False, True], True, id="boolean"),
+        pytest.param([None, None], None, id="no_values"),
+    ],
+)
+async def test_mode_any_value(values: list[JsonValue], expected: JsonValue) -> None:
+    r = await ResultReducer.mode(_results(values))
+    assert r.value == expected
+
+
+@pytest.mark.anyio
+async def test_mode_answer_is_from_first_winner() -> None:
+    r = await ResultReducer.mode(
+        [Result(value="A", answer="first"), Result(value="A", answer="second")]
+    )
+    assert r.answer == "first"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("values", "expected", "answer"),
+    [
+        pytest.param(
+            [["b", "a", "c"], ["a", "b"], None, ["b", "a", "d"]],
+            ["b", "a"],
+            "b, a",
+            id="common_items_in_first_order",
+        ),
+        pytest.param([["a"], ["b"]], [], None, id="nothing_in_common"),
+        pytest.param([None, "x"], [], None, id="no_lists"),
+    ],
+)
+async def test_intersection(
+    values: list[JsonValue], expected: list[str], answer: str | None
+) -> None:
+    r = await ResultReducer.intersection(_results(values))
+    assert r.value == expected
+    assert r.answer == answer
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "reducer",
+    [ResultReducer.mean, ResultReducer.median, ResultReducer.max, ResultReducer.min],
+)
+async def test_numeric_reducers_without_numbers_are_none(
+    reducer: Callable[[list[Result]], Awaitable[Result]],
+) -> None:
+    r = await reducer(
+        [Result(value=None, explanation="a"), Result(value="x", explanation="b")]
+    )
+    assert r.value is None
+    assert r.explanation == "[Segment 1]\na\n\n[Segment 2]\nb"
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +524,7 @@ class TestDefaultReducer:
         assert reducer is not ResultReducer.last
 
     def test_labels(self) -> None:
-        assert default_reducer(["A", "B", "C"]) is ResultReducer.majority
+        assert default_reducer(["A", "B", "C"]) is ResultReducer.mode
 
     def test_multi_label(self) -> None:
         assert (

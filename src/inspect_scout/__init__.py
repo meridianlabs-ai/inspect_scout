@@ -11,6 +11,7 @@ from ._llm_scanner import (
     extract_references,
     generate_answer,
     llm_scanner,
+    multi_scanner,
     parse_answer,
     scanner_prompt,
 )
@@ -18,6 +19,7 @@ from ._observe import ObserveEmit, ObserveProvider, observe, observe_update
 from ._project import ProjectConfig
 from ._query.condition import Condition
 from ._recorder.recorder import (
+    HEAVY_COLUMNS,
     ScanResultsArrow,
     ScanResultsDF,
     Status,
@@ -47,6 +49,7 @@ from ._scanner.scorer import as_scorer
 from ._scanner.types import ScannerInput
 from ._scanresults import (
     scan_results_arrow,
+    scan_results_batches,
     scan_results_df,
     scan_status,
 )
@@ -64,6 +67,7 @@ from ._transcript.database.database import TranscriptsDB
 from ._transcript.database.factory import transcripts_db
 from ._transcript.database.schema import transcripts_db_schema
 from ._transcript.factory import transcripts_from
+from ._transcript.handle import TranscriptHandle
 from ._transcript.log import LogColumns, log_columns
 from ._transcript.messages import (
     MessagesSegment,
@@ -93,6 +97,7 @@ from ._validation import (
     ValidationCase,
     ValidationPredicate,
     ValidationSet,
+    validation_predicate,
     validation_set,
 )
 
@@ -132,6 +137,8 @@ __all__ = [
     "ScanResultsDF",
     "scan_results_arrow",
     "ScanResultsArrow",
+    "scan_results_batches",
+    "HEAVY_COLUMNS",
     "Summary",
     # transcript
     "transcripts_db",
@@ -142,6 +149,7 @@ __all__ = [
     "TranscriptsReader",
     "Transcript",
     "TranscriptInfo",
+    "TranscriptHandle",
     "Column",
     "Condition",
     "Columns",
@@ -181,6 +189,7 @@ __all__ = [
     "tool_callers",
     "RefusalError",
     "llm_scanner",
+    "multi_scanner",
     "ResultReducer",
     "Answer",
     "AnswerMultiLabel",
@@ -198,6 +207,7 @@ __all__ = [
     "ValidationPredicate",
     "PredicateType",
     "PredicateFn",
+    "validation_predicate",
     "validation_set",
     # version
     "__version__",

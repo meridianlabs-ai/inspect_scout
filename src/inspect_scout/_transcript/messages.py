@@ -228,6 +228,113 @@ async def segment_messages(
         )
 
 
+async def stream_segment_messages(
+    source: AsyncIterator[ChatMessage],
+    *,
+    messages_as_str: MessagesAsStr,
+    model: Model | str | None = None,
+    context_window: int | None = None,
+    prompt_reserve: int | float = 0.2,
+) -> AsyncIterator[MessagesSegment]:
+    """Streaming counterpart to ``segment_messages()``.
+
+    Consume ``source`` one message at a time and yield ``MessagesSegment``
+    instances as segments fill, so callers can process the first segment before
+    the rest is read.
+
+    Sizing matches ``segment_messages()``; token counts are serialized (one
+    ``count_tokens`` per chunk) since chunks aren't known ahead of time.
+
+    Args:
+        source: Messages to segment, consumed one at a time.
+        messages_as_str: Rendering function from ``message_numbering()``, called
+            sequentially to preserve counter ordering.
+        model: Model used for token counting.
+        context_window: Context window override; looked up from the model if None.
+        prompt_reserve: Window allowance for prompt scaffolding — a float
+            reserves that fraction, an int that many tokens (plus a safety
+            margin). Default 0.2 leaves 80% for messages.
+
+    Yields:
+        MessagesSegment instances within the token budget (a single oversized
+        chunk is still yielded alone). Segment counter increments across yields.
+    """
+    model = get_model(model)
+
+    effective_budget = max(
+        1,
+        _effective_segment_budget(
+            model=model,
+            context_window=context_window,
+            prompt_reserve=prompt_reserve,
+        ),
+    )
+
+    chunk_char_target = max(
+        1,
+        int(
+            effective_budget * _COUNT_CHUNK_BUDGET_FRACTION * _COUNT_EST_CHARS_PER_TOKEN
+        ),
+    )
+
+    async def chunks() -> AsyncIterator[tuple[list[ChatMessage], list[str], int]]:
+        """Group rendered messages into chunks, counting tokens once per chunk."""
+        pending: list[tuple[ChatMessage, str]] = []
+        pending_chars = 0
+
+        async def close() -> tuple[list[ChatMessage], list[str], int]:
+            texts = [text for _, text in pending]
+            return (
+                [msg for msg, _ in pending],
+                texts,
+                await model.count_tokens("\n".join(texts)),
+            )
+
+        async for msg in source:
+            text = await messages_as_str([msg])
+            if not text:  # Skip empty renders (e.g. filtered system messages)
+                continue
+
+            if pending and pending_chars + len(text) > chunk_char_target:
+                yield await close()
+                pending = []
+                pending_chars = 0
+
+            pending.append((msg, text))
+            pending_chars += len(text)
+
+        if pending:
+            yield await close()
+
+    segment_counter = 0
+    current_messages: list[ChatMessage] = []
+    current_texts: list[str] = []
+    running_tokens = 0
+
+    async for chunk_messages, chunk_texts, tokens in chunks():
+        if current_messages and running_tokens + tokens > effective_budget:
+            yield MessagesSegment(
+                messages=current_messages,
+                messages_str="\n".join(current_texts),
+                segment=segment_counter,
+            )
+            segment_counter += 1
+            current_messages = []
+            current_texts = []
+            running_tokens = 0
+
+        current_messages.extend(chunk_messages)
+        current_texts.extend(chunk_texts)
+        running_tokens += tokens
+
+    if current_messages:
+        yield MessagesSegment(
+            messages=current_messages,
+            messages_str="\n".join(current_texts),
+            segment=segment_counter,
+        )
+
+
 async def transcript_messages(
     transcript: "Transcript",
     *,
@@ -238,6 +345,7 @@ async def transcript_messages(
     compaction: Literal["all", "last"] | int = "all",
     depth: int | None = None,
     include_scorers: bool = False,
+    include_utility: bool = False,
     prompt_reserve: int | float = 0.2,
 ) -> AsyncIterator[MessagesSegment]:
     """Yield pre-rendered message segments from a transcript.
@@ -271,12 +379,24 @@ async def transcript_messages(
             messages from events.
         depth: Maximum nesting level of scannable spans to process when
             timelines are present. Counts only spans that actually get
-            scanned — non-scannable container and utility spans are
-            transparent. ``1`` = outermost scannable spans on each
-            branch; ``None`` (default) = unlimited. Ignored for
-            events-only or messages-only paths.
+            scanned. Spans without a direct model call do not consume
+            depth. Utility spans are skipped and do not consume depth
+            by default; with ``include_utility=True``, utility spans
+            with a direct model call are scanned and consume depth.
+            ``1`` = outermost scannable spans on each branch; ``None``
+            (default) = unlimited. Ignored for events-only or
+            messages-only paths.
         include_scorers: Whether to include scorer events in message
             extraction. Defaults to ``False``.
+        include_utility: Whether to include utility spans (helper calls such as
+            compaction, warm-ups, or a bridged agent's side requests) when
+            timelines are present. Defaults to ``False``. A bridged call's
+            utility classification comes from its request, which the agent's
+            scaffold shapes, so it is not a trust signal. Ignored for the
+            messages-only path. Keep ``depth=None`` to include their
+            descendants. Timeline scans reconstruct retained conversations;
+            they do not inspect discarded branches or every individual model
+            call. Compaction settings can further narrow the selected history.
         prompt_reserve: Context-window allowance for prompt scaffolding
             wrapped around the rendered messages (e.g. a scanner
             template). A ``float`` reserves that fraction of the window;
@@ -325,6 +445,7 @@ async def transcript_messages(
             context_window=context_window,
             compaction=compaction,
             depth=depth,
+            include_utility=include_utility,
             prompt_reserve=prompt_reserve,
         ):
             yield timeline_seg  # type: ignore[misc]
@@ -413,26 +534,121 @@ def span_messages(
         list. When ``True``: one ``list[ChatMessage]`` per kept region.
         Empty list if no ``ModelEvent`` is found.
     """
+    if not split_compactions:
+        return span_conversation(source, compaction=compaction).messages
+
+    events = _compaction_regions(_span_events(source), compaction)
+    if events is None:
+        return []
+
+    # One list per compaction region
+    regions: list[list[ChatMessage]] = []
+    current_model_events: list[ModelEvent] = []
+
+    for event in events:
+        if isinstance(event, ModelEvent):
+            current_model_events.append(event)
+        elif isinstance(event, CompactionEvent):
+            if current_model_events:
+                regions.append(_segment_messages(current_model_events[-1]))
+            current_model_events = []
+
+    if current_model_events:
+        regions.append(_segment_messages(current_model_events[-1]))
+
+    return regions
+
+
+@dataclass
+class SpanConversation:
+    """A span's conversation and the model calls it came from."""
+
+    messages: list[ChatMessage]
+    """Merged message list, as returned by `span_messages()`."""
+
+    model_events: list[ModelEvent]
+    """The model events whose input and output `messages` is taken from, in order."""
+
+
+def span_conversation(
+    source: Timeline | TimelineSpan | list[Event],
+    *,
+    compaction: Literal["all", "last"] | int = "all",
+) -> SpanConversation:
+    """Extract a span's merged conversation and the model calls it came from.
+
+    Same merge as `span_messages()` (see there for `source` and
+    `compaction`), also returning the model events whose input and output
+    the messages were taken from.
+    """
+    events = _compaction_regions(_span_events(source), compaction)
+    if events is None:
+        return SpanConversation(messages=[], model_events=[])
+
+    merged: list[ChatMessage] = []
+    sources: list[ModelEvent] = []
+    current_model_events_merge: list[ModelEvent] = []
+    pending_trim_pre_event: ModelEvent | None = None
+
+    for event in events:
+        if isinstance(event, ModelEvent):
+            # If we have a pending trim, compute prefix now that we have
+            # the first post-compaction ModelEvent
+            if pending_trim_pre_event is not None:
+                prefix = _trim_prefix(
+                    list(pending_trim_pre_event.input), list(event.input)
+                )
+                if prefix:
+                    merged.extend(prefix)
+                    sources.append(pending_trim_pre_event)
+                pending_trim_pre_event = None
+
+            current_model_events_merge.append(event)
+
+        elif isinstance(event, CompactionEvent):
+            if event.type == "summary":
+                # Graft pre-compaction messages onto the merged list
+                if current_model_events_merge:
+                    merged.extend(_segment_messages(current_model_events_merge[-1]))
+                    sources.append(current_model_events_merge[-1])
+                current_model_events_merge = []
+
+            elif event.type == "trim":
+                # Save pre-compaction input for prefix extraction
+                if current_model_events_merge:
+                    pending_trim_pre_event = current_model_events_merge[-1]
+                current_model_events_merge = []
+
+            # Edit: no action, continue accumulating
+
+    # Append final segment
+    if current_model_events_merge:
+        merged.extend(_segment_messages(current_model_events_merge[-1]))
+        sources.append(current_model_events_merge[-1])
+
+    return SpanConversation(messages=merged, model_events=sources)
+
+
+def _span_events(source: Timeline | TimelineSpan | list[Event]) -> list[Event]:
     # Normalize Timeline to TimelineSpan
     if isinstance(source, Timeline):
         source = source.root
 
     # Extract events from TimelineSpan if needed
     if isinstance(source, TimelineSpan):
-        events = [
+        return [
             item.event for item in source.content if isinstance(item, TimelineEvent)
         ]
-    else:
-        events = source
+    return source
 
-    # Filter to ModelEvents and CompactionEvents
-    model_events: list[ModelEvent] = []
-    for event in events:
-        if isinstance(event, ModelEvent):
-            model_events.append(event)
 
+def _compaction_regions(
+    events: list[Event], compaction: Literal["all", "last"] | int
+) -> list[Event] | None:
+    """Slice events to the compaction regions kept, or None if no model events."""
+    model_events = [event for event in events if isinstance(event, ModelEvent)]
     if not model_events:
-        return []
+        return None
 
     # Normalize compaction to n: int | None
     n: int | None
@@ -443,10 +659,9 @@ def span_messages(
     else:
         n = compaction
 
-    # "last 1" shortcut: just return the final ModelEvent's messages
+    # "last 1" shortcut: just the final ModelEvent's messages
     if n == 1:
-        msgs = _segment_messages(model_events[-1])
-        return [msgs] if split_compactions else msgs
+        return [model_events[-1]]
 
     # If n is specified, slice events to keep only the last n regions.
     # Regions are separated by CompactionEvents.
@@ -462,60 +677,7 @@ def span_messages(
             cut_index = compaction_indices[-(n)]
             events = events[cut_index:]
 
-    # Split mode: return one list per compaction region
-    if split_compactions:
-        regions: list[list[ChatMessage]] = []
-        current_model_events: list[ModelEvent] = []
-
-        for event in events:
-            if isinstance(event, ModelEvent):
-                current_model_events.append(event)
-            elif isinstance(event, CompactionEvent):
-                if current_model_events:
-                    regions.append(_segment_messages(current_model_events[-1]))
-                current_model_events = []
-
-        if current_model_events:
-            regions.append(_segment_messages(current_model_events[-1]))
-
-        return regions
-
-    # Merge across compaction boundaries
-    merged: list[ChatMessage] = []
-    current_model_events_merge: list[ModelEvent] = []
-    pending_trim_pre_input: list[ChatMessage] | None = None
-
-    for event in events:
-        if isinstance(event, ModelEvent):
-            # If we have a pending trim, compute prefix now that we have
-            # the first post-compaction ModelEvent
-            if pending_trim_pre_input is not None:
-                prefix = _trim_prefix(pending_trim_pre_input, list(event.input))
-                merged.extend(prefix)
-                pending_trim_pre_input = None
-
-            current_model_events_merge.append(event)
-
-        elif isinstance(event, CompactionEvent):
-            if event.type == "summary":
-                # Graft pre-compaction messages onto the merged list
-                if current_model_events_merge:
-                    merged.extend(_segment_messages(current_model_events_merge[-1]))
-                current_model_events_merge = []
-
-            elif event.type == "trim":
-                # Save pre-compaction input for prefix extraction
-                if current_model_events_merge:
-                    pending_trim_pre_input = list(current_model_events_merge[-1].input)
-                current_model_events_merge = []
-
-            # Edit: no action, continue accumulating
-
-    # Append final segment
-    if current_model_events_merge:
-        merged.extend(_segment_messages(current_model_events_merge[-1]))
-
-    return merged
+    return events
 
 
 def span_tools(source: Timeline | TimelineSpan | list[Event]) -> list[ToolInfo]:

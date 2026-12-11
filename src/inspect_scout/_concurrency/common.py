@@ -4,6 +4,7 @@ from typing import (
     AbstractSet,
     Any,
     AsyncContextManager,
+    AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -15,6 +16,7 @@ from typing import (
 
 from .._scanner.result import ResultReport
 from .._scanner.scanner import Scanner
+from .._transcript.handle import TranscriptHandle
 from .._transcript.transcripts import TranscriptsReader
 from .._transcript.types import Transcript, TranscriptInfo
 
@@ -72,8 +74,11 @@ class ParseJob(NamedTuple):
 class ScannerJob(NamedTuple):
     """Represents a unit of work for filtering a union transcript and scanning it with a specific scanner."""
 
-    union_transcript: Transcript
+    union_transcript: Transcript | TranscriptHandle
     """Transcript pre-filtered with the union of ALL scanners' content filters.
+
+    On the streaming path this is one `TranscriptHandle` shared by the lead
+    and all of its followers.
 
     This contains a superset of the data needed by all scanners and typically needs
     to be filtered again per-scanner (based on that scanner's specific content filter)
@@ -93,6 +98,37 @@ class ScannerJob(NamedTuple):
     populate the prompt cache; once it completes, followers are enqueued to
     hit the warm cache.
     """
+
+    on_complete: Callable[[], Awaitable[None]] | None = None
+    """Awaited once by the strategy: by the job's finish step after its last
+    item scan ends, or by the teardown drain if the job does not finish.
+
+    Closes the shared `TranscriptHandle` once the last job (lead + all
+    followers) has finished. `None` for the materialized-`Transcript` path.
+
+    It must be cheap and total: the drain runs it after the reader context
+    manager has exited and swallows whatever it raises (`single_process.py`).
+    """
+
+    @property
+    def transcript_info(self) -> TranscriptInfo:
+        """Metadata for the union transcript; a `Transcript` is itself one."""
+        union = self.union_transcript
+        return union if isinstance(union, Transcript) else union.info
+
+
+class LoaderItemJob(NamedTuple):
+    """One loader item of a `ScannerJob`: the unit of work of the strategy."""
+
+    scanner_job: ScannerJob
+    """The job whose loader yielded this item."""
+
+    scan: Callable[[], Awaitable[ResultReport | None]]
+    """Scan one pulled item. None: the item has no input ids, record nothing."""
+
+
+ScanFunction = Callable[[ScannerJob], AsyncGenerator[LoaderItemJob, None]]
+"""Pull the items of a `ScannerJob`'s loader, one `LoaderItemJob` per item."""
 
 
 ParseFunctionResult = (
@@ -133,7 +169,7 @@ class ConcurrencyStrategy(Protocol):
         parse_function: Callable[
             [ParseJob, TranscriptsReader], Awaitable[ParseFunctionResult]
         ],
-        scan_function: Callable[[ScannerJob], Awaitable[list[ResultReport]]],
+        scan_function: ScanFunction,
         record_results: Callable[
             [TranscriptInfo, str, list[ResultReport]], Awaitable[None]
         ],

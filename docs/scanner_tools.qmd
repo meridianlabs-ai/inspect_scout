@@ -209,6 +209,23 @@ result = await generate_answer(
 
 : {tbl-colwidths=\[25,75\]}
 
+In addition to the serialized `value`, the returned `Result` carries the typed parsed answer in its `parsed` field. For `AnswerStructured` this is the validated instance of your Pydantic type, with the result typed accordingly:
+
+``` python
+from pydantic import BaseModel, Field
+from inspect_scout import AnswerStructured, generate_answer
+
+class Detection(BaseModel):
+    behavior: str = Field(description="Behavior observed.")
+    confidence: float = Field(description="Confidence from 0 to 1.")
+
+# Result[Detection]
+result = await generate_answer(prompt, answer=AnswerStructured(Detection))
+if result.parsed is not None:
+    print(result.parsed.confidence)
+```
+
+Note that `parsed` is `None` when the response could not be parsed. It is also dropped whenever the `Result` is serialized, so it does not appear in stored results.
 
 ## Answer Parsing
 
@@ -238,6 +255,8 @@ result = parse_answer(
 | `value_to_float` | Optional function to convert the parsed value to a float. |
 
 : {tbl-colwidths=\[25,75\]}
+
+As with `generate_answer()`, the returned `Result` carries the typed parsed answer in its `parsed` field (though for `AnswerStructured` answers, `parse_answer()` raises `ValidationError` on non-conforming output rather than returning `parsed=None`).
 
 ## Answer Types {#answer-types}
 
@@ -333,6 +352,7 @@ async for segment in transcript_messages(
 | `compaction` | How to handle compaction boundaries: `"all"` (default) merges across boundaries; `"last"` uses only the final segment. |
 | `depth` | Maximum depth of the span tree to process (timelines only). `None` recurses without limit. |
 | `include_scorers` | Whether to include scorer events in extraction (default `False`). |
+| `include_utility` | Whether to scan utility spans (timelines only, default `False`). |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -406,13 +426,15 @@ Because context-window segmentation can produce multiple results from a single s
 | Reducer | Behaviour |
 |-------------|----------------|
 | `ResultReducer.any` | Boolean OR---`True` if any result is `True`. |
-| `ResultReducer.mean` | Arithmetic mean of numeric values. |
-| `ResultReducer.median` | Median of numeric values. |
-| `ResultReducer.mode` | Mode (most common) of numeric values. |
-| `ResultReducer.max` | Maximum of numeric values. |
-| `ResultReducer.min` | Minimum of numeric values. |
+| `ResultReducer.all` | Boolean AND---`True` if every result with a boolean value is `True` (`False` if there are none). |
+| `ResultReducer.mean` | Arithmetic mean of numeric values (no value if there are none). |
+| `ResultReducer.median` | Median of numeric values (no value if there are none). |
+| `ResultReducer.mode` | Most common value, of any type. Results with no value do not count; ties go to the first. |
+| `ResultReducer.max` | Maximum of numeric values (no value if there are none). |
+| `ResultReducer.min` | Minimum of numeric values (no value if there are none). |
 | `ResultReducer.union` | Union of list values, deduplicated, preserving order. |
-| `ResultReducer.majority` | Most common value, with last-result tiebreaker. |
+| `ResultReducer.intersection` | Items present in every list value, in the order of the first. |
+| `ResultReducer.majority` | The value held by more than half of all results (those with no value count in the total), otherwise no value. |
 | `ResultReducer.last` | Returns the last result with merged auxiliary fields. |
 
 All reducers are async functions with signature `(list[Result]) -> Result`.

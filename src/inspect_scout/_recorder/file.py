@@ -1,13 +1,25 @@
-import asyncio
 import functools
 import io
 import json
 import os
+import secrets
+import stat
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Generator, Iterator, Mapping
+from contextlib import contextmanager
 from logging import getLogger
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    BinaryIO,
+    Callable,
+    Literal,
+    NamedTuple,
+    Sequence,
+    cast,
+)
+from urllib.parse import quote
 
 import anyio
 import anyio.to_thread
@@ -18,9 +30,11 @@ import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
+from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.file import file, filesystem
 from inspect_ai._util.json import to_json_str_safe
+from pydantic import JsonValue, ValidationError
 from typing_extensions import override
 from upath import UPath
 
@@ -35,6 +49,8 @@ from .._recorder.buffer import (
     SCAN_SUMMARY,
     RecorderBuffer,
     cleanup_buffer_dir,
+    decode_recorded_value,
+    read_buffer_errors,
     read_scan_errors,
     read_scan_summary,
     scanner_table,
@@ -42,13 +58,16 @@ from .._recorder.buffer import (
 from .._scanner.result import Error, ResultReport
 from .._scanspec import ScanSpec, ScanTranscripts
 from .._transcript.types import TranscriptInfo
+from .._util._async import as_value
 from .._util.duckdb import create_parquet_view, restrict_external_access
 from .recorder import (
     ScanRecorder,
     ScanResultsArrow,
+    ScanResultsBatches,
     ScanResultsDB,
     ScanResultsDF,
     Status,
+    resolve_exclude_columns,
 )
 
 SCAN_JSON = "_scan.json"
@@ -106,6 +125,9 @@ class FileRecorder(ScanRecorder):
     def __init__(self) -> None:
         self._scan_dir: UPath | None = None
         self._scan_spec: ScanSpec | None = None
+        # per scanner, recorded transcripts (set by `resume`, which also
+        # counts results synced to the scan location)
+        self._recorded: dict[str, set[str]] | None = None
 
     @override
     async def init(
@@ -122,9 +144,11 @@ class FileRecorder(ScanRecorder):
 
         # fresh start: clear any stale buffer state from a prior scan that
         # used the same scan_location (the buffer dir is deterministic per
-        # scan_location, so unrelated remnants would otherwise carry over)
-        cleanup_buffer_dir(RecorderBuffer.buffer_dir(self._scan_dir.as_posix()))
-        _clear_prior_parquet_cache(self._scan_dir.as_posix())
+        # scan_location, so unrelated remnants would otherwise carry over).
+        # wiping the buffer also invalidates any cached prior parquet
+        buffer_dir = RecorderBuffer.buffer_dir(self._scan_dir.as_posix())
+        cleanup_buffer_dir(buffer_dir)
+        _drop_cached_priors(buffer_dir)
 
         self._scan_buffer = RecorderBuffer(
             self._scan_dir.as_posix(),
@@ -144,29 +168,30 @@ class FileRecorder(ScanRecorder):
         """Resume an interrupted scan, retrying transcripts that errored.
 
         `is_recorded` returns False for errored transcripts so they're
-        re-processed; we truncate `_errors.jsonl` to clear stale entries
-        that would otherwise outlive a successful retry. To attach to a
-        completed scan to add records for *new* transcripts, use
-        `attach` instead.
+        re-processed. `_errors.jsonl` is rewritten with the outstanding
+        errors, and recording a transcript replaces its entries, so an
+        error doesn't outlive a successful retry.
+
+        Results synced to the scan location count too, so a resume without
+        this machine's buffer (e.g. on a new machine) skips them; see
+        `_reconcile_with_synced` for how the two are combined. To
+        attach to a completed scan to add records for *new* transcripts,
+        use `attach` instead.
         """
         self._scan_dir = UPath(scan_location)
         self._scan_fs = filesystem(self._scan_dir.as_posix())
         self._scan_spec = await _read_scan_spec(self._scan_dir)
 
-        # a new run starts here: any prior parquet cached by an earlier
-        # run against this location is no longer trustworthy
-        _clear_prior_parquet_cache(scan_location)
-
         self._seed_buffer_summary_from_scan_dir()
-        # clear errors of transcripts that are about to be retried
-        buffer_dir = RecorderBuffer.buffer_dir(self._scan_dir.as_posix())
-        buffer_dir.mkdir(parents=True, exist_ok=True)
-        (buffer_dir / SCAN_ERRORS).write_text("")
-
         self._scan_buffer = RecorderBuffer(
             self._scan_dir.as_posix(),
             self.scan_spec,
         )
+        reconciled = await anyio.to_thread.run_sync(
+            _reconcile_with_synced, self._scan_dir, self.scan_spec, self._scan_buffer
+        )
+        self._scan_buffer.reset_errors(reconciled.errors)
+        self._recorded = reconciled.recorded
         return self._scan_spec
 
     async def attach(
@@ -182,10 +207,6 @@ class FileRecorder(ScanRecorder):
         self._scan_dir = UPath(scan_location)
         self._scan_fs = filesystem(self._scan_dir.as_posix())
         self._scan_spec = await _read_scan_spec(self._scan_dir)
-
-        # a new run starts here: any prior parquet cached by an earlier
-        # run against this location is no longer trustworthy
-        _clear_prior_parquet_cache(scan_location)
 
         self._seed_buffer_summary_from_scan_dir()
         self._seed_buffer_errors_from_scan_dir()
@@ -231,7 +252,35 @@ class FileRecorder(ScanRecorder):
 
     @override
     async def is_recorded(self, transcript_id: str, scanner: str) -> bool:
-        return await self._scan_buffer.is_recorded(transcript_id, scanner)
+        if self._recorded is None:
+            return await self._scan_buffer.is_recorded(transcript_id, scanner)
+        return transcript_id in self._recorded[scanner]
+
+    @override
+    async def recorded_values(
+        self, scanner: str, transcript_ids: Sequence[str]
+    ) -> AsyncIterator[JsonValue]:
+        synced: list[str] = []
+        for transcript_id in transcript_ids:
+            if self._recorded is None or self._scan_buffer.is_buffered(
+                transcript_id, scanner
+            ):
+                for value in await self._scan_buffer.recorded_values(
+                    transcript_id, scanner
+                ):
+                    yield value
+            else:
+                synced.append(transcript_id)
+        if synced:
+            batches = _synced_values(self.scan_dir, scanner, synced)
+            try:
+                while (
+                    values := await anyio.to_thread.run_sync(next, batches, None)
+                ) is not None:
+                    for value in values:
+                        yield value
+            finally:
+                batches.close()
 
     @override
     async def record(
@@ -242,6 +291,11 @@ class FileRecorder(ScanRecorder):
         metrics: dict[str, dict[str, float]] | None,
     ) -> None:
         await self._scan_buffer.record(transcript, scanner, results, metrics)
+        if self._recorded is not None:
+            if any(result.error is not None for result in results):
+                self._recorded[scanner].discard(transcript.transcript_id)
+            elif results:
+                self._recorded[scanner].add(transcript.transcript_id)
 
     @override
     async def record_metrics(
@@ -263,6 +317,20 @@ class FileRecorder(ScanRecorder):
     async def summary(self) -> Summary:
         return self._scan_buffer.scan_summary().model_copy(deep=True)
 
+    @override
+    @contextmanager
+    def run_scope(self) -> Iterator[None]:
+        """Reuse downloaded remote priors across syncs (see `_prior_parquet_cache`)."""
+        buffer_dir = RecorderBuffer.buffer_dir(self.scan_dir.as_posix())
+        key = _prior_parquet_cache_key(buffer_dir)
+        _drop_cached_priors(buffer_dir)
+        _prior_parquet_cache[key] = {}
+        try:
+            yield
+        finally:
+            _drop_cached_priors(buffer_dir)
+            _prior_parquet_cache.pop(key, None)
+
     @property
     def scan_dir(self) -> UPath:
         if self._scan_dir is None:
@@ -281,8 +349,10 @@ class FileRecorder(ScanRecorder):
 
     async def _write_scan_spec(self) -> None:
         async with AsyncFilesystem() as fs:
-            await fs.write_file(
-                (self.scan_dir / SCAN_JSON).as_posix(),
+            await _write_scan_file(
+                fs,
+                self.scan_dir,
+                SCAN_JSON,
                 to_json_str_safe(self._scan_spec).encode("utf-8"),
             )
 
@@ -303,38 +373,56 @@ class FileRecorder(ScanRecorder):
         # this may run mid-scan (see the `results_buffer` scan option) with
         # scanning still in flight, so it must stay off the event loop as
         # much as possible: compaction runs in a worker thread, remote
-        # priors are downloaded at most once per run, and remote writes go
-        # through the async filesystem.
+        # priors are downloaded at most once per run (inside `run_scope`),
+        # and remote writes go through the async filesystem.
         #
         # remote object stores expose new objects atomically (an object only
         # becomes visible once fully uploaded), so we PUT directly to the
         # final key. local filesystems expose partial writes, so there we
-        # write to a sibling `.tmp` and atomically rename — either way the
-        # same path is never simultaneously an input to scanner_table and
-        # the target of an in-progress write, and readers always observe a
-        # complete file.
-        remote = scan_dir.protocol not in ("", "file")
+        # write to a new temp file beside the output and atomically rename —
+        # either way the same path is never simultaneously an input to
+        # scanner_table and the target of an in-progress write, and readers
+        # always observe a complete file.
+        remote = not _is_local_scan_dir(scan_dir)
         async with AsyncFilesystem() as fs:
             for scanner in sorted(scan_spec.scanners.keys()):
-                output_path = _scanner_parquet_file(scan_dir, scanner)
-                parquet_bytes = await _compact_with_prior(
-                    fs, scan_buffer_dir, scanner, prior=UPath(output_path)
-                )
-                if parquet_bytes is not None:
-                    if remote:
-                        await fs.write_file(output_path, parquet_bytes)
-                    else:
-                        tmp_path = f"{output_path}.tmp"
-                        await fs.write_file(tmp_path, parquet_bytes)
-                        filesystem(scan_dir.as_posix()).mv(tmp_path, output_path)
+                if remote:
+                    output_path = _scanner_parquet_file(scan_dir, scanner)
+                    tmp_fd, compact_file = tempfile.mkstemp(suffix=".parquet")
+                    output: BinaryIO = os.fdopen(tmp_fd, "wb")
+                else:
+                    target = _local_scan_file(scan_dir, f"{scanner}.parquet")
+                    output_path = str(target)
+                    compact_file, output = _open_temp_file_beside(target)
+                try:
+                    with output:
+                        written = await _compact_with_prior(
+                            fs,
+                            scan_buffer_dir,
+                            scanner,
+                            prior=UPath(output_path),
+                            output_file=output,
+                        )
+                    if written:
+                        if remote:
+                            with open(compact_file, "rb") as f:
+                                await fs.write_file_streaming(output_path, f)
+                        else:
+                            os.replace(compact_file, output_path)
+                finally:
+                    # remove leftovers: the remote-upload temp file, or a
+                    # partially-written local temp file after a failure (after
+                    # a successful local rename the path no longer exists)
+                    _unlink_quietly(compact_file)
 
             # sync summary and errors
             await _sync_status_files(fs, scan_dir, scan_buffer_dir, scan_spec, complete)
 
-        # cleanup scan buffer if we are complete
+        # cleanup scan buffer if we are complete (wiping the buffer also
+        # invalidates any cached prior parquet)
         if complete:
             cleanup_buffer_dir(scan_buffer_dir)
-            _clear_prior_parquet_cache(scan_location)
+            _drop_cached_priors(scan_buffer_dir)
 
         return Status(
             complete=complete,
@@ -358,7 +446,7 @@ class FileRecorder(ScanRecorder):
                 spec=spec,
                 location=scan_location,
                 summary=read_scan_summary(buffer_dir, spec),
-                errors=_read_scan_errors(buffer_dir),
+                errors=read_buffer_errors(buffer_dir),
             )
 
         # Scan dir may be remote; use async reads via AsyncFilesystem so
@@ -397,24 +485,15 @@ class FileRecorder(ScanRecorder):
                 self,
                 scanner: str,
                 streaming_batch_size: int = 1024,
-                exclude_columns: list[str] | None = None,
+                exclude_columns: Sequence[str] | None = None,
             ) -> pa.RecordBatchReader:
-                pa_path, pa_fs = self._resolve_parquet_source(scanner)
+                # iter_batches() streams lazily for both local files and
+                # PyArrow cloud filesystems (which do ranged reads on demand),
+                # keeping memory bounded by streaming_batch_size.
+                parquet = _open_scanner_parquet(scan_path, scanner)
 
-                if pa_fs is not None:
-                    # Use pre_buffer=True to coalesce HTTP range requests,
-                    # then read() + to_reader() instead of iter_batches()
-                    # which doesn't support pre_buffer.
-                    parquet = pq.ParquetFile(pa_path, filesystem=pa_fs, pre_buffer=True)
-                else:
-                    parquet = pq.ParquetFile(pa_path)
-
-                exclude = set(exclude_columns) if exclude_columns else set()
+                exclude = set(resolve_exclude_columns(exclude_columns))
                 columns = [c for c in parquet.schema.names if c not in exclude]
-
-                if pa_fs is not None:
-                    table = parquet.read(columns=columns)
-                    return table.to_reader(max_chunksize=streaming_batch_size)
 
                 fields_by_name = {f.name: f for f in parquet.schema_arrow}
                 arrow_schema = pa.schema([fields_by_name[name] for name in columns])
@@ -442,7 +521,10 @@ class FileRecorder(ScanRecorder):
                 pa_path, pa_fs = self._resolve_parquet_source(scanner)
 
                 if pa_fs is not None:
-                    pf = pq.ParquetFile(pa_path, filesystem=pa_fs)
+                    # pre_buffer coalesces each row group's column-chunk range
+                    # requests; memory stays bounded by the row group size
+                    # (explicit since the default changed in pyarrow 25).
+                    pf = pq.ParquetFile(pa_path, filesystem=pa_fs, pre_buffer=True)
                     for i in range(pf.metadata.num_row_groups):
                         rg_ids = pf.read_row_group(i, columns=[id_column])
                         mask = pc.equal(rg_ids[id_column], id_value)
@@ -522,10 +604,7 @@ class FileRecorder(ScanRecorder):
 
         # enumerate the scanners
         async with AsyncFilesystem() as fs:
-            parquet_uris = sorted(
-                [u async for u in fs.iter_files(scan_location, "*.parquet")]
-            )
-        scanners = [UPath(u).stem for u in parquet_uris]
+            scanners = [name for name, _ in await _list_results(fs, scan_location)]
 
         return _ScanResultsArrowFiles(
             status=status.complete,
@@ -542,26 +621,27 @@ class FileRecorder(ScanRecorder):
         scan_location: str,
         *,
         scanner: str | None = None,
-        exclude_columns: list[str] | None = None,
+        exclude_columns: Sequence[str] | None = None,
     ) -> ScanResultsDF:
         scan_dir = UPath(scan_location)
         status = await FileRecorder.status(scan_location)
+
+        resolved_exclude = resolve_exclude_columns(exclude_columns)
 
         # Determine available scanner names
         if scanner is not None:
             scanner_names = [scanner]
         else:
             async with AsyncFilesystem() as fs:
-                parquet_uris = sorted(
-                    [u async for u in fs.iter_files(scan_location, "*.parquet")]
-                )
-            scanner_names = [UPath(u).stem for u in parquet_uris]
+                scanner_names = [
+                    name for name, _ in await _list_results(fs, scan_location)
+                ]
 
         # Create lazy mapping with a loader that reads DataFrames on demand
         scanners = LazyScannerMapping(
             scanner_names=scanner_names,
             loader=lambda name: _load_scanner_df(
-                scan_dir, name, exclude_columns=exclude_columns
+                scan_dir, name, exclude_columns=resolved_exclude
             ),
         )
 
@@ -572,6 +652,39 @@ class FileRecorder(ScanRecorder):
             summary=status.summary,
             errors=status.errors,
             scanners=scanners,
+        )
+
+    @override
+    @staticmethod
+    def results_batches(
+        scan_location: str,
+        scanner: str,
+        *,
+        batch_size: int = 1024,
+        exclude_columns: Sequence[str] | None = None,
+    ) -> ScanResultsBatches:
+        parquet = _open_scanner_parquet(UPath(scan_location), scanner)
+
+        exclude = set(resolve_exclude_columns(exclude_columns))
+        columns = [c for c in parquet.schema.names if c not in exclude]
+
+        # The single-DataFrame path makes its value-cast decisions over the
+        # whole frame; compute them over the whole file up front (with a
+        # memory-bounded pre-pass) so per-batch transforms are identical.
+        prepass = _results_batches_prepass(parquet, columns)
+
+        def batches() -> Iterator[pd.DataFrame]:
+            for batch in parquet.iter_batches(batch_size=batch_size, columns=columns):
+                df = pa.Table.from_batches([batch]).to_pandas(
+                    types_mapper=pd.ArrowDtype
+                )
+                if prepass.value_type_uniform:
+                    df = _cast_value_column(df)
+                yield df
+
+        return ScanResultsBatches(
+            batches=batches(),
+            resultset_value_types_uniform=prepass.resultset_value_types_uniform,
         )
 
     @override
@@ -591,15 +704,12 @@ class FileRecorder(ScanRecorder):
         try:
             # Match filesystem entries to scanners declared by the parsed spec.
             async with AsyncFilesystem() as fs:
-                parquet_uris = sorted(
-                    [u async for u in fs.iter_files(scan_location, "*.parquet")]
-                )
+                results = await _list_results(fs, scan_location)
             declared_scanners = set(status.spec.scanners)
             parquet_by_scanner: dict[str, str] = {}
             unexpected_count = 0
-            for parquet_uri in parquet_uris:
+            for scanner_name, parquet_uri in results:
                 parquet_file = UPath(parquet_uri)
-                scanner_name = parquet_file.stem
                 if scanner_name not in declared_scanners:
                     unexpected_count += 1
                     continue
@@ -683,10 +793,12 @@ class FileRecorder(ScanRecorder):
                 scan_dirs.append(entry.as_posix())
 
         # Fetch in parallel; skip scans that no longer exist and propagate
-        # any other error. return_exceptions=True keeps one failure from
-        # cancelling its siblings.
-        results = await asyncio.gather(
-            *(FileRecorder.status(d) for d in scan_dirs), return_exceptions=True
+        # any other error.
+        results = await tg_collect(
+            [
+                functools.partial(as_value, functools.partial(FileRecorder.status, d))
+                for d in scan_dirs
+            ]
         )
         scans: list[Status] = []
         for r in results:
@@ -699,63 +811,330 @@ class FileRecorder(ScanRecorder):
 
 
 # local copies of previously-compacted scanner parquets, downloaded from
-# remote scan dirs at most once per scan run. keyed by buffer dir (which is
-# deterministic per scan_location), mapping scanner -> local temp path (or
-# None when the scan dir had no prior parquet when first checked). the cache
-# stays valid for the whole run because this process is the only writer of
-# the compacted outputs and everything it adds to them comes from the buffer
-# (which `scanner_table` treats as authoritative per transcript_id), so the
-# pre-run parquet remains the correct merge input for every subsequent sync.
-# without it, each periodic sync (see the `results_buffer` scan option)
-# would re-download the ever-growing compacted output it wrote itself.
-# cleared when a run starts (`init`/`resume`/`attach`) and when a sync
-# completes the scan.
+# remote scan dirs so `scanner_table` can merge them with the buffer. keyed
+# by buffer dir, mapping scanner -> local temp path (None: no prior existed).
+#
+# entries exist only inside `FileRecorder.run_scope()`, which the scan driver
+# holds for a whole run: the buffer (authoritative per transcript_id) keeps
+# every row a run adds, so the pre-run parquet stays the correct merge input
+# for all of the run's syncs and is downloaded once instead of once per
+# periodic sync (see the `results_buffer` scan option). the scope removes the
+# downloads on exit. wiping the buffer dir (`init`, `sync(complete=True)`)
+# breaks that invariant, so it drops the downloads too. outside a scope a
+# sync removes its download before returning.
 _prior_parquet_cache: dict[str, dict[str, str | None]] = {}
 
 
-def _clear_prior_parquet_cache(scan_location: str) -> None:
-    cache = _prior_parquet_cache.pop(
-        RecorderBuffer.buffer_dir(scan_location).as_posix(), None
-    )
+_SYNCED_BATCH_ROWS = 10_000
+
+
+class _Reconciled(NamedTuple):
+    recorded: dict[str, set[str]]
+    """Per scanner, transcripts whose winning results include no error."""
+
+    errors: list[Error]
+    """Errors of the transcripts whose winning results include one."""
+
+
+def _reconcile_with_synced(
+    scan_dir: UPath, spec: ScanSpec, buffer: RecorderBuffer
+) -> _Reconciled:
+    """Reconcile a resumed scan's buffer with the results synced to `scan_dir`.
+
+    Each transcript's results come from the buffer or from the synced
+    results: a success wins over an error, and otherwise the buffer (the
+    newer record) wins. A buffered error that lost to a synced success is
+    removed, so compaction keeps that success. The outstanding errors are
+    the buffer's for transcripts it holds, and the scan dir's for the
+    others.
+    """
+    buffered_errors = buffer.errors()
+    synced_errors = _read_scan_errors(scan_dir)
+    recorded: dict[str, set[str]] = {}
+    errors: list[Error] = []
+    for scanner in spec.scanners:
+        with _open_synced_parquet(scan_dir, scanner) as synced:
+            synced_all, synced_errored = (
+                _read_synced_index(synced) if synced is not None else (set(), set())
+            )
+        synced_ok = synced_all - synced_errored
+        buffered: set[str] = set()
+        ok: set[str] = set()
+        for transcript_id in buffer.buffered_transcripts(scanner):
+            errored = buffer.is_errored(transcript_id, scanner)
+            if errored and transcript_id in synced_ok:
+                buffer.discard(transcript_id, scanner)
+                continue
+            buffered.add(transcript_id)
+            if not errored:
+                ok.add(transcript_id)
+        buffered_errored = buffered - ok
+        ok.update(synced_ok - buffered)
+        recorded[scanner] = ok
+        errors.extend(
+            e
+            for e in buffered_errors
+            if e.scanner == scanner and e.transcript_id in buffered_errored
+        )
+        errors.extend(
+            e
+            for e in synced_errors
+            if e.scanner == scanner
+            and e.transcript_id in synced_errored
+            and e.transcript_id not in buffered
+        )
+    return _Reconciled(recorded, errors)
+
+
+def _read_synced_index(parquet: pq.ParquetFile) -> tuple[set[str], set[str]]:
+    """Synced transcripts with results, and those with errors among them."""
+    transcripts: set[str] = set()
+    errored: set[str] = set()
+    for batch in _synced_batches(parquet, ["transcript_id", "scan_error"]):
+        for row in batch:
+            transcripts.add(row["transcript_id"])
+            if row.get("scan_error") is not None:
+                errored.add(row["transcript_id"])
+    return transcripts, errored
+
+
+def _synced_batches(
+    parquet: pq.ParquetFile,
+    columns: Sequence[str],
+    include: Sequence[str] | None = None,
+) -> Iterator[list[dict[str, Any]]]:
+    """Synced rows a batch at a time, optionally only those of `include`."""
+    names = set(parquet.schema_arrow.names)
+    include_ids = pa.array(include, type=pa.string()) if include is not None else None
+    for batch in parquet.iter_batches(
+        batch_size=_SYNCED_BATCH_ROWS, columns=[c for c in columns if c in names]
+    ):
+        if include_ids is not None:
+            batch = batch.filter(
+                pc.is_in(batch.column("transcript_id"), value_set=include_ids)
+            )
+        yield batch.to_pylist()
+
+
+def _synced_values(
+    scan_dir: UPath, scanner: str, transcript_ids: Sequence[str]
+) -> Generator[list[JsonValue], None, None]:
+    """Synced values for `transcript_ids`, a batch at a time."""
+    with _open_synced_parquet(scan_dir, scanner) as parquet:
+        if parquet is None:
+            return
+        for batch in _synced_batches(
+            parquet, ["transcript_id", "value", "value_type"], include=transcript_ids
+        ):
+            yield [
+                decode_recorded_value(row["value"], row["value_type"]) for row in batch
+            ]
+
+
+@contextmanager
+def _open_synced_parquet(
+    scan_dir: UPath, scanner: str
+) -> Iterator[pq.ParquetFile | None]:
+    """Open a scanner's synced results for bounded, column-projected reads.
+
+    Unlike `_open_scanner_parquet`, protocols PyArrow can't read natively
+    are read through a seekable fsspec handle rather than downloaded whole.
+    """
+    path = scan_dir / f"{scanner}.parquet"
+    path_str = path.as_posix()
+    if not filesystem(path_str).exists(path_str):
+        yield None
+    elif path.protocol in ("", "file") or _pyarrow_reads_natively(path_str):
+        with _open_scanner_parquet(scan_dir, scanner) as parquet:
+            yield parquet
+    else:
+        with file(path_str, "rb") as f:
+            with pq.ParquetFile(f, pre_buffer=False) as parquet:
+                yield parquet
+
+
+def _prior_parquet_cache_key(scan_buffer_dir: UPath) -> str:
+    return scan_buffer_dir.as_posix()
+
+
+def _drop_cached_priors(scan_buffer_dir: UPath) -> None:
+    """Remove any cached prior downloads (an open scope stays open)."""
+    cache = _prior_parquet_cache.get(_prior_parquet_cache_key(scan_buffer_dir))
     if cache:
         for local_path in cache.values():
             if local_path is not None:
-                Path(local_path).unlink(missing_ok=True)
+                _unlink_quietly(local_path)
+        cache.clear()
+
+
+def _unlink_quietly(path: str) -> None:
+    """Remove a local temp file; failure is logged rather than raised."""
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError as ex:
+        logger.warning(f"Unable to remove temporary file '{path}': {ex}")
+
+
+async def _download_prior(fs: AsyncFilesystem, prior: UPath) -> str:
+    """Download `prior` to a local temp file (removed again if that fails)."""
+    tmp_fd, local_prior = tempfile.mkstemp(suffix=".parquet")
+    os.close(tmp_fd)
+    try:
+        await fs.get_file(prior.as_posix(), local_prior)
+    except BaseException:
+        _unlink_quietly(local_prior)
+        raise
+    return local_prior
 
 
 async def _compact_with_prior(
-    fs: AsyncFilesystem, scan_buffer_dir: UPath, scanner: str, *, prior: UPath
-) -> bytes | None:
+    fs: AsyncFilesystem,
+    scan_buffer_dir: UPath,
+    scanner: str,
+    *,
+    prior: UPath,
+    output_file: BinaryIO,
+) -> bool:
     """Compact buffer parquets, merging in a prior compacted output (if any).
+
+    The compacted result is streamed to `output_file`;
+    returns True if it was written (False when there was nothing to compact).
 
     `scanner_table` requires uniform local paths and does blocking CPU +
     local file work, so remote priors are downloaded through the async
-    filesystem (at most once per run — see `_prior_parquet_cache`) and the
-    compaction itself runs in a worker thread. This keeps the event loop
-    responsive when syncs run mid-scan.
+    filesystem (reused across syncs only inside `FileRecorder.run_scope()`,
+    see `_prior_parquet_cache`) and the compaction itself runs in a worker
+    thread. This keeps the event loop responsive when syncs run mid-scan.
     """
+    owned_prior: str | None = None
     if prior.protocol in ("", "file"):
         extra = [prior] if prior.exists() else None
     else:
-        cache = _prior_parquet_cache.setdefault(scan_buffer_dir.as_posix(), {})
-        if scanner in cache:
-            local_prior = cache[scanner]
-        elif await fs.exists(prior.as_posix()):
-            tmp_fd, local_prior = tempfile.mkstemp(suffix=".parquet")
-            os.close(tmp_fd)
-            await fs.get_file(prior.as_posix(), local_prior)
-            cache[scanner] = local_prior
+        key = _prior_parquet_cache_key(scan_buffer_dir)
+        # `{}` is a live (empty) scope entry, so test for None, not truthiness
+        run_cache = _prior_parquet_cache.get(key)
+        if run_cache is not None and scanner in run_cache:
+            local_prior = run_cache[scanner]
         else:
-            local_prior = None
-            cache[scanner] = None
+            local_prior = (
+                await _download_prior(fs, prior)
+                if await fs.exists(prior.as_posix())
+                else None
+            )
+            # the scope may have closed while we awaited
+            run_cache = _prior_parquet_cache.get(key)
+            if run_cache is not None:
+                run_cache[scanner] = local_prior
+            else:
+                owned_prior = local_prior
         extra = [UPath(local_prior)] if local_prior is not None else None
-    return await anyio.to_thread.run_sync(
-        functools.partial(scanner_table, scan_buffer_dir, scanner, extra_inputs=extra)
-    )
+    try:
+        return await anyio.to_thread.run_sync(
+            functools.partial(
+                scanner_table, scan_buffer_dir, scanner, output_file, extra_inputs=extra
+            )
+        )
+    finally:
+        if owned_prior is not None:
+            _unlink_quietly(owned_prior)
+
+
+async def _list_results(
+    fs: AsyncFilesystem, scan_location: str
+) -> list[tuple[str, str]]:
+    """List a scan's results files as sorted `(scanner name, uri)` pairs.
+
+    Each scanner's results are at `<scan dir>/<name>.parquet`. A project
+    scanner name such as `pkg/scanner` puts them in a subdirectory, so the name
+    is the file's path under the scan directory without `.parquet`. Only
+    regular files are listed: a local listing reports a symlink as type
+    `other`, so a symlink is not read as a scanner's results.
+    """
+    native = filesystem(scan_location).fs
+    base = native._strip_protocol(scan_location).rstrip("/") + "/"
+    results: list[tuple[str, str]] = []
+    async for info in fs.iter_files(
+        scan_location, "*.parquet", recursive=True, detail=True
+    ):
+        if info.type != "file":
+            continue
+        path: str = native._strip_protocol(info.name)
+        # the same URI as a listing without `detail` (only S3 keeps its scheme)
+        uri = info.name if scan_location.startswith("s3://") else path
+        name = path[len(base) :] if path.startswith(base) else UPath(uri).name
+        results.append((name.removesuffix(".parquet"), uri))
+    return sorted(results)
 
 
 def _scanner_parquet_file(scan_dir: UPath, scanner: str) -> str:
     return (scan_dir / f"{scanner}.parquet").as_posix()
+
+
+def _is_local_scan_dir(scan_dir: UPath) -> bool:
+    """True if the scan directory is on the local filesystem.
+
+    Fsspec maps both `file://` and `local://` to the local filesystem.
+    """
+    return scan_dir.protocol in ("", "file", "local")
+
+
+def _local_scan_file(scan_dir: UPath, name: str) -> Path:
+    """The local path of `name` in a scan directory, for sync to write.
+
+    A scan directory can come from someone else, so a symlink in it could
+    route a write elsewhere. Refuses a target that is a symlink or whose
+    directory resolves outside the scan, and creates that directory. The path
+    is the one fsspec reads the scan from: `~` expanded, and `%`, `#` and
+    `?` in a `file://` location taken literally.
+    """
+    root = Path(scan_dir.expanduser().path)
+    target = root / name
+    if target.is_symlink() or not target.parent.resolve().is_relative_to(
+        root.resolve()
+    ):
+        raise ValueError(
+            f"Refusing to write '{name}' in scan '{scan_dir}': it resolves "
+            "outside the scan directory."
+        )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+class _TempFile(NamedTuple):
+    path: str
+    file: BinaryIO
+
+
+def _open_temp_file_beside(target: Path) -> _TempFile:
+    """Create and open a temp file next to `target` for an atomic replace.
+
+    `O_EXCL` never opens a file or symlink already at the name, and writing
+    through the returned file rather than its path means a directory swapped
+    for a symlink afterwards can't redirect the write. The file gets the
+    existing target's mode, or otherwise the umask's default, as writing
+    `target` in place would.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    while True:
+        path = target.parent / f".scout-{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(path, flags, 0o666)
+            break
+        except FileExistsError:
+            continue
+    try:
+        if target.exists():
+            mode = stat.S_IMODE(target.stat().st_mode) & 0o777
+            # by descriptor: a path could follow a swapped directory
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, mode)
+            else:
+                os.chmod(path, mode)
+        return _TempFile(str(path), os.fdopen(fd, "wb"))
+    except BaseException:
+        os.close(fd)
+        _unlink_quietly(str(path))
+        raise
 
 
 async def _read_scan_spec(scan_dir: UPath) -> ScanSpec:
@@ -769,7 +1148,10 @@ async def _read_scan_spec(scan_dir: UPath) -> ScanSpec:
                     f"The specified directory '{scan_dir}' does not contain a scan."
                 ) from e
             raise
-    return ScanSpec.model_validate_json(data)
+    try:
+        return ScanSpec.model_validate_json(data)
+    except ValidationError as e:
+        raise ValueError(f"Invalid scan spec '{scan_json}': {e}") from e
 
 
 def _is_not_found(e: BaseException) -> bool:
@@ -1082,6 +1464,10 @@ def _cast_value_sql(value_type: str) -> str:
         return "value"
 
 
+def _pyarrow_reads_natively(path: str) -> bool:
+    return path.startswith(("s3://", "gs://", "gcs://", "abfs://", "abfss://"))
+
+
 def _parquet_source(
     parquet_path: UPath,
 ) -> tuple[str | io.BytesIO, pafs.FileSystem | None]:
@@ -1093,33 +1479,183 @@ def _parquet_source(
     remote protocols (e.g. az://, which PyArrow has no native support for),
     downloads via fsspec and returns a BytesIO. For local paths, returns
     (path, None).
+
+    File names in a scan directory come from whoever wrote the scan, and
+    pyarrow percent-decodes a URI's path and splits off `?query` options and
+    `#fragment`, so pyarrow only ever sees the literal name: quoted inside a
+    URI, or as a plain local path.
     """
     path_str = parquet_path.as_posix()
 
-    if path_str.startswith(("s3://", "gs://", "gcs://", "abfs://", "abfss://")):
-        pa_fs, pa_path = pafs.FileSystem.from_uri(path_str)
+    if _pyarrow_reads_natively(path_str):
+        scheme, rest = path_str.split("://", 1)
+        # Leave the authority (userinfo@host:port) exactly as written so its
+        # percent-encoding round-trips. Re-quoting would turn a secret like
+        # `p%40ss` into the literal `p%40ss` instead of `p@ss`. Quote only the
+        # object path, so `%`, `?`, `#`, spaces, unicode, `@`, `:` in the key
+        # reach pyarrow literally.
+        authority, slash, key = rest.partition("/")
+        pa_fs, pa_path = pafs.FileSystem.from_uri(
+            f"{scheme}://{authority}{slash}{quote(key, safe='/')}"
+        )
         return pa_path, pa_fs
 
     if parquet_path.protocol not in ("", "file"):
         with file(path_str, "rb") as f:
             return io.BytesIO(f.read()), None
 
+    if parquet_path.protocol == "file":
+        return parquet_path.path, None
+
     return path_str, None
+
+
+class _ResultsBatchesPrepass(NamedTuple):
+    """File-scoped cast decisions for streamed result batches."""
+
+    value_type_uniform: bool
+    """Whether the top-level value_type column has one distinct non-null value."""
+
+    resultset_value_types_uniform: bool
+    """Whether the expanded resultset result value types are uniform."""
+
+
+def _results_batches_prepass(
+    parquet: pq.ParquetFile, columns: list[str]
+) -> _ResultsBatchesPrepass:
+    """Compute the file-scoped decisions that per-batch transforms depend on.
+
+    The single-DataFrame path decides value casting over the whole frame:
+    `_cast_value_column()` keys off the distinct value_type values it sees,
+    and resultset expansion applies the same logic to the *expanded* result
+    value types. Streamed batches are subsets of the file, so both decisions
+    are computed here over the whole file instead.
+
+    Reads one row group at a time, keeping only the distinct types seen so
+    far, so the pre-pass stays memory-bounded like the main read. The value
+    column is only read for row groups that contain resultset rows.
+
+    `columns` is the post-exclusion column list: decisions must reflect the
+    same columns the single-DataFrame path would see after exclusions.
+    """
+    if "value_type" not in columns:
+        return _ResultsBatchesPrepass(
+            value_type_uniform=False, resultset_value_types_uniform=False
+        )
+    has_value = "value" in columns
+
+    top_level_types: set[str] = set()
+    expanded_types: set[str] = set()
+
+    for row_group in range(parquet.metadata.num_row_groups):
+        value_type_column = parquet.read_row_group(
+            row_group, columns=["value_type"]
+        ).column("value_type")
+        top_level_types.update(
+            str(v)
+            for v in pc.unique(value_type_column.drop_null()).to_pylist()
+            if v is not None
+        )
+
+        # both decisions are "mixed" for good once two distinct types are
+        # seen, so stop reading row groups we can no longer learn from
+        if len(top_level_types) > 1 and (not has_value or len(expanded_types) > 1):
+            break
+
+        # expanded types are only needed until two distinct values are seen
+        if not has_value or len(expanded_types) > 1:
+            continue
+        resultset_mask = pc.equal(value_type_column, pa.scalar("resultset"))
+        if not pc.any(resultset_mask).as_py():
+            continue
+        values = (
+            parquet.read_row_group(row_group, columns=["value"])
+            .filter(resultset_mask)
+            .column("value")
+            .to_pylist()
+        )
+        for raw in values:
+            for result in _parse_resultset_value(raw):
+                if isinstance(result, dict):
+                    expanded_types.add(_result_value_type(result))
+
+    return _ResultsBatchesPrepass(
+        value_type_uniform=len(top_level_types) == 1,
+        resultset_value_types_uniform=len(expanded_types) == 1,
+    )
+
+
+def _parse_resultset_value(raw: Any) -> list[Any]:
+    """Parse a resultset row's raw value into its non-null Result dicts.
+
+    Mirrors how `_expand_resultset_rows()` treats the value column: JSON
+    strings are parsed (anything else yields no results), non-list payloads
+    are treated as a single result, and null elements are dropped (explode +
+    notna upstream).
+    """
+    parsed = json.loads(raw) if isinstance(raw, str) and raw else []
+    if not isinstance(parsed, list):
+        parsed = [parsed]
+    return [result for result in parsed if result is not None]
+
+
+def _result_value_type(result: dict[str, Any]) -> str:
+    """Value type of a raw Result dict, mirroring expansion's inference.
+
+    Mirrors `infer_value_type()` inside `_expand_resultset_rows()`, which
+    takes the value straight from the parsed Result dict just as this does,
+    so dict-valued results infer "object" on both paths.
+    Used by the file-level pre-pass to decide expanded value-type uniformity.
+    """
+    vtype = result.get("type")
+    if vtype is not None:
+        return str(vtype)
+    value = result.get("value")
+    if isinstance(value, bool):
+        return "boolean"
+    elif isinstance(value, (int, float)):
+        return "number"
+    elif isinstance(value, str):
+        return "string"
+    elif isinstance(value, list):
+        return "array"
+    elif isinstance(value, dict):
+        return "object"
+    else:
+        return "null"
+
+
+def _open_scanner_parquet(scan_dir: UPath, scanner: str) -> pq.ParquetFile:
+    """Open a scanner's parquet file for streaming reads.
+
+    Uses `_parquet_source()` scheme dispatch so cloud sources are read
+    lazily via HTTP range requests where PyArrow supports them. `pre_buffer`
+    is disabled explicitly (pyarrow >= 25 defaults it to True) because its
+    read-range cache retains every buffered range for the lifetime of the
+    read, so memory for a full `iter_batches()` pass grows to roughly the
+    file size rather than staying bounded by the batch size; we prefer
+    bounded memory over coalesced range requests here.
+    """
+    pa_path, pa_fs = _parquet_source(scan_dir / f"{scanner}.parquet")
+    if pa_fs is not None:
+        return pq.ParquetFile(pa_path, filesystem=pa_fs, pre_buffer=False)
+    return pq.ParquetFile(pa_path, pre_buffer=False)
 
 
 def _load_scanner_df(
     scan_dir: UPath,
     scanner_name: str,
     *,
-    exclude_columns: list[str] | None = None,
+    exclude_columns: list[str],
 ) -> pd.DataFrame:
     """Load a scanner's DataFrame from a parquet file.
 
     Args:
         scan_dir: Directory containing the scan parquet files.
         scanner_name: Name of the scanner (without .parquet extension).
-        exclude_columns: List of column names to exclude when reading.
-            Non-existent columns are silently ignored.
+        exclude_columns: Column names to exclude when reading (callers resolve
+            any default before calling; `[]` excludes nothing). Non-existent
+            columns are silently ignored.
 
     Returns:
         DataFrame with the scanner results, value column cast appropriately.
@@ -1220,14 +1756,30 @@ async def _sync_status_files(
     # copy scan summary (update with complete status)
     summary = read_scan_summary(scan_buffer_dir, scan_spec)
     summary.complete = complete
-    await fs.write_file(
-        (scan_dir / SCAN_SUMMARY).as_posix(),
-        summary.model_dump_json().encode("utf-8"),
+    await _write_scan_file(
+        fs, scan_dir, SCAN_SUMMARY, summary.model_dump_json().encode("utf-8")
     )
 
     # copy errors
     errors = "".join(
         error.model_dump_json(warnings=False) + "\n"
-        for error in _read_scan_errors(scan_buffer_dir)
+        for error in read_buffer_errors(scan_buffer_dir)
     )
-    await fs.write_file((scan_dir / SCAN_ERRORS).as_posix(), errors.encode("utf-8"))
+    await _write_scan_file(fs, scan_dir, SCAN_ERRORS, errors.encode("utf-8"))
+
+
+async def _write_scan_file(
+    fs: AsyncFilesystem, scan_dir: UPath, name: str, data: bytes
+) -> None:
+    """Write `name` in the scan directory, atomically on a local filesystem."""
+    if not _is_local_scan_dir(scan_dir):
+        await fs.write_file((scan_dir / name).as_posix(), data)
+        return
+    target = _local_scan_file(scan_dir, name)
+    tmp, file = _open_temp_file_beside(target)
+    try:
+        with file:
+            file.write(data)
+        os.replace(tmp, target)
+    finally:
+        _unlink_quietly(tmp)

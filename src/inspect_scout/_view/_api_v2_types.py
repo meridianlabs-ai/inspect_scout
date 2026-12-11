@@ -72,8 +72,12 @@ class IPCSerializableResults(RecorderStatus):
         summary: Summary,
         errors: list[Error],
         scanners: dict[str, IPCDataFrame],
+        *,
+        interrupted: bool = False,
     ) -> None:
-        super().__init__(complete, spec, location, summary, errors)
+        super().__init__(
+            complete, spec, location, summary, errors, interrupted=interrupted
+        )
         self.scanners = scanners
 
 
@@ -177,7 +181,11 @@ class AppDir(BaseModel):
 
 
 class AppConfig(ProjectConfig):
-    """Application configuration returned by GET /config."""
+    """Application configuration returned by GET /config.
+
+    `trust_content` is the viewer-wide cap: the lowest of the `scout view`
+    option (or `SCOUT_VIEW_TRUST_CONTENT`) and the project's setting.
+    """
 
     home_dir: str
     project_dir: str

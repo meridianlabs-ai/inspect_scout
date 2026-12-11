@@ -45,7 +45,7 @@ from inspect_swe._claude_code._events.tree import (
 )
 from inspect_swe._claude_code._events.util import parse_timestamp as _parse_timestamp
 
-from .._util import apply_stable_message_ids, get_source_uri, total_active_time
+from .._util import get_source_uri, total_active_time
 from .client import (
     CLAUDE_CODE_SOURCE_TYPE,
     _find_sessions_in_directory,
@@ -56,6 +56,7 @@ from .client import (
     read_jsonl_events,
 )
 from .events import process_parsed_events
+from .message_ids import apply_edit_ids, apply_source_ids_or_hash_ids
 
 logger = getLogger(__name__)
 
@@ -126,6 +127,7 @@ async def claude_code(
             # Multi-file slug group — merge and mark as processed
             processed_slugs.add(slug)
             async for transcript in _merge_slug_group(slug_groups[slug], slug):
+                apply_edit_ids(transcript.events)
                 yield transcript
                 count += 1
                 if limit and count >= limit:
@@ -135,6 +137,7 @@ async def claude_code(
             if slug is not None:
                 processed_slugs.add(slug)
             async for transcript in _process_session_file(f):
+                apply_edit_ids(transcript.events)
                 yield transcript
                 count += 1
                 if limit and count >= limit:
@@ -261,6 +264,7 @@ def _merge_transcripts(transcripts: list["Transcript"], slug: str) -> "Transcrip
     first = transcripts[0]
     merged_events: list[Event] = list(first.events)
     merged_messages: list[ChatMessage] = list(first.messages)
+    messages_from: list[str] = list(first.messages_from or [])
     total_tokens = first.total_tokens or 0
 
     # Deduplicate session IDs while preserving order
@@ -283,6 +287,7 @@ def _merge_transcripts(transcripts: list["Transcript"], slug: str) -> "Transcrip
         merged_events.append(boundary_event)
         merged_events.extend(transcript.events)
         merged_messages.extend(transcript.messages)
+        messages_from.extend(transcript.messages_from or [])
 
         if transcript.total_tokens:
             total_tokens += transcript.total_tokens
@@ -327,6 +332,7 @@ def _merge_transcripts(transcripts: list["Transcript"], slug: str) -> "Transcrip
         error=None,
         limit=None,
         messages=merged_messages,
+        messages_from=messages_from or None,
         events=merged_events,
         metadata=metadata,
     )
@@ -421,7 +427,7 @@ async def _create_transcript(
     from inspect_ai.event import timeline_build
 
     from inspect_scout import Transcript
-    from inspect_scout._transcript.messages import span_messages
+    from inspect_scout._transcript.messages import span_conversation
 
     session_path = session_file
     project_dir = session_path.parent
@@ -439,15 +445,18 @@ async def _create_transcript(
     ):
         scout_events.append(event)
 
+    hash_ids = apply_source_ids_or_hash_ids(events, scout_events)
+
     # Extract messages via timeline (excludes subagent messages, handles compaction)
     timeline = timeline_build(scout_events)
-    messages: list[ChatMessage] = span_messages(timeline.root, compaction="all")
+    conversation = span_conversation(timeline.root, compaction="all")
+    messages = conversation.messages
+    if hash_ids is not None:
+        hash_ids(messages)
 
     # Skip transcripts with no messages (e.g., system-only segments)
     if not messages:
         return None
-
-    apply_stable_message_ids(scout_events, messages)
 
     # Extract metadata
     metadata = extract_session_metadata(events)
@@ -483,6 +492,7 @@ async def _create_transcript(
         error=None,
         limit=None,
         messages=messages,
+        messages_from=[e.uuid for e in conversation.model_events if e.uuid] or None,
         events=scout_events,
         metadata=metadata,
     )

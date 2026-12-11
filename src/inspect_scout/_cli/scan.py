@@ -1,3 +1,4 @@
+from functools import reduce
 from logging import getLogger
 from typing import Any, Callable, Literal, TypeVar, cast
 
@@ -6,15 +7,20 @@ from click.core import ParameterSource
 from inspect_ai._cli.util import (
     int_bool_or_str_flag_callback,
     int_or_bool_flag_callback,
-    parse_cli_args,
     parse_cli_config,
     parse_model_role_cli_args,
 )
-from inspect_ai._util.config import resolve_args
+from inspect_ai._util.config import parse_cli_args, resolve_args
 from inspect_ai._util.constants import DEFAULT_CACHE_DAYS
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.logger import warn_once
-from inspect_ai.model import BatchConfig, CachePolicy, GenerateConfig, Model
+from inspect_ai.model import (
+    BatchConfig,
+    CachePolicy,
+    GenerateConfig,
+    ModelRoles,
+    ResponseSchema,
+)
 from typing_extensions import Unpack
 
 from inspect_scout._project._project import read_project
@@ -88,7 +94,15 @@ class ScanGroup(click.Group):
 
         # Second pass: reorder args to put options before positional arguments
         # This allows: scout scan file.py -T ./logs to work correctly
-        file_args = []
+        # Boolean flags (e.g. --dry-run) never take a value, so they must not
+        # consume the next positional arg (e.g. FILE).
+        boolean_flags = {
+            opt
+            for param in self.get_params(ctx)
+            if isinstance(param, click.Option) and param.is_flag
+            for opt in param.opts + param.secondary_opts
+        }
+        file_args: list[str] = []
         option_args = []
         i = 0
         while i < len(normalized_args):
@@ -98,9 +112,21 @@ class ScanGroup(click.Group):
                 option_args.append(arg)
                 i += 1
                 # For options that take values, check if next arg exists and is not a flag
-                if i < len(normalized_args) and not normalized_args[i].startswith("-"):
+                # (--opt=value already carries its value)
+                if (
+                    arg not in boolean_flags
+                    and "=" not in arg
+                    and i < len(normalized_args)
+                    and not normalized_args[i].startswith("-")
+                ):
                     option_args.append(normalized_args[i])
                     i += 1
+            elif not file_args and arg in self.commands:
+                # A subcommand after group options (e.g. --fail-on-error resume):
+                # keep it and everything after it in order so the subcommand
+                # parses its own options.
+                file_args.extend(normalized_args[i:])
+                break
             else:
                 file_args.append(arg)
                 i += 1
@@ -226,7 +252,7 @@ model_role_option = click.option(
 max_transcripts_option = click.option(
     "--max-transcripts",
     type=int,
-    help=f"Maximum number of transcripts to scan concurrently (defaults to {DEFAULT_MAX_TRANSCRIPTS})",
+    help=f"Sets the number of scan workers: max transcripts x scanners. A worker scans one whole transcript or one loader item (defaults to {DEFAULT_MAX_TRANSCRIPTS})",
     envvar="SCOUT_SCAN_MAX_TRANSCRIPTS",
 )
 
@@ -441,7 +467,7 @@ def scan_options(func: F) -> F:
     name="scan",
     cls=ScanGroup,
     invoke_without_command=True,
-    context_settings={"ignore_unknown_options": True, "allow_extra_args": True},
+    context_settings={"allow_extra_args": True},
 )
 @scan_options
 @common_options
@@ -480,6 +506,7 @@ def scan_command(
     reasoning_tokens: int | None,
     reasoning_summary: Literal["concise", "detailed", "auto"] | None,
     reasoning_history: Literal["none", "all", "last", "auto"] | None,
+    response_schema: str | None,
     dry_run: bool,
     **common: Unpack[CommonOptions],
 ) -> None:
@@ -534,14 +561,14 @@ def scan_command(
     # need to resolve project against scanjob here so it can override env vars
     merge_project_into_scanjob(read_project(), scanjob)
 
-    # resolve transcripts from cli/env (apply filter)
+    # resolve transcripts from cli/env
     tx = transcripts_from(transcripts) if len(transcripts) > 0 else None
-    if tx is not None:
-        for f in filter:
-            tx = tx.where(f)
 
     # tx might have been from env so enable it to be overridden by project/scanjob
     tx = resolve_scan_option(ctx, "transcripts", tx, scanjob.transcripts)
+
+    if tx is not None:
+        tx = reduce(lambda t, f: t.where(f), filter, tx)
 
     # resolve some options
     scans = resolve_scan_option(ctx, "scans", scans, scanjob.scans)
@@ -572,7 +599,7 @@ def scan_command(
         scanjob.model_args,
     )
     scan_model_roles = cast(
-        dict[str, str | Model] | None,
+        ModelRoles | None,
         resolve_scan_option(
             ctx,
             "model_role",
@@ -665,6 +692,14 @@ def scan_command(
             "reasoning_history",
             reasoning_history,
             scanjob_model_config.reasoning_history,
+        ),
+        response_schema=resolve_scan_option(
+            ctx,
+            "response_schema",
+            ResponseSchema.model_validate_json(response_schema)
+            if response_schema is not None
+            else None,
+            scanjob_model_config.response_schema,
         ),
     )
 

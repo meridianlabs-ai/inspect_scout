@@ -8,7 +8,7 @@ import sys
 import tempfile
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 
 import duckdb
 import pandas as pd
@@ -41,7 +41,10 @@ def _streaming_scanner() -> Scanner[Transcript]:
 
 
 @pytest.mark.asyncio
-async def test_record_failure_degrades_to_reference() -> None:
+@pytest.mark.parametrize("record_input", ["copy", "reference"])
+async def test_record_failure_degrades_to_reference(
+    record_input: Literal["copy", "reference"],
+) -> None:
     info = TranscriptInfo(transcript_id="t1", source_uri="file:///log.eval")
 
     async def failing_load() -> Transcript:
@@ -53,7 +56,9 @@ async def test_record_failure_degrades_to_reference() -> None:
     )
     reports = [
         await item.scan()
-        async for item in _scan_one(job, validation=None, fail_on_error=False)
+        async for item in _scan_one(
+            job, validation=None, fail_on_error=False, record_input=record_input
+        )
     ]
     assert len(reports) == 1
     report = reports[0]
@@ -66,9 +71,11 @@ async def test_record_failure_degrades_to_reference() -> None:
         report_input.content_json
         == TranscriptContent(messages="all", events="all", timeline=None).to_json()
     )
-    # The scan's value is kept; the read failure is surfaced as the row error.
+    # The scan's value is kept. Copy mode reads the transcript back for the
+    # record and surfaces the failure as the row error; reference mode never
+    # reads it.
     assert report.result is not None
-    assert report.error is not None
+    assert (report.error is not None) == (record_input == "copy")
 
 
 def _mock_yes_responses(n: int) -> list[ModelOutput]:

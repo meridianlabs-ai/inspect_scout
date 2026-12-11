@@ -144,7 +144,9 @@ async def read_referenced_transcript(
         raise InputReferenceUnavailable(
             "unavailable", "Only inputs recorded from .eval logs can be shown."
         )
-    content = ref.content or TranscriptContent(messages="all", events="all")
+    content = ref.content or TranscriptContent(
+        messages="all", events="all", timeline="all"
+    )
     try:
         return await _read_eval_sample(location, ref, content, max_bytes, attachments)
     except InputReferenceUnavailable:

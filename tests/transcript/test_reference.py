@@ -562,6 +562,22 @@ async def test_stored_timelines_are_filtered_as_in_copy_mode(
     assert transcript.events == expected.events
 
 
+@pytest.mark.asyncio
+async def test_null_content_reads_stored_timelines(log_copy: Path) -> None:
+    """NULL filters read full content, as `resolve_input_reference` reads them."""
+
+    def store_timeline(sample: Any) -> None:
+        timeline = timeline_build(sample.events)
+        sample.timelines = [timeline.model_copy(update={"name": "stored"})]
+
+    await _rewrite(log_copy, store_timeline)
+
+    transcript = await read_referenced_transcript(str(log_copy), _ref())
+
+    assert [t.name for t in transcript.timelines or []] == ["stored"]
+    assert transcript.messages and transcript.events
+
+
 @pytest.mark.parametrize(
     ("row", "expected"),
     [

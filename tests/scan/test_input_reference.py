@@ -552,6 +552,11 @@ async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
         ("", True),
         ("[1]", True),  # JSON, but not an object of filters
         ("null", True),
+        # An object with a value that is not a filter: any `metadata` but
+        # false reads the full metadata, and a string matches by substring.
+        ('{"messages": ["user"], "metadata": "false"}', True),
+        ('{"messages": "assistant user", "metadata": false}', True),
+        ('{"events": "all", "timeline": false}', True),
     ],
 )
 async def test_resolve_reads_only_null_input_content_as_full_content(

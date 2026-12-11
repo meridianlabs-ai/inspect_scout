@@ -139,12 +139,26 @@ class TranscriptContent:
         d = json.loads(s)
         if not isinstance(d, dict):
             raise ValueError(f"input_content is not a JSON object (got {s[:80]!r})")
-        return cls(
-            messages=d.get("messages"),
-            events=d.get("events"),
-            timeline=d.get("timeline"),
-            metadata=d.get("metadata"),
-        )
+        filters = {
+            name: d.get(name) for name in ("messages", "events", "timeline", "metadata")
+        }
+        # A value `to_json` does not write could read as a broader filter:
+        # any `metadata` but false reads the full metadata.
+        for name, value in filters.items():
+            if name == "metadata":
+                valid = isinstance(value, bool)
+            else:
+                valid = (
+                    value == "all"
+                    or isinstance(value, list)
+                    or (name == "timeline" and value is True)
+                )
+            if value is not None and not valid:
+                raise ValueError(
+                    f"input_content is not a set of content filters "
+                    f"({name!r} is {value!r:.80})"
+                )
+        return cls(**filters)
 
 
 class BytesContextManager:

@@ -156,7 +156,9 @@ jobs:
           path: npm-package/
 
       # The build job chose the name and version; publish only the release
-      # being run (or, for a prerelease, a beta version).
+      # being run (or, for a prerelease, a beta version). The tarball must hold
+      # only regular files under package/ and one manifest, and the manifest
+      # must not choose the dist-tag or registry: the publish step does.
       - name: Check the package
         id: package
         env:
@@ -168,7 +170,37 @@ jobs:
           # Absolute: npm reads a bare `dir/file.tgz` as a GitHub shorthand.
           TARBALLS=("$PWD"/npm-package/*.tgz)
           [ ${#TARBALLS[@]} -eq 1 ] || fail "Expected one package tarball, found ${#TARBALLS[@]}"
+          # -P lists names as stored, without stripping a leading / or ../.
+          LIST=$(tar -tPzf "${TARBALLS[0]}")
+          VERBOSE=$(tar -tvPzf "${TARBALLS[0]}")
+          [ -n "$LIST" ] || fail "Package tarball is empty"
+          mapfile -t MEMBERS <<< "$LIST"
+          mapfile -t ENTRIES <<< "$VERBOSE"
+          [ ${#MEMBERS[@]} -eq ${#ENTRIES[@]} ] || fail "Could not list the package tarball"
+          for i in "${!MEMBERS[@]}"; do
+            MEMBER=${MEMBERS[$i]}
+            [ "${ENTRIES[$i]:0:1}" = "-" ] || fail "Package member '$MEMBER' is not a regular file"
+            [[ "$MEMBER" != /* ]] || fail "Package member '$MEMBER' has an absolute path"
+            IFS=/ read -ra PARTS <<< "$MEMBER"
+            for PART in "${PARTS[@]}"; do
+              [ -n "$PART" ] && [ "$PART" != . ] && [ "$PART" != .. ] ||
+                fail "Package member '$MEMBER' has an empty, '.' or '..' path component"
+            done
+            [[ "$MEMBER" == package/* ]] || fail "Package member '$MEMBER' is outside package/"
+            [ "${MEMBER##*/}" != package.json ] || [ "$MEMBER" = package/package.json ] ||
+              fail "Unexpected manifest '$MEMBER'"
+          done
+          DUPLICATE=$(sort <<< "$LIST" | uniq -d | head -n 1)
+          [ -z "$DUPLICATE" ] || fail "Package member '$DUPLICATE' appears more than once"
+          grep -qxF package/package.json <<< "$LIST" || fail "Package has no package/package.json"
           MANIFEST=$(tar -xOzf "${TARBALLS[0]}" package/package.json)
+          jq -se 'length == 1 and (.[0] | type) == "object"' <<< "$MANIFEST" > /dev/null ||
+            fail "package/package.json is not one JSON object"
+          for FIELD in tag publishConfig; do
+            if jq -e --arg field "$FIELD" 'has($field)' <<< "$MANIFEST" > /dev/null; then
+              fail "package/package.json sets '$FIELD'"
+            fi
+          done
           NAME=$(jq -r .name <<< "$MANIFEST")
           VERSION=$(jq -r .version <<< "$MANIFEST")
           [ "$NAME" = "@meridianlabs/inspect-scout-viewer" ] || fail "Unexpected package name '$NAME'"
@@ -202,4 +234,5 @@ jobs:
         if: ${{ steps.npm-version.outputs.published != 'true' }}
         env:
           TARBALL: ${{ steps.package.outputs.tarball }}
-        run: npm publish "$TARBALL" --ignore-scripts --access public ${{ inputs.prerelease && '--tag beta' || '' }}
+          DIST_TAG: ${{ inputs.prerelease && 'beta' || 'latest' }}
+        run: npm publish "$TARBALL" --ignore-scripts --access public --tag "$DIST_TAG" --registry https://registry.npmjs.org/

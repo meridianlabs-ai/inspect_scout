@@ -96,7 +96,7 @@ def discover_rollout_files(
             if root.exists():
                 rollout_files.extend(_find_rollouts_in_directory(root))
     else:
-        search_path = Path(path)
+        search_path = Path(path).expanduser()
         if not search_path.exists():
             logger.warning(f"Path does not exist: {search_path}")
             return []

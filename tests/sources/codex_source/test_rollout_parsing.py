@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import pytest
 from inspect_scout.sources._codex.client import (
     discover_rollout_files,
     find_rollout_by_thread_id,
@@ -103,6 +104,16 @@ def test_discover_rollout_files(tmp_path: Path) -> None:
     # newest first
     found = discover_rollout_files(sessions)
     assert found == [f2, f1]
+
+
+def test_discover_rollout_files_expands_home_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    sessions = tmp_path / ".codex" / "sessions"
+    f1 = _write_rollout(sessions / "2026" / "08" / "01" / ROLLOUT_NAME, THREAD_ID)
+
+    assert discover_rollout_files("~/.codex/sessions/2026/08") == [f1]
 
 
 def test_find_rollout_by_thread_id(tmp_path: Path) -> None:

@@ -631,6 +631,11 @@ def test_from_row(row: dict[str, Any], expected: InputReference) -> None:
             "unavailable",
             id="decoded-content",
         ),
+        pytest.param(
+            {"transcript_id": "t1", "input_content": "[1]"},
+            "unavailable",
+            id="non-object-content",
+        ),
     ],
 )
 def test_from_row_rejects(row: dict[str, Any], reason: str) -> None:

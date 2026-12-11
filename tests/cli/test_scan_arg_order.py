@@ -129,3 +129,50 @@ def test_cli_scan_subcommand_help_after_group_flag() -> None:
 
     assert result.exit_code == 0, result.output
     assert "Usage: scout scan resume [OPTIONS] SCAN_LOCATION" in result.output
+
+
+@pytest.mark.parametrize(
+    "args, option",
+    [
+        pytest.param(["FILE", "-T", "LOGS", "--limt", "2"], "--limt", id="after-file"),
+        pytest.param(["--limt", "2", "FILE", "-T", "LOGS"], "--limt", id="before-file"),
+        pytest.param(["FILE", "-T", "LOGS", "--limt=2"], "--limt", id="equals-value"),
+        pytest.param(
+            ["FILE", "-T", "LOGS", "--seed", "42"], "--seed", id="unsupported"
+        ),
+        pytest.param(["FILE", "-T", "LOGS", "--verbose"], "--verbose", id="no-value"),
+        pytest.param(["FILE", "-T", "LOGS", "-x"], "-x", id="short"),
+        pytest.param(["--limt", "2"], "--limt", id="no-file"),
+        pytest.param(["--limt", "resume", "./results"], "--limt", id="subcommand"),
+    ],
+)
+def test_cli_scan_unknown_option_is_reported_as_an_option(
+    args: list[str],
+    option: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("")
+    for name in list(os.environ):
+        if name.startswith("SCOUT_"):
+            monkeypatch.delenv(name)
+
+    module = importlib.import_module("inspect_scout._cli.scan")
+    scans: list[dict[str, Any]] = []
+
+    def record_scan(*args: Any, **kwargs: Any) -> None:
+        scans.append(kwargs)
+
+    monkeypatch.setattr(module, "scan", record_scan)
+    replacements = {"FILE": str(BROKEN_SCANNER), "LOGS": str(LOGS_DIR)}
+    result = CliRunner().invoke(
+        scout,
+        ["scan", *(replacements.get(arg, arg) for arg in args)],
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 2, result.output
+    assert f"No such option '{option}'" in result.output
+    assert "does not exist" not in result.output
+    assert scans == []

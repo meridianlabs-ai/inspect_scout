@@ -1,3 +1,4 @@
+import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from os import PathLike
@@ -48,6 +49,21 @@ class TranscriptTooLargeError(Exception):
         self.size = size
         self.max_size = max_size
         super().__init__(f"Transcript {transcript_id}: {size} bytes exceeds {max_size}")
+
+
+class TranscriptTooLargeToRecordError(Exception):
+    """A serialized input cell is too big for a parquet cell; the row degrades to a reference."""
+
+    def __init__(self, transcript_id: str, cell: str, size: int):
+        from .._util import constants
+
+        self.transcript_id = transcript_id
+        self.cell = cell
+        self.size = size
+        super().__init__(
+            f"Transcript {transcript_id}: serialized '{cell}' is {size} bytes, "
+            f"over the {constants.RECORD_CELL_MAX_BYTES} byte parquet cell cap"
+        )
 
 
 EventType = Literal[
@@ -104,6 +120,53 @@ class TranscriptContent:
     honored when every scanner in the scan declines; a scanner sharing a
     read with one that wants metadata receives it anyway.
     """
+
+    def to_json(self) -> str:
+        """Filters as JSON, for the results `input_content` column."""
+        return json.dumps(
+            {
+                "messages": self.messages,
+                "events": self.events,
+                "timeline": self.timeline,
+                "metadata": self.metadata,
+            },
+            # A filter may be any Sequence; json only encodes list and tuple.
+            default=list,
+        )
+
+    @classmethod
+    def from_json(cls, s: str) -> "TranscriptContent":
+        try:
+            d = json.loads(s)
+        except RecursionError as ex:
+            raise ValueError("input_content is nested too deeply to decode") from ex
+        if not isinstance(d, dict):
+            raise ValueError(f"input_content is not a JSON object (got {s[:80]!r})")
+        filters = {
+            name: d.get(name) for name in ("messages", "events", "timeline", "metadata")
+        }
+        # A value `to_json` does not write could read as a broader filter:
+        # any `metadata` but false reads the full metadata.
+        for name, value in filters.items():
+            if name == "metadata":
+                valid = isinstance(value, bool)
+            else:
+                valid = (
+                    value == "all"
+                    or (
+                        isinstance(value, list)
+                        and all(isinstance(item, str) for item in value)
+                    )
+                    or (name == "timeline" and value is True)
+                )
+            if value is not None and not valid:
+                # The text, not the value: repr() of a deeply nested value
+                # can exceed the recursion limit where decoding did not.
+                raise ValueError(
+                    f"input_content is not a set of content filters "
+                    f"({name!r} is not one; got {s[:80]!r})"
+                )
+        return cls(**filters)
 
 
 class BytesContextManager:

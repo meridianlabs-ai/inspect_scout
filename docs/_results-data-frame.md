@@ -70,6 +70,7 @@ Note that the heavy JSON columns (`input` and `scan_events`) are excluded by def
 | `input_type` | transcript \| message \| messages \| event \| events | Input type received by scanner. |
 | `input_ids` | list\[str\]<br/><small>JSON</small> | Unique ids of scanner input. |
 | `input` | ScannerInput<br/><small>JSON</small> | Scanner input value (excluded by default). |
+| `input_storage` | inline \| reference | Whether `input` is a self-contained copy or a reference to the source transcript (see [Referenced Input](#referenced-input)). |
 | `uuid` | str | Globally unique id for scan result. |
 | `label` | str | Label for the origin of the result (optional). |
 | `value` | JsonValue<br/><small>JSON</small> | Value returned by scanner. |
@@ -91,3 +92,50 @@ Note that the heavy JSON columns (`input` and `scan_events`) are excluded by def
 | `scan_model_usage` | dict \[str, ModelUsage\]<br/><small>JSON</small> | Token usage by model for scan (only included when `rows = "transcripts"`). |
 
 : {tbl-colwidths=\[20,20,60\]}
+
+#### Referenced Input
+
+By default (`record_input="copy"`, the default `scan()` option) each result row is a self-contained copy of the scanner's input. Passing `record_input="reference"` instead records a pointer back to the source transcript, which keeps result files small when scanning large transcripts:
+
+``` python
+status = scan(
+    transcripts=transcripts_from("./logs"),
+    scanners=[ctf_environment(), java_tool_calls()],
+    record_input="reference",
+)
+```
+
+Reference mode covers scanners whose input is a transcript. A reference holds the source transcript's location and id and the content filters, nothing more: it resolves to the transcript as the source stores it, without any change a scanner made to it in memory. A message, event or timeline input, and a transcript yielded by a custom `@loader` (which may change it), are recorded inline in either mode. Two kinds of row refer to the source transcript even so, and resolve to it rather than to anything a loader yielded. A transcript yielded by a custom `@loader` whose serialized form exceeds the parquet cell cap is recorded as a reference with full content, in either mode. And when a loader raises, the error row's input is the transcript being loaded, which reference mode records as a reference.
+
+Whether a row is a copy or a reference is visible in the `input_storage` column, and the two other input columns are populated accordingly:
+
+| Column | Inline row (`input_storage = "inline"`) | Reference row (`input_storage = "reference"`) |
+|---|---|---|
+| `input` | Serialized scanner input | NULL |
+| `input_data` | Pools/attachments, or NULL | NULL |
+| `input_content` | NULL | Content filters that reproduce the input, as one JSON string (e.g. `{"messages": "all", "events": ["model"], "timeline": null, "metadata": null}`), or NULL. The message, event and timeline filters are the scanner's own. `metadata` is `false` only when every scanner in the scan declined metadata: a transcript is read once for all scanners, so a scanner that declined it receives it when another wants it. |
+
+A NULL `input_content` on a reference row means the filters weren't available when the row was recorded, and resolving the reference falls back to full content (`messages="all", events="all", timeline="all"`).
+
+Even a `record_input="copy"` scan can produce reference rows: when a transcript's serialized input is too large to store inline, or otherwise can't be read, Scout degrades that row to a reference rather than failing the scan. Filter by `input_storage == "reference"` to find these rows regardless of the scan's `record_input` setting.
+
+Use `resolve_input_reference()` to turn a reference row back into the `Transcript` the scanner saw. It re-reads the source named by `transcript_source_uri`, selects the sample by `transcript_id`, and applies the recorded `input_content` filters. It accepts any mapping of column name to value — for example a row obtained from the `duckdb` connection returned by `scan_results_db()`, or from a record batch returned by `scan_results_arrow()`:
+
+``` python
+from inspect_scout import resolve_input_reference
+
+if row.get("input_storage") == "reference":
+    transcript = resolve_input_reference(row)
+```
+
+In async code, use `resolve_input_reference_async()` from `inspect_scout.aio`.
+
+The row must include the `input_content` column, whether or not its value is NULL: a row without it (for example from a query that selects only some columns) raises a `ValueError` rather than resolving to full content. So does a value that is neither NULL nor the JSON string as stored (for example one already decoded into a mapping).
+
+If the scan read a transcript database, `transcript_source_uri` is each transcript's original source (e.g. the `.eval` it was imported from) rather than the database. Pass the database location instead with `resolve_input_reference(row, transcripts="<database location>")`.
+
+A location passed as `transcripts` can hold the row's `transcript_id` in more than one source: a retry of an eval set writes a new log that carries completed samples forward under their uuids. The source whose URI equals the row's `transcript_source_uri` is then the one read. If none does, `resolve_input_reference()` raises a `ValueError` that names the sources, so that you can pass a narrower location.
+
+The Scout viewer (`scout view`) resolves reference rows when you open a result: it reads the sample named by `transcript_source_uri` and `transcript_id`, with your own credentials, and shows the input as it would show a copy. It reads `.eval` logs only: if the source is anything else (a JSON-format log, for example), has moved or can't be read, the input is not shown.
+
+Result files written before these columns existed have no `input_storage` column at all; reading such a file, rows are treated as non-references.

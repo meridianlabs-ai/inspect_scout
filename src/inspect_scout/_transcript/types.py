@@ -137,6 +137,8 @@ class TranscriptContent:
     @classmethod
     def from_json(cls, s: str) -> "TranscriptContent":
         d = json.loads(s)
+        if not isinstance(d, dict):
+            raise ValueError(f"input_content is not a JSON object (got {s[:80]!r})")
         return cls(
             messages=d.get("messages"),
             events=d.get("events"),

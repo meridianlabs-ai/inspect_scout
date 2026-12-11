@@ -543,6 +543,8 @@ async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
         ({"messages": ["user"], "events": None}, True),  # already decoded
         (b'{"messages": ["user"], "events": null}', True),
         ("", True),
+        ("[1]", True),  # JSON, but not an object of filters
+        ("null", True),
     ],
 )
 async def test_resolve_reads_only_null_input_content_as_full_content(
@@ -564,7 +566,7 @@ async def test_resolve_reads_only_null_input_content_as_full_content(
         "input_content": input_content,
     }
     if refused:
-        with pytest.raises(ValueError, match="input_content is neither"):
+        with pytest.raises(ValueError, match="input_content is"):
             await resolve_input_reference_async(row)
     else:
         resolved = await resolve_input_reference_async(row)

@@ -1,6 +1,7 @@
 """Tests for Logfire data extraction."""
 
 import json
+import subprocess
 import sys
 from typing import Any
 
@@ -21,6 +22,66 @@ from .mocks import (
     create_openai_llm_span,
     create_openai_tools,
 )
+
+
+def _tool_round_trip_span(system: str) -> dict[str, Any]:
+    input_messages = [
+        {"role": "user", "parts": [{"type": "text", "content": "Weather?"}]},
+        {
+            "role": "assistant",
+            "parts": [
+                {
+                    "type": "tool_call",
+                    "id": "toolu_1",
+                    "name": "get_weather",
+                    "arguments": {"city": "Paris"},
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"type": "tool_call_response", "id": "toolu_1", "response": "Sunny"}
+            ],
+        },
+    ]
+    return {
+        "attributes": {
+            "gen_ai.system": system,
+            "request_data": {"model": "test-model"},
+            "gen_ai.input.messages": json.dumps(input_messages),
+        },
+        "otel_events": [],
+    }
+
+
+# Runs in a fresh interpreter: blocking openai after something else in the
+# process has imported it doesn't simulate an uninstalled SDK.
+_EXTRACT_ANTHROPIC_WITHOUT_OPENAI = """
+import asyncio, json, sys
+sys.modules["openai"] = None
+from inspect_scout.sources._logfire.detection import Instrumentor
+from inspect_scout.sources._logfire.extraction import extract_input_messages
+span = json.loads(sys.argv[1])
+messages = asyncio.run(extract_input_messages(span, Instrumentor.ANTHROPIC))
+print(json.dumps([m.role for m in messages]))
+"""
+
+
+def test_extract_anthropic_input_messages_without_openai_sdk() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _EXTRACT_ANTHROPIC_WITHOUT_OPENAI,
+            json.dumps(_tool_round_trip_span("anthropic")),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == ["user", "assistant", "tool"]
 
 
 class TestExtractInputMessages:
@@ -79,43 +140,10 @@ class TestExtractInputMessages:
         ],
     )
     async def test_extract_from_input_messages_with_tool_call(
-        self,
-        system: str,
-        instrumentor: Instrumentor,
-        monkeypatch: pytest.MonkeyPatch,
+        self, system: str, instrumentor: Instrumentor
     ) -> None:
         """Extract a tool round trip from gen_ai.input.messages (semconv v2)."""
-        if instrumentor == Instrumentor.ANTHROPIC:
-            # Anthropic spans must import without the OpenAI SDK installed
-            monkeypatch.setitem(sys.modules, "openai", None)
-        input_messages = [
-            {"role": "user", "parts": [{"type": "text", "content": "Weather?"}]},
-            {
-                "role": "assistant",
-                "parts": [
-                    {
-                        "type": "tool_call",
-                        "id": "toolu_1",
-                        "name": "get_weather",
-                        "arguments": {"city": "Paris"},
-                    }
-                ],
-            },
-            {
-                "role": "user",
-                "parts": [
-                    {"type": "tool_call_response", "id": "toolu_1", "response": "Sunny"}
-                ],
-            },
-        ]
-        span: dict[str, Any] = {
-            "attributes": {
-                "gen_ai.system": system,
-                "request_data": {"model": "test-model"},
-                "gen_ai.input.messages": json.dumps(input_messages),
-            },
-            "otel_events": [],
-        }
+        span = _tool_round_trip_span(system)
         messages = await extract_input_messages(span, instrumentor)
 
         assert [m.role for m in messages] == ["user", "assistant", "tool"]

@@ -682,6 +682,17 @@ def test_from_row(row: dict[str, Any], expected: InputReference) -> None:
             "unavailable",
             id="deeply-nested-content",
         ),
+        # Not filters: read loosely, either could admit more than was recorded.
+        pytest.param(
+            {"transcript_id": "t1", "input_content": '{"metadata": "false"}'},
+            "unavailable",
+            id="non-filter-value",
+        ),
+        pytest.param(
+            {"transcript_id": "t1", "input_content": '{"messages": [1]}'},
+            "unavailable",
+            id="non-string-filter-item",
+        ),
     ],
 )
 def test_from_row_rejects(row: dict[str, Any], reason: str) -> None:

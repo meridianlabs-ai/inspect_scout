@@ -101,7 +101,7 @@ class InputReference:
                 content = None
             else:
                 raise ValueError("input_content is neither NULL nor a JSON string")
-        except (KeyError, ValueError, AttributeError) as ex:
+        except (KeyError, ValueError, RecursionError, AttributeError) as ex:
             raise InputReferenceUnavailable(
                 "unavailable", "The result row's content filters could not be read."
             ) from ex

@@ -18,6 +18,8 @@ from inspect_scout._transcript.reference import (
 from inspect_scout._transcript.types import Transcript
 from inspect_scout._view._api_v2 import v2_api_app
 from inspect_scout._view._input_reference import source_uri_locator
+from inspect_scout._view.network import resolve_viewer_network_policy
+from inspect_scout._view.server import standalone_view_app
 from starlette.requests import Request
 
 LOGS = (
@@ -119,6 +121,22 @@ def test_reference_row_resolves(reference_row: ScanRow) -> None:
     assert body["input"]["events"] == []
     assert body["input_data"] == {"messages": [], "calls": []}
     assert body["scan_events"] is not None
+
+
+def test_scout_view_resolves_reference_rows(
+    reference_row: ScanRow, tmp_path: Path
+) -> None:
+    (tmp_path / "index.html").write_text("<html></html>")
+    app = standalone_view_app(
+        view_config=None,
+        network_policy=resolve_viewer_network_policy(bind_host="127.0.0.1", port=7576),
+        directory=tmp_path,
+    )
+
+    with TestClient(app, base_url="http://localhost:7576") as client:
+        body = _get(client, "/api/v2" + reference_row.url(["input"]))
+
+    assert len(body["input"]["messages"]) == 2
 
 
 def test_resolves_only_the_requested_columns(reference_row: ScanRow) -> None:

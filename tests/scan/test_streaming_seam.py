@@ -3,7 +3,7 @@
 import io
 import json
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 from inspect_ai.model import ChatMessageUser
@@ -14,7 +14,12 @@ from inspect_scout._scan import (
     _scan_one,
     _streaming_eligible,
 )
-from inspect_scout._scanner.result import Result, ResultReport, SerializedTranscript
+from inspect_scout._scanner.result import (
+    ReferenceTranscript,
+    Result,
+    ResultReport,
+    SerializedTranscript,
+)
 from inspect_scout._scanner.scanner import Scanner, mark_streaming_support
 from inspect_scout._transcript.handle import (
     MaterializedTranscriptHandle,
@@ -51,11 +56,21 @@ def _plain_scanner() -> Scanner[Transcript]:
     return scan
 
 
-async def _scan_reports(job: ScannerJob, *, fail_on_error: bool) -> list[ResultReport]:
+async def _scan_reports(
+    job: ScannerJob,
+    *,
+    fail_on_error: bool,
+    record_input: Literal["copy", "reference"] = "copy",
+) -> list[ResultReport]:
     """Pull every item of `job` and scan it, one after the other."""
     reports = [
         await item.scan()
-        async for item in _scan_one(job, validation=None, fail_on_error=fail_on_error)
+        async for item in _scan_one(
+            job,
+            validation=None,
+            fail_on_error=fail_on_error,
+            record_input=record_input,
+        )
     ]
     return [report for report in reports if report is not None]
 
@@ -113,6 +128,41 @@ async def test_scan_one_stream_error_contained() -> None:
     assert len(reports) == 1
     assert reports[0].error is not None
     assert "corrupt sample JSON" in reports[0].error.error
+
+
+@pytest.mark.asyncio
+async def test_scan_one_stream_error_reference_mode_materialized_union() -> None:
+    """A stream error in reference mode records a reference, not the full union."""
+
+    async def _raising_loader(transcript: Transcript) -> Any:
+        raise ValueError("corrupt during iteration")
+        yield transcript  # pragma: no cover - makes this an async generator
+
+    @scanner(messages="all", events="all", loader=_raising_loader)
+    def _raising_loader_scanner() -> Scanner[Transcript]:
+        async def scan(transcript: Transcript) -> Result:
+            return Result(value="ok")
+
+        return scan
+
+    transcript = Transcript(
+        transcript_id="t1", source_uri="file:///log.eval", messages=[], events=[]
+    )
+    job = ScannerJob(
+        union_transcript=transcript,
+        scanner=_raising_loader_scanner(),
+        scanner_name="rl",
+    )
+    reports = await _scan_reports(job, fail_on_error=False, record_input="reference")
+    assert len(reports) == 1
+    report_input = reports[0].input
+    assert isinstance(report_input, ReferenceTranscript)
+    assert report_input.transcript_id == "t1"
+    assert report_input.source_uri == "file:///log.eval"
+    assert (
+        report_input.content_json
+        == TranscriptContent(messages="all", events="all").to_json()
+    )
 
 
 def _scanner_with(

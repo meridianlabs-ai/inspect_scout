@@ -48,6 +48,8 @@ def resolve_input_reference(
     `input_content`. A NULL `input_content` resolves to full content; filters
     that are all `null` resolve to an empty transcript, as the scan saw it.
     The row must have the `input_content` column, NULL or not.
+    The transcript is read as the source stores it, without any change a
+    scanner made to it in memory.
     A transcript yielded by a custom loader is recorded as a copy, so its row
     is not a reference. The exception is one too large to store inline: its
     row resolves to the source transcript, not the item the loader yielded.
@@ -89,6 +91,8 @@ async def resolve_input_reference_async(
     `input_content`. A NULL `input_content` resolves to full content; filters
     that are all `null` resolve to an empty transcript, as the scan saw it.
     The row must have the `input_content` column, NULL or not.
+    The transcript is read as the source stores it, without any change a
+    scanner made to it in memory.
     A transcript yielded by a custom loader is recorded as a copy, so its row
     is not a reference. The exception is one too large to store inline: its
     row resolves to the source transcript, not the item the loader yielded.

@@ -8,6 +8,7 @@ import math
 from collections import Counter
 from collections.abc import AsyncIterable, AsyncIterator
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
@@ -1152,6 +1153,37 @@ async def test_s3_eval_assistant_tool_filter() -> None:
     assert len(role_counts) == 2
     assert role_counts["assistant"] == 40
     assert role_counts["tool"] == 38
+    assert not result.events
+
+
+@pytest.mark.asyncio
+async def test_local_eval_role_filter() -> None:
+    """`test_s3_eval_assistant_tool_filter`'s checks, on a log in the repository."""
+    log = next(
+        (Path(__file__).parent.parent / "recorder" / "logs").glob("*_popularity_*.eval")
+    ).as_posix()
+    info = TranscriptInfo(
+        transcript_id="what id?",
+        source_type="test",
+        source_id="local_eval",
+        source_uri=log,
+    )
+
+    async with AsyncFilesystem() as fs:
+        async with await AsyncZipReader(fs, log).open_member(
+            "samples/1_epoch_1.json"
+        ) as stream:
+            result = await load_filtered_transcript(
+                stream, info, ["user", "assistant"], None
+            )
+
+    assert result.metadata["sample_metadata"] == {
+        "label_confidence": 0.8860552919198255
+    }
+    assert result.transcript_id == "what id?"
+    assert result.source_uri == log
+    # The sample also has a system message and 17 events.
+    assert Counter(msg.role for msg in result.messages) == {"user": 1, "assistant": 1}
     assert not result.events
 
 

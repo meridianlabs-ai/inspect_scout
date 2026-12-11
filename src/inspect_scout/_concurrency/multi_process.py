@@ -16,9 +16,12 @@ See: https://stackoverflow.com/questions/75270606
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import multiprocessing
 import signal
 import time
+import traceback
 from multiprocessing.context import SpawnProcess
 from types import FrameType
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -55,7 +58,6 @@ from ._mp_common import (
     run_sync_on_thread,
 )
 from ._mp_error import WorkerProcessError
-from ._mp_logging import find_inspect_log_handler
 from ._mp_registry import ParentSemaphoreRegistry
 from ._mp_shutdown import shutdown_subprocesses
 from .common import (
@@ -180,8 +182,6 @@ def multi_process_strategy(
             # when it receives SemaphoreRequest from children
             init_concurrency(parent_registry)
 
-            inspect_log_handler = find_inspect_log_handler()
-
             # Block SIGINT before creating processes - workers will inherit SIG_IGN
             original_sigint_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
 
@@ -293,7 +293,16 @@ def multi_process_strategy(
                                 update_metrics(sum_metrics(all_metrics.values()))
 
                         case LoggingItem(record):
-                            inspect_log_handler.emit(record)
+                            # Through the logger, so the application's handlers see
+                            # a worker's records too.
+                            try:
+                                logging.getLogger(record.name).handle(record)
+                            except Exception:
+                                # A failing handler or filter must not end the scan.
+                                # The record is lost for it and the handlers after it.
+                                if logging.raiseExceptions:
+                                    with contextlib.suppress(OSError):
+                                        traceback.print_exc()
 
                         case SemaphoreRequest(name, concurrency, visible):
                             # Use parent registry to create and register semaphore

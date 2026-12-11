@@ -59,6 +59,7 @@ def _tool_round_trip_span(system: str) -> dict[str, Any]:
 # process has imported it doesn't simulate an uninstalled SDK.
 _EXTRACT_ANTHROPIC_WITHOUT_OPENAI = """
 import asyncio, json, sys
+sys.path = json.loads(sys.argv[2])
 sys.modules["openai"] = None
 from inspect_scout.sources._logfire.detection import Instrumentor
 from inspect_scout.sources._logfire.extraction import extract_input_messages
@@ -75,6 +76,7 @@ def test_extract_anthropic_input_messages_without_openai_sdk() -> None:
             "-c",
             _EXTRACT_ANTHROPIC_WITHOUT_OPENAI,
             json.dumps(_tool_round_trip_span("anthropic")),
+            json.dumps(sys.path),
         ],
         capture_output=True,
         text=True,

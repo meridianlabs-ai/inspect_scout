@@ -509,6 +509,56 @@ async def test_resolve_from_explicit_transcripts_location() -> None:
     assert resolved.messages
 
 
+@pytest.mark.parametrize(
+    ("row_names", "location", "resolves"),
+    [
+        # Two entries for the id, one of them the row's source.
+        ("the retry log", "directory", True),
+        # Two entries, neither the row's source: refused, never the first.
+        ("another source", "directory", False),
+        # One entry: read, whatever source the row names.
+        ("another source", "the retry log", True),
+    ],
+)
+def test_resolve_reads_the_rows_source_among_several_with_the_id(
+    tmp_path: Path, row_names: str, location: str, resolves: bool
+) -> None:
+    """One location can hold a sample uuid in two logs.
+
+    An eval-set retry log carries completed samples forward under their uuids.
+    """
+    from inspect_scout import resolve_input_reference
+
+    examples = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    source = sorted(examples.glob("*.eval"))[0]
+    log = read_eval_log(str(source))
+    assert log.samples
+    log.samples = log.samples[:1]
+    first = tmp_path / source.name
+    write_eval_log(log, str(first))
+    log.eval.eval_id = "retry"
+    retry = tmp_path / source.name.replace("T08-", "T09-")  # listed after `first`
+    write_eval_log(log, str(retry))
+
+    row = {
+        "input_storage": "reference",
+        "transcript_source_uri": (
+            str(retry) if row_names == "the retry log" else "s3://moved/log.eval"
+        ),
+        "transcript_id": log.samples[0].uuid,
+        "input_content": TranscriptContent(messages="all").to_json(),
+    }
+    transcripts = str(tmp_path if location == "directory" else retry)
+    if resolves:
+        resolved = resolve_input_reference(row, transcripts=transcripts)
+        assert (resolved.source_uri, resolved.source_id) == (str(retry), "retry")
+    else:
+        with pytest.raises(ValueError, match="several sources") as refused:
+            resolve_input_reference(row, transcripts=transcripts)
+        assert str(first) in str(refused.value)
+        assert str(retry) in str(refused.value)
+
+
 @pytest.mark.asyncio
 async def test_resolve_closes_the_source_index() -> None:
     """The index is closed on return, not left for the garbage collector.

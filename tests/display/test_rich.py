@@ -1,6 +1,7 @@
 import io
 import re
 import unicodedata
+from typing import Literal
 
 import pytest
 from inspect_ai.model import GenerateConfig, ModelConfig
@@ -16,7 +17,7 @@ from inspect_scout._display.util import (
 )
 from inspect_scout._recorder.recorder import Status
 from inspect_scout._recorder.summary import Summary
-from inspect_scout._scanspec import ScannerSpec, ScanSpec
+from inspect_scout._scanspec import ScannerSpec, ScanOptions, ScanSpec
 from rich.console import Console
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -236,3 +237,16 @@ def test_scan_config_str_uses_effective_generate_config(
         assert field in text
     for field in unexpected_fields:
         assert field not in text
+
+
+@pytest.mark.parametrize(
+    ("record_input", "shown"), [("copy", False), ("reference", True)]
+)
+def test_scan_config_shows_record_input_only_when_set(
+    record_input: Literal["copy", "reference"], shown: bool
+) -> None:
+    spec = ScanSpec(
+        scan_name="s", options=ScanOptions(record_input=record_input), scanners={}
+    )
+    assert ("record_input: reference" in scan_config_str(spec)) is shown
+    assert "record_input: copy" not in scan_config_str(spec)

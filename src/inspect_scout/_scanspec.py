@@ -85,6 +85,13 @@ class ScanOptions(BaseModel):
     when the scan completes (or is interrupted).
     """
 
+    record_input: Literal["copy", "reference"] = Field(default="copy")
+    """How a transcript input is recorded in results: a self-contained copy
+    (default), or a reference to the source transcript, which
+    `resolve_input_reference()` reads back. Inputs other than a transcript,
+    and a transcript yielded by a custom loader, are copied in either mode. A
+    reference scan also thins the transcript metadata every row records."""
+
 
 class TranscriptField(TypedDict, total=False):
     """Field in transcript data frame."""

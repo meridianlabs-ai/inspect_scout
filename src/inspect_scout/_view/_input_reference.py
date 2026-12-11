@@ -30,7 +30,8 @@ return a location it has checked, never the row's URI as given.
 
 Only `.eval` locations can be read; any other is reported as `unavailable`.
 Raise `InputReferenceUnavailable` for row-level refusals; it is shown to the
-user with a 200. Any other exception propagates as a server error, deliberately,
+user with a 200. Any other exception propagates to the server's error handling
+(an `HTTPException` gives its own status, anything else a 500), deliberately,
 so an outage does not read as a refusal.
 """
 

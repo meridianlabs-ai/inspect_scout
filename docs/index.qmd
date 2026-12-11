@@ -94,7 +94,7 @@ You can also list recent scans with the `scout scan list` command:
 scout scan list
 ```
 
-Scans will be listed from most to least recent. If you are running within VS Code you can click the scans in the list to view them in a VS Code editor. The VS Code Scout activity bar also includes a scans pane that lists recent scans.
+Scans will be listed from most to least recent (pass `--json` to print the listing as JSON). If you are running within VS Code you can click the scans in the list to view them in a VS Code editor. The VS Code Scout activity bar also includes a scans pane that lists recent scans.
 
 #### Remote Access
 

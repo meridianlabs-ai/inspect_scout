@@ -1151,6 +1151,7 @@ async def _collect_timeline(
     *,
     context_window: int = 10_000,
     depth: int | None = None,
+    include_utility: bool = False,
 ) -> list[TimelineMessages]:
     """Helper to collect all TimelineMessages from timeline_messages."""
     model = get_model("mockllm/model")
@@ -1162,6 +1163,7 @@ async def _collect_timeline(
         model=model,
         context_window=context_window,
         depth=depth,
+        include_utility=include_utility,
     ):
         results.append(seg)
     return results
@@ -1222,6 +1224,11 @@ async def test_timeline_messages_include_none_skips_utility() -> None:
 
     assert len(results) == 1
     assert results[0].span is normal_span
+
+    with_utility = await _collect_timeline(root, include_utility=True)
+
+    assert [seg.span for seg in with_utility] == [utility_span, normal_span]
+    assert "Utility response" in with_utility[0].messages_str
 
 
 @pytest.mark.anyio
@@ -1454,6 +1461,11 @@ async def test_timeline_messages_depth_with_utility_in_chain() -> None:
 
     assert len(results) == 1
     assert results[0].span is agent
+
+    # a scanned utility span consumes a depth level
+    with_utility = await _collect_timeline(root, depth=1, include_utility=True)
+
+    assert [seg.span for seg in with_utility] == [util]
 
 
 @pytest.mark.anyio

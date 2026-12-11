@@ -5,7 +5,7 @@ import os
 import secrets
 import stat
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from logging import getLogger
 from pathlib import Path
@@ -34,7 +34,7 @@ from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.file import file, filesystem
 from inspect_ai._util.json import to_json_str_safe
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 from typing_extensions import override
 from upath import UPath
 
@@ -49,6 +49,8 @@ from .._recorder.buffer import (
     SCAN_SUMMARY,
     RecorderBuffer,
     cleanup_buffer_dir,
+    decode_recorded_value,
+    read_buffer_errors,
     read_scan_errors,
     read_scan_summary,
     scanner_table,
@@ -123,6 +125,9 @@ class FileRecorder(ScanRecorder):
     def __init__(self) -> None:
         self._scan_dir: UPath | None = None
         self._scan_spec: ScanSpec | None = None
+        # per scanner, recorded transcripts (set by `resume`, which also
+        # counts results synced to the scan location)
+        self._recorded: dict[str, set[str]] | None = None
 
     @override
     async def init(
@@ -163,25 +168,30 @@ class FileRecorder(ScanRecorder):
         """Resume an interrupted scan, retrying transcripts that errored.
 
         `is_recorded` returns False for errored transcripts so they're
-        re-processed; we truncate `_errors.jsonl` to clear stale entries
-        that would otherwise outlive a successful retry. To attach to a
-        completed scan to add records for *new* transcripts, use
-        `attach` instead.
+        re-processed. `_errors.jsonl` is rewritten with the outstanding
+        errors, and recording a transcript replaces its entries, so an
+        error doesn't outlive a successful retry.
+
+        Results synced to the scan location count too, so a resume without
+        this machine's buffer (e.g. on a new machine) skips them; see
+        `_reconcile_with_synced` for how the two are combined. To
+        attach to a completed scan to add records for *new* transcripts,
+        use `attach` instead.
         """
         self._scan_dir = UPath(scan_location)
         self._scan_fs = filesystem(self._scan_dir.as_posix())
         self._scan_spec = await _read_scan_spec(self._scan_dir)
 
         self._seed_buffer_summary_from_scan_dir()
-        # clear errors of transcripts that are about to be retried
-        buffer_dir = RecorderBuffer.buffer_dir(self._scan_dir.as_posix())
-        buffer_dir.mkdir(parents=True, exist_ok=True)
-        (buffer_dir / SCAN_ERRORS).write_text("")
-
         self._scan_buffer = RecorderBuffer(
             self._scan_dir.as_posix(),
             self.scan_spec,
         )
+        reconciled = await anyio.to_thread.run_sync(
+            _reconcile_with_synced, self._scan_dir, self.scan_spec, self._scan_buffer
+        )
+        self._scan_buffer.reset_errors(reconciled.errors)
+        self._recorded = reconciled.recorded
         return self._scan_spec
 
     async def attach(
@@ -242,7 +252,35 @@ class FileRecorder(ScanRecorder):
 
     @override
     async def is_recorded(self, transcript_id: str, scanner: str) -> bool:
-        return await self._scan_buffer.is_recorded(transcript_id, scanner)
+        if self._recorded is None:
+            return await self._scan_buffer.is_recorded(transcript_id, scanner)
+        return transcript_id in self._recorded[scanner]
+
+    @override
+    async def recorded_values(
+        self, scanner: str, transcript_ids: Sequence[str]
+    ) -> AsyncIterator[JsonValue]:
+        synced: list[str] = []
+        for transcript_id in transcript_ids:
+            if self._recorded is None or self._scan_buffer.is_buffered(
+                transcript_id, scanner
+            ):
+                for value in await self._scan_buffer.recorded_values(
+                    transcript_id, scanner
+                ):
+                    yield value
+            else:
+                synced.append(transcript_id)
+        if synced:
+            batches = _synced_values(self.scan_dir, scanner, synced)
+            try:
+                while (
+                    values := await anyio.to_thread.run_sync(next, batches, None)
+                ) is not None:
+                    for value in values:
+                        yield value
+            finally:
+                batches.close()
 
     @override
     async def record(
@@ -253,6 +291,11 @@ class FileRecorder(ScanRecorder):
         metrics: dict[str, dict[str, float]] | None,
     ) -> None:
         await self._scan_buffer.record(transcript, scanner, results, metrics)
+        if self._recorded is not None:
+            if any(result.error is not None for result in results):
+                self._recorded[scanner].discard(transcript.transcript_id)
+            elif results:
+                self._recorded[scanner].add(transcript.transcript_id)
 
     @override
     async def record_metrics(
@@ -403,7 +446,7 @@ class FileRecorder(ScanRecorder):
                 spec=spec,
                 location=scan_location,
                 summary=read_scan_summary(buffer_dir, spec),
-                errors=_read_scan_errors(buffer_dir),
+                errors=read_buffer_errors(buffer_dir),
             )
 
         # Scan dir may be remote; use async reads via AsyncFilesystem so
@@ -561,10 +604,7 @@ class FileRecorder(ScanRecorder):
 
         # enumerate the scanners
         async with AsyncFilesystem() as fs:
-            parquet_uris = sorted(
-                [u async for u in fs.iter_files(scan_location, "*.parquet")]
-            )
-        scanners = [UPath(u).stem for u in parquet_uris]
+            scanners = [name for name, _ in await _list_results(fs, scan_location)]
 
         return _ScanResultsArrowFiles(
             status=status.complete,
@@ -593,10 +633,9 @@ class FileRecorder(ScanRecorder):
             scanner_names = [scanner]
         else:
             async with AsyncFilesystem() as fs:
-                parquet_uris = sorted(
-                    [u async for u in fs.iter_files(scan_location, "*.parquet")]
-                )
-            scanner_names = [UPath(u).stem for u in parquet_uris]
+                scanner_names = [
+                    name for name, _ in await _list_results(fs, scan_location)
+                ]
 
         # Create lazy mapping with a loader that reads DataFrames on demand
         scanners = LazyScannerMapping(
@@ -665,15 +704,12 @@ class FileRecorder(ScanRecorder):
         try:
             # Match filesystem entries to scanners declared by the parsed spec.
             async with AsyncFilesystem() as fs:
-                parquet_uris = sorted(
-                    [u async for u in fs.iter_files(scan_location, "*.parquet")]
-                )
+                results = await _list_results(fs, scan_location)
             declared_scanners = set(status.spec.scanners)
             parquet_by_scanner: dict[str, str] = {}
             unexpected_count = 0
-            for parquet_uri in parquet_uris:
+            for scanner_name, parquet_uri in results:
                 parquet_file = UPath(parquet_uri)
-                scanner_name = parquet_file.stem
                 if scanner_name not in declared_scanners:
                     unexpected_count += 1
                     continue
@@ -789,6 +825,134 @@ class FileRecorder(ScanRecorder):
 _prior_parquet_cache: dict[str, dict[str, str | None]] = {}
 
 
+_SYNCED_BATCH_ROWS = 10_000
+
+
+class _Reconciled(NamedTuple):
+    recorded: dict[str, set[str]]
+    """Per scanner, transcripts whose winning results include no error."""
+
+    errors: list[Error]
+    """Errors of the transcripts whose winning results include one."""
+
+
+def _reconcile_with_synced(
+    scan_dir: UPath, spec: ScanSpec, buffer: RecorderBuffer
+) -> _Reconciled:
+    """Reconcile a resumed scan's buffer with the results synced to `scan_dir`.
+
+    Each transcript's results come from the buffer or from the synced
+    results: a success wins over an error, and otherwise the buffer (the
+    newer record) wins. A buffered error that lost to a synced success is
+    removed, so compaction keeps that success. The outstanding errors are
+    the buffer's for transcripts it holds, and the scan dir's for the
+    others.
+    """
+    buffered_errors = buffer.errors()
+    synced_errors = _read_scan_errors(scan_dir)
+    recorded: dict[str, set[str]] = {}
+    errors: list[Error] = []
+    for scanner in spec.scanners:
+        with _open_synced_parquet(scan_dir, scanner) as synced:
+            synced_all, synced_errored = (
+                _read_synced_index(synced) if synced is not None else (set(), set())
+            )
+        synced_ok = synced_all - synced_errored
+        buffered: set[str] = set()
+        ok: set[str] = set()
+        for transcript_id in buffer.buffered_transcripts(scanner):
+            errored = buffer.is_errored(transcript_id, scanner)
+            if errored and transcript_id in synced_ok:
+                buffer.discard(transcript_id, scanner)
+                continue
+            buffered.add(transcript_id)
+            if not errored:
+                ok.add(transcript_id)
+        buffered_errored = buffered - ok
+        ok.update(synced_ok - buffered)
+        recorded[scanner] = ok
+        errors.extend(
+            e
+            for e in buffered_errors
+            if e.scanner == scanner and e.transcript_id in buffered_errored
+        )
+        errors.extend(
+            e
+            for e in synced_errors
+            if e.scanner == scanner
+            and e.transcript_id in synced_errored
+            and e.transcript_id not in buffered
+        )
+    return _Reconciled(recorded, errors)
+
+
+def _read_synced_index(parquet: pq.ParquetFile) -> tuple[set[str], set[str]]:
+    """Synced transcripts with results, and those with errors among them."""
+    transcripts: set[str] = set()
+    errored: set[str] = set()
+    for batch in _synced_batches(parquet, ["transcript_id", "scan_error"]):
+        for row in batch:
+            transcripts.add(row["transcript_id"])
+            if row.get("scan_error") is not None:
+                errored.add(row["transcript_id"])
+    return transcripts, errored
+
+
+def _synced_batches(
+    parquet: pq.ParquetFile,
+    columns: Sequence[str],
+    include: Sequence[str] | None = None,
+) -> Iterator[list[dict[str, Any]]]:
+    """Synced rows a batch at a time, optionally only those of `include`."""
+    names = set(parquet.schema_arrow.names)
+    include_ids = pa.array(include, type=pa.string()) if include is not None else None
+    for batch in parquet.iter_batches(
+        batch_size=_SYNCED_BATCH_ROWS, columns=[c for c in columns if c in names]
+    ):
+        if include_ids is not None:
+            batch = batch.filter(
+                pc.is_in(batch.column("transcript_id"), value_set=include_ids)
+            )
+        yield batch.to_pylist()
+
+
+def _synced_values(
+    scan_dir: UPath, scanner: str, transcript_ids: Sequence[str]
+) -> Generator[list[JsonValue], None, None]:
+    """Synced values for `transcript_ids`, a batch at a time."""
+    with _open_synced_parquet(scan_dir, scanner) as parquet:
+        if parquet is None:
+            return
+        for batch in _synced_batches(
+            parquet, ["transcript_id", "value", "value_type"], include=transcript_ids
+        ):
+            yield [
+                decode_recorded_value(row["value"], row["value_type"]) for row in batch
+            ]
+
+
+@contextmanager
+def _open_synced_parquet(
+    scan_dir: UPath, scanner: str
+) -> Iterator[pq.ParquetFile | None]:
+    """Open a scanner's synced results for bounded, column-projected reads.
+
+    Unlike `_open_scanner_parquet`, protocols PyArrow can't read natively
+    are read through a seekable fsspec handle rather than downloaded whole.
+    """
+    path = scan_dir / f"{scanner}.parquet"
+    path_str = path.as_posix()
+    if not filesystem(path_str).exists(path_str):
+        yield None
+    elif path.protocol in ("", "file") or _pyarrow_reads_natively(path_str):
+        with _open_scanner_parquet(scan_dir, scanner) as parquet:
+            yield parquet
+    else:
+        with file(path_str, "rb") as f:
+            with pq.ParquetFile(f, pre_buffer=False) as parquet:
+                yield parquet
+
+
 def _prior_parquet_cache_key(scan_buffer_dir: UPath) -> str:
     return scan_buffer_dir.as_posix()
 
@@ -873,6 +1037,33 @@ async def _compact_with_prior(
     finally:
         if owned_prior is not None:
             _unlink_quietly(owned_prior)
+
+
+async def _list_results(
+    fs: AsyncFilesystem, scan_location: str
+) -> list[tuple[str, str]]:
+    """List a scan's results files as sorted `(scanner name, uri)` pairs.
+
+    Each scanner's results are at `<scan dir>/<name>.parquet`. A project
+    scanner name such as `pkg/scanner` puts them in a subdirectory, so the name
+    is the file's path under the scan directory without `.parquet`. Only
+    regular files are listed: a local listing reports a symlink as type
+    `other`, so a symlink is not read as a scanner's results.
+    """
+    native = filesystem(scan_location).fs
+    base = native._strip_protocol(scan_location).rstrip("/") + "/"
+    results: list[tuple[str, str]] = []
+    async for info in fs.iter_files(
+        scan_location, "*.parquet", recursive=True, detail=True
+    ):
+        if info.type != "file":
+            continue
+        path: str = native._strip_protocol(info.name)
+        # the same URI as a listing without `detail` (only S3 keeps its scheme)
+        uri = info.name if scan_location.startswith("s3://") else path
+        name = path[len(base) :] if path.startswith(base) else UPath(uri).name
+        results.append((name.removesuffix(".parquet"), uri))
+    return sorted(results)
 
 
 def _scanner_parquet_file(scan_dir: UPath, scanner: str) -> str:
@@ -1273,6 +1464,10 @@ def _cast_value_sql(value_type: str) -> str:
         return "value"
 
 
+def _pyarrow_reads_natively(path: str) -> bool:
+    return path.startswith(("s3://", "gs://", "gcs://", "abfs://", "abfss://"))
+
+
 def _parquet_source(
     parquet_path: UPath,
 ) -> tuple[str | io.BytesIO, pafs.FileSystem | None]:
@@ -1292,7 +1487,7 @@ def _parquet_source(
     """
     path_str = parquet_path.as_posix()
 
-    if path_str.startswith(("s3://", "gs://", "gcs://", "abfs://", "abfss://")):
+    if _pyarrow_reads_natively(path_str):
         scheme, rest = path_str.split("://", 1)
         # Leave the authority (userinfo@host:port) exactly as written so its
         # percent-encoding round-trips. Re-quoting would turn a secret like
@@ -1568,7 +1763,7 @@ async def _sync_status_files(
     # copy errors
     errors = "".join(
         error.model_dump_json(warnings=False) + "\n"
-        for error in _read_scan_errors(scan_buffer_dir)
+        for error in read_buffer_errors(scan_buffer_dir)
     )
     await _write_scan_file(fs, scan_dir, SCAN_ERRORS, errors.encode("utf-8"))
 

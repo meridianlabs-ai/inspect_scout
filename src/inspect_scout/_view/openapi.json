@@ -1232,6 +1232,17 @@
               }
             ]
           },
+          "execution_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Id"
+          },
           "function": {
             "anyOf": [
               {
@@ -2765,6 +2776,25 @@
           "every"
         ],
         "title": "CostInterval",
+        "type": "object"
+      },
+      "CoveredMessage": {
+        "description": "The tool result message a person's `human()` decision at an agent bridge's check was published as covering (`SentinelEvent.covered_message`).\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "digest": {
+            "title": "Digest",
+            "type": "string"
+          },
+          "observed": {
+            "title": "Observed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "digest",
+          "observed"
+        ],
+        "title": "CoveredMessage",
         "type": "object"
       },
       "CreateValidationSetRequest": {
@@ -5940,6 +5970,20 @@
       "ModelEvent": {
         "description": "Call to a language model.",
         "properties": {
+          "agent_tool_call_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Tool Call Ids"
+          },
           "cache": {
             "anyOf": [
               {
@@ -7546,6 +7590,17 @@
             "title": "Event",
             "type": "string"
           },
+          "execution_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Id"
+          },
           "explanation": {
             "anyOf": [
               {
@@ -8827,6 +8882,16 @@
       "ScanSpec": {
         "description": "Scan specification (scanners, transcripts, config).",
         "properties": {
+          "generate_config": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GenerateConfig-Output"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "metadata": {
             "anyOf": [
               {
@@ -10226,9 +10291,41 @@
             "title": "Audit",
             "type": "boolean"
           },
+          "call_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Call Digest"
+          },
+          "completed": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed"
+          },
           "conversation": {
             "title": "Conversation",
             "type": "string"
+          },
+          "covered_message": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CoveredMessage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "error": {
             "anyOf": [
@@ -10340,12 +10437,44 @@
             ],
             "title": "Pending"
           },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
           "references": {
             "items": {
               "$ref": "#/components/schemas/Reference"
             },
             "title": "References",
             "type": "array"
+          },
+          "remote": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SentinelRemote"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Digest"
           },
           "span_id": {
             "anyOf": [
@@ -10369,15 +10498,23 @@
             "type": "string"
           },
           "status": {
-            "enum": [
-              "reported",
-              "cancelled",
-              "bypassed",
-              "superseded",
-              "error"
+            "anyOf": [
+              {
+                "enum": [
+                  "reported",
+                  "cancelled",
+                  "bypassed",
+                  "superseded",
+                  "error",
+                  "unjudged"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
             ],
-            "title": "Status",
-            "type": "string"
+            "title": "Status"
           },
           "step_id": {
             "title": "Step Id",
@@ -10419,6 +10556,17 @@
           "working_start": {
             "title": "Working Start",
             "type": "number"
+          },
+          "working_time": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Working Time"
           }
         },
         "required": [
@@ -10436,6 +10584,189 @@
           "references"
         ],
         "title": "SentinelEvent",
+        "type": "object"
+      },
+      "SentinelRemote": {
+        "description": "Where a report from a sentinel running outside the eval came from: the model's proxy Inspect reached it through, and the agent's model call it judged.\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "human_reviews": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SentinelRemoteHumanReview"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Human Reviews"
+          },
+          "models": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SentinelRemoteModel"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Models"
+          },
+          "proxy_url": {
+            "title": "Proxy Url",
+            "type": "string"
+          },
+          "reply_received": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reply Received"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          },
+          "request_received": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Received"
+          },
+          "trimmed": {
+            "default": false,
+            "title": "Trimmed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "proxy_url",
+          "trimmed"
+        ],
+        "title": "SentinelRemote",
+        "type": "object"
+      },
+      "SentinelRemoteHumanReview": {
+        "description": "A question a remote sentinel's `human()` asked a person about a step, and how it ended.\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "answered": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answered"
+          },
+          "asked": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asked"
+          },
+          "decision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decision"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "resolution": {
+            "anyOf": [
+              {
+                "enum": [
+                  "answered",
+                  "timed_out",
+                  "cancelled"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolution"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "SentinelRemoteHumanReview",
+        "type": "object"
+      },
+      "SentinelRemoteModel": {
+        "description": "A model a remote sentinel's monitors and protocols called while judging a step.\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role"
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "title": "SentinelRemoteModel",
         "type": "object"
       },
       "SnapshotDetails": {
@@ -11686,6 +12017,17 @@
             "title": "Events",
             "type": "array"
           },
+          "execution_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Id"
+          },
           "failed": {
             "anyOf": [
               {
@@ -11727,6 +12069,17 @@
               }
             ],
             "title": "Metadata"
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin"
           },
           "pending": {
             "anyOf": [
@@ -11792,6 +12145,17 @@
               }
             ],
             "title": "Result"
+          },
+          "review_cancelled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Cancelled"
           },
           "span_id": {
             "anyOf": [
@@ -11901,7 +12265,7 @@
         "type": "object"
       },
       "ToolInfo": {
-        "description": "Specification of a tool (JSON Schema compatible)\n\nIf you are implementing a ModelAPI, most LLM libraries can\nbe passed this object (dumped to a dict) directly as a function\nspecification. For example, in the OpenAI provider:\n\n```python\nChatCompletionToolParam(\n    type=\"function\",\n    function=tool.model_dump(exclude_none=True),\n)\n```\n\nIn some cases the field names don't match up exactly. In that case\ncall `model_dump()` on the `parameters` field. For example, in the\nAnthropic provider:\n\n```python\nToolParam(\n    name=tool.name,\n    description=tool.description,\n    input_schema=tool.parameters.model_dump(exclude_none=True),\n)\n```",
+        "description": "Specification of a tool (JSON Schema compatible)\n\nIf you are implementing a ModelAPI, most LLM libraries can\nbe passed this object (dumped to a dict) directly as a function\nspecification. For example, in the OpenAI provider:\n\n```python\nChatCompletionToolParam(\n    type=\"function\",\n    function=tool.model_dump(mode=\"json\", exclude_none=True),\n)\n```\n\nIn some cases the field names don't match up exactly. In that case\ncall `model_dump()` on the `parameters` field. For example, in the\nAnthropic provider:\n\n```python\nToolParam(\n    name=tool.name,\n    description=tool.description,\n    input_schema=tool.parameters.model_dump(mode=\"json\", exclude_none=True),\n)\n```\n\nDump in JSON mode, as shown, so parameter defaults such as an `Enum`\nmember are converted to JSON values.",
         "properties": {
           "description": {
             "title": "Description",

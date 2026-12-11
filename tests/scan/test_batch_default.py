@@ -135,3 +135,7 @@ def test_scan_batch_default(
     assert status.spec.model.config.max_connections == (
         case.connections if case.connections is not None else case.expected_cap
     )
+    assert status.spec.generate_config is not None
+    assert status.spec.generate_config.max_connections == (
+        case.connections if case.connections is not None else case.expected_cap
+    )

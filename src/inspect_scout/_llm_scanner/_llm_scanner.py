@@ -1,3 +1,4 @@
+import weakref
 from logging import getLogger
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, cast, overload
 
@@ -114,6 +115,20 @@ async def _scan_segments_bounded(
     return [(span_id, r) for _, span_id, r in sorted(indexed, key=lambda t: t[0])]
 
 
+# The arguments each `llm_scanner` scan function was built with, so that
+# `multi_scanner` can build variations of it. Keyed by identity rather than
+# stored on the function: `functools.wraps` copies `__dict__`, so an attribute
+# would leak onto a wrapper that adds its own logic, which a rebuild would drop.
+_LLM_SCANNER_ARGS: "weakref.WeakKeyDictionary[Callable[..., Any], dict[str, Any]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def llm_scanner_args(scanner: Callable[..., Any]) -> dict[str, Any] | None:
+    """The arguments `scanner` was built with, or None if `llm_scanner` did not build it."""
+    return _LLM_SCANNER_ARGS.get(scanner)
+
+
 def _must_materialize(handle: TranscriptHandle, full_transcript_needed: bool) -> bool:
     """Whether to load() the handle and take the batch path instead of streaming it.
 
@@ -145,6 +160,7 @@ def llm_scanner(
     timeline: str | None = None,
     compaction: Literal["all", "last"] | int = "all",
     depth: int | None = None,
+    include_utility: bool = False,
     reducer: Callable[[list[Result]], Awaitable[Result]] | None = None,
     nonce: str | None = None,
 ) -> Scanner[Transcript]: ...
@@ -171,6 +187,7 @@ def llm_scanner(
     timeline: str | None = None,
     compaction: Literal["all", "last"] | int = "all",
     depth: int | None = None,
+    include_utility: bool = False,
     reducer: Callable[[list[Result]], Awaitable[Result]] | None = None,
     nonce: str | None = None,
 ) -> Scanner[Transcript]: ...
@@ -197,6 +214,7 @@ def llm_scanner(
     timeline: str | None = None,
     compaction: Literal["all", "last"] | int = "all",
     depth: int | None = None,
+    include_utility: bool = False,
     reducer: Callable[[list[Result]], Awaitable[Result]] | None = None,
     nonce: str | None = None,
 ) -> Scanner[Transcript]:
@@ -253,11 +271,12 @@ def llm_scanner(
             When set, the model is resolved via ``get_model(model, role=model_role)``
             at scan time, allowing deferred role resolution when roles are not yet
             available at scanner construction time.
-        cache: Response caching policy for the judge model call. Pass
-            ``True`` for default caching, a :class:`CachePolicy` for explicit
-            expiry/scope, or ``None`` (default) for no caching. Threaded
-            through to ``model.generate()`` via ``GenerateConfig.cache``.
-        retry_refusals: Retry model refusals. Pass an ``int`` for number of retries (defaults to 3). Pass ``False`` to not retry refusals. If the limit of refusals is exceeded then a ``RuntimeError`` is raised.
+        cache: Response caching policy for the judge model call, and for
+            the default synthesis call that combines a segmented ``"string"``
+            answer. Pass ``True`` for default caching, a :class:`CachePolicy`
+            for explicit expiry/scope, or ``None`` (default) for no caching.
+            Threaded through to ``model.generate()`` via ``GenerateConfig.cache``.
+        retry_refusals: Retry model refusals. Pass an ``int`` for number of retries (defaults to 3). Pass ``True`` to use the default or ``False`` to not retry refusals. If the limit of refusals is exceeded then a ``RuntimeError`` is raised.
         name: Scanner name.
             Use this to assign a name when passing ``llm_scanner()`` directly to ``scan()`` rather than delegating to it from another scanner.
         content: Override the transcript content filters for this scanner.
@@ -279,10 +298,21 @@ def llm_scanner(
         depth: Maximum nesting level of scannable spans to scan when
             timelines are present. ``1`` = top-level agent/solver spans;
             ``2`` = top-level plus their first scannable descendants;
-            ``None`` (default) = all depths. Pure container spans (e.g.
-            the synthetic root) and utility spans do not consume a
-            depth level. Ignored for events-only or messages-only
-            transcripts.
+            ``None`` (default) = all depths. Spans without a direct
+            model call (e.g. the synthetic root) do not consume depth.
+            Utility spans are skipped and do not consume depth by
+            default; with ``include_utility=True``, utility spans with
+            a direct model call are scanned and consume depth. Ignored
+            for events-only or messages-only transcripts.
+        include_utility: Whether to include utility spans (helper calls such as
+            compaction, warm-ups, or a bridged agent's side requests) when
+            scanning a timeline. Defaults to ``False``. A bridged call's
+            utility classification comes from its request, which the agent's
+            scaffold shapes, so it is not a trust signal. Keep ``depth=None``
+            to include their descendants. Timeline scans reconstruct retained
+            conversations; they do not inspect discarded branches or every
+            individual model call. Compaction settings can further narrow the
+            selected history.
         reducer: Custom reducer for aggregating multi-segment results.
             Accepts any ``Callable[[list[Result]], Awaitable[Result]]``.
             If None, uses a default reducer based on the answer type
@@ -295,7 +325,8 @@ def llm_scanner(
             return a resultset directly.
         nonce: A code written on every marker in the rendered transcript
             (message headers such as ``[M2] USER (3f9a1c7e):``, tool calls,
-            tool errors, reasoning and prefill tags; see ``messages_as_str()``)
+            tool errors, reasoning and prefill tags, and placeholders for
+            content that is not text; see ``messages_as_str()``)
             and available to the template as ``{{ scout_nonce }}``. Make it
             with ``secrets.token_hex(4)`` when the scanner is built. Never
             write a literal nonce in code: an agent that can read the scanner
@@ -311,6 +342,9 @@ def llm_scanner(
         A ``Scanner`` function that analyzes Transcript instances and returns
         ``Result`` (single segment) or ``list[Result]`` (multiple segments).
     """
+    # Must stay first: locals() is exactly the arguments here, un-normalized.
+    args = dict(locals())
+
     check_nonce(nonce)
     preprocessor = as_messages_preprocessor(preprocessor)
 
@@ -344,13 +378,8 @@ def llm_scanner(
     )
 
     # resolve retry_refusals
-    retry_refusals = (
-        retry_refusals
-        if isinstance(retry_refusals, int)
-        else 3
-        if retry_refusals is True
-        else 0
-    )
+    if isinstance(retry_refusals, bool):
+        retry_refusals = 3 if retry_refusals else 0
 
     async def scan(transcript: Transcript | TranscriptHandle) -> Result:
         # Match the concrete handle classes: TranscriptHandle is a plain
@@ -483,6 +512,7 @@ def llm_scanner(
                     timeline=timeline,
                     compaction=compaction,
                     depth=depth,
+                    include_utility=include_utility,
                     prompt_reserve=template_tokens,
                 ),
                 scan_segment,
@@ -492,6 +522,7 @@ def llm_scanner(
                 timeline=bool(source_transcript.timelines),
                 answer=answer,
                 reducer=reducer,
+                cache=cache,
             )
 
         if handle is not None:
@@ -509,6 +540,7 @@ def llm_scanner(
                     context_window=context_window,
                     compaction=compaction,
                     depth=depth,
+                    include_utility=include_utility,
                     prompt_reserve=template_tokens,
                 )
             else:
@@ -540,6 +572,7 @@ def llm_scanner(
                 timeline=False,
                 answer=answer,
                 reducer=reducer,
+                cache=cache,
             )
 
         return await scan_materialized(info_transcript)
@@ -560,6 +593,8 @@ def llm_scanner(
     # Vouch either way: a callable template or a timeline request needs the
     # whole transcript, and "unsafe" must be a recorded verdict, not silence.
     mark_streaming_support(scan, not full_transcript_needed)
+
+    _LLM_SCANNER_ARGS[scan] = args
 
     return scan
 

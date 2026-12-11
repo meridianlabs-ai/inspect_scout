@@ -199,8 +199,11 @@ def _scrub_agent_result(obj: Any) -> Any:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("compaction", ["all", "last", 2])
 @pytest.mark.parametrize("depth", [None, 1])
+@pytest.mark.parametrize("include_utility", [False, True])
 async def test_stream_equals_materialized_segments(
-    compaction: Literal["all", "last"] | int, depth: int | None
+    compaction: Literal["all", "last"] | int,
+    depth: int | None,
+    include_utility: bool,
 ) -> None:
     """Streamed and materialized extraction agree on messages and span structure.
 
@@ -235,6 +238,7 @@ async def test_stream_equals_materialized_segments(
             model="mockllm/model",
             compaction=compaction,
             depth=depth,
+            include_utility=include_utility,
         )
     ]
     materialized_segments: list[TimelineMessages] = []
@@ -244,6 +248,7 @@ async def test_stream_equals_materialized_segments(
         model="mockllm/model",
         compaction=compaction,
         depth=depth,
+        include_utility=include_utility,
     ):
         assert isinstance(seg, TimelineMessages)
         materialized_segments.append(seg)
@@ -399,3 +404,136 @@ async def test_stream_equals_materialized_segments_eval_logs(
         assert streamed == materialized_tuples
     finally:
         await view.disconnect()
+
+
+def _with_output(event: ModelEvent, *messages: Any) -> ModelEvent:
+    """`event` with one output choice per message."""
+    from inspect_ai.model import ChatCompletionChoice
+
+    choices = [
+        ChatCompletionChoice(message=message, stop_reason="stop")
+        for message in messages
+    ]
+    return event.model_copy(
+        update={"output": event.output.model_copy(update={"choices": choices})}
+    )
+
+
+def _tool_use(event: ModelEvent) -> list[tuple[int, int]]:
+    """Per output choice, how many tool calls and provider-side tool uses it records."""
+    from inspect_ai.model import ContentToolUse
+
+    return [
+        (
+            len(choice.message.tool_calls or []),
+            len(
+                [
+                    part
+                    for part in choice.message.content
+                    if isinstance(part, ContentToolUse)
+                ]
+                if isinstance(choice.message.content, list)
+                else []
+            ),
+        )
+        for choice in event.output.choices
+    ]
+
+
+def _acting_output(acts: str) -> list[Any]:
+    """Output messages that record tool use outside the first choice's tool calls."""
+    from inspect_ai.model import ChatMessageAssistant, ContentText, ContentToolUse
+    from inspect_ai.tool import ToolCall, ToolCallContent
+
+    searched = ChatMessageAssistant(
+        content=[
+            ContentText(text="s" * 5000),
+            ContentToolUse(
+                tool_type="web_search",
+                id="ws_1",
+                name="web_search",
+                arguments="a" * 5000,
+                result="r" * 5000,
+                context="k" * 5000,
+                error="e" * 5000,
+                internal={"gemini_parts": [{"text": "g" * 5000}]},
+            ),
+        ]
+    )
+    called = ChatMessageAssistant(
+        content="c" * 5000,
+        tool_calls=[
+            ToolCall(
+                id="c1",
+                function="bash",
+                arguments={"cmd": "x" * 5000},
+                parse_error="q" * 5000,
+                view=ToolCallContent(format="text", content="v" * 5000),
+            )
+        ],
+        metadata={"note": "m" * 5000},
+    )
+    plain = ChatMessageAssistant(content="p" * 5000)
+    return {
+        "server_tool_use": [searched],
+        "later_choice": [plain, called],
+        "later_server": [plain, searched],
+    }[acts]
+
+
+@pytest.mark.parametrize("acts", ["server_tool_use", "later_choice", "later_server"])
+def test_stub_preserves_tool_use_in_content_and_later_choices(acts: str) -> None:
+    """A stub records tool use wherever the event does.
+
+    `timeline_build` keeps a model call recorded with origin "utility" on its
+    agent's timeline when it used a tool: a tool call, or a provider-side tool
+    use in its content, in any choice of its output.
+    """
+    from inspect_scout._transcript.timeline_stream import _PromptInterner, stub_event
+
+    event = _with_output(_last_model_event(agentic_events()), *_acting_output(acts))
+
+    stub = stub_event(event, _PromptInterner())
+
+    assert isinstance(stub, ModelEvent)
+    assert _tool_use(stub) == _tool_use(event)
+    assert any(calls or uses for calls, uses in _tool_use(stub))
+    # bulk stripped: text, arguments and results must not survive stubbing
+    dumped = stub.model_dump_json()
+    for letter in "sarcxpkegqvm":
+        assert letter * 1000 not in dumped
+    acts_classifier = getattr(_timeline, "_acts", None)
+    if acts_classifier is not None:
+        assert acts_classifier(stub) and acts_classifier(event)
+
+
+@pytest.mark.parametrize(
+    "acts", ["server_tool_use", "later_choice", "later_server", None]
+)
+def test_stub_tree_matches_full_tree_for_a_utility_request(acts: str | None) -> None:
+    """A model call recorded with origin "utility" is in the same span either way.
+
+    An inspect_ai that records that origin wraps the call as a utility span
+    unless it used a tool. One that does not gives the same tree for both.
+    """
+    from inspect_scout._transcript.timeline_stream import _PromptInterner, stub_event
+
+    events = agentic_events()
+    first = next(e for e in events if isinstance(e, ModelEvent))
+    utility = first.model_copy(update={"origin": "utility"})
+    if acts is not None:
+        utility = _with_output(utility, *_acting_output(acts))
+    events = [utility if e is first else e for e in events]
+    interner = _PromptInterner()
+
+    full_tree = timeline_build(events)
+    stub_tree = timeline_build([stub_event(e, interner) for e in events])
+
+    full_spans = list(_walk_spans(full_tree.root, depth=None))
+    stub_spans = list(_walk_spans(stub_tree.root, depth=None))
+    assert [s.id for s in stub_spans] == [s.id for s in full_spans]
+    for full_span, stub_span in zip(full_spans, stub_spans, strict=True):
+        assert _span_model_event_uuids(stub_span) == _span_model_event_uuids(full_span)
+    assert [s.id for s in _collect_utility(stub_tree.root)] == [
+        s.id for s in _collect_utility(full_tree.root)
+    ]

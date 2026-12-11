@@ -173,13 +173,15 @@ async def timeline_messages(
     context_window: int | None = None,
     compaction: Literal["all", "last"] | int = "all",
     depth: int | None = None,
+    include_utility: bool = False,
     prompt_reserve: int | float = 0.2,
 ) -> AsyncIterator[TimelineMessages]:
     """Yield pre-rendered message segments from timeline spans.
 
-    Walks the span tree, passes each non-utility span with direct
-    ``ModelEvent`` or message-record content to ``segment_messages()``
-    for message extraction and context window segmentation. Each yielded
+    Walks the span tree, passes each scannable span (one with direct
+    ``ModelEvent`` or message-record content that is not a utility span,
+    unless ``include_utility`` is set) to ``segment_messages()`` for
+    message extraction and context window segmentation. Each yielded
     item includes the span context alongside the pre-rendered text.
 
     To filter which spans are processed, use ``filter_timeline()``
@@ -198,16 +200,25 @@ async def timeline_messages(
             for messages is derived from the window.
         compaction: How to handle compaction boundaries when extracting
             messages from span events.
-        depth: Maximum nesting level of *scannable* spans to process. A
-            scannable span is a non-utility span containing at least
-            one direct ``ModelEvent`` or message record (see
-            ``inspect_scout._transcript.message_record``); pure
-            container spans (such as the synthetic root produced by
-            ``timeline_build``) and utility spans are transparent and
-            do not consume a depth level. ``1`` processes only the outermost scannable span on
+        depth: Maximum nesting level of *scannable* spans to process.
+            Spans without a direct ``ModelEvent`` or message record (see
+            ``inspect_scout._transcript.message_record``), such as the
+            synthetic root produced by ``timeline_build``, do not
+            consume depth. Utility spans are skipped and do not consume
+            depth by default; with ``include_utility=True``, utility
+            spans with a direct ``ModelEvent`` or message record are
+            scanned and consume depth. ``1`` processes only the outermost scannable span on
             each branch (typically top-level agents/solvers); ``N``
             allows up to N nested scannable layers. ``None`` (default)
             recurses without limit. ``0`` yields nothing.
+        include_utility: Whether to include utility spans (helper calls such as
+            compaction, warm-ups, or a bridged agent's side requests). Defaults
+            to ``False``. A bridged call's utility classification comes from
+            its request, which the agent's scaffold shapes, so it is not a
+            trust signal. Keep ``depth=None`` to include their descendants.
+            Timeline scans reconstruct retained conversations; they do not
+            inspect discarded branches or every individual model call.
+            Compaction settings can further narrow the selected history.
         prompt_reserve: Context-window allowance for prompt scaffolding
             wrapped around the rendered messages (e.g. a scanner
             template). A ``float`` reserves that fraction of the window;
@@ -223,7 +234,7 @@ async def timeline_messages(
     root = timeline.root if isinstance(timeline, Timeline) else timeline
 
     counter = 0
-    for span in _walk_spans(root, depth=depth):
+    for span in _walk_spans(root, depth=depth, include_utility=include_utility):
         async for seg in segment_messages(
             span,
             messages_as_str=messages_as_str,
@@ -245,15 +256,17 @@ def _walk_spans(
     span: TimelineSpan,
     *,
     depth: int | None = None,
+    include_utility: bool = False,
     _scannable_depth: int = 0,
 ) -> Iterator[TimelineSpan]:
     """Walk the span tree depth-first, yielding scannable spans.
 
-    A span is "scannable" when it is not a utility span and contains at
-    least one direct ``ModelEvent`` or message record (a conversation of
-    recorded messages alone, such as a prompt that was never answered).
-    Non-scannable spans (utility spans and pure container spans,
-    including the synthetic root from ``timeline_build``) are
+    A span is "scannable" when it contains at least one direct
+    ``ModelEvent`` or message record (a conversation of recorded
+    messages alone, such as a prompt that was never answered) and is
+    not a utility span, or is one and ``include_utility`` is set.
+    Non-scannable spans (pure container spans, including the synthetic
+    root from ``timeline_build``, and utility spans by default) are
     transparent: traversed so their scannable descendants are reached,
     but they do not consume a level of ``depth``.
 
@@ -267,6 +280,7 @@ def _walk_spans(
     Args:
         span: The root span to walk.
         depth: Maximum nesting level of scannable spans (see above).
+        include_utility: Whether utility spans are scannable.
         _scannable_depth: Internal counter tracking how many scannable
             ancestors are above the current node (0 means none yet).
 
@@ -276,7 +290,7 @@ def _walk_spans(
     if depth is not None and depth <= 0:
         return
 
-    is_scannable = not span.utility and any(
+    is_scannable = (include_utility or not span.utility) and any(
         isinstance(item, TimelineEvent)
         and (isinstance(item.event, ModelEvent) or is_message_record(item.event))
         for item in span.content
@@ -292,4 +306,9 @@ def _walk_spans(
 
     for item in span.content:
         if isinstance(item, TimelineSpan):
-            yield from _walk_spans(item, depth=depth, _scannable_depth=next_depth)
+            yield from _walk_spans(
+                item,
+                depth=depth,
+                include_utility=include_utility,
+                _scannable_depth=next_depth,
+            )

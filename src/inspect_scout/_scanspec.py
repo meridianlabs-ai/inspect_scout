@@ -2,6 +2,7 @@ from datetime import datetime
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Type
 
+from inspect_ai.model._generate_config import GenerateConfigForLog
 from inspect_ai.model._model_config import ModelConfig
 from pydantic import (
     BaseModel,
@@ -63,7 +64,10 @@ class ScanOptions(BaseModel):
     """Options used for scan."""
 
     max_transcripts: int = Field(default=DEFAULT_MAX_TRANSCRIPTS)
-    """Maximum number of concurrent transcripts (defaults to 25)."""
+    """Sets the number of scan workers: `max_transcripts` x scanners (defaults to 25).
+
+    A worker scans one whole transcript or one loader item.
+    """
 
     max_processes: int | None = Field(default=None)
     """Number of worker processes. Defaults to 4."""
@@ -183,6 +187,9 @@ class ScanSpec(BaseModel):
 
     model: ModelConfig | None = Field(default=None)
     """Model used for eval."""
+
+    generate_config: GenerateConfigForLog | None = Field(default=None)
+    """Effective scan-level generate config for model calls (serialized with credentials redacted)."""
 
     model_roles: dict[str, ModelConfig | list[ModelConfig]] | None = Field(default=None)
     """Model roles."""

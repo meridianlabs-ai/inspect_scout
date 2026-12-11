@@ -3,6 +3,7 @@ import re
 import unicodedata
 
 import pytest
+from inspect_ai.model import GenerateConfig, ModelConfig
 from inspect_scout._display.rich import (
     TextProgressRich,
     scan_panel,
@@ -191,3 +192,47 @@ def test_text_progress_cleans_caption_and_filename(
         task = progress._progress.tasks[0]
         _assert_safe(task.description)
         _assert_safe(task.fields["text"])
+
+
+@pytest.mark.parametrize(
+    ("model_config", "generate_config", "expected_fields", "unexpected_fields"),
+    [
+        (
+            GenerateConfig(temperature=0.5, max_connections=7),
+            GenerateConfig(max_connections=2),
+            ["max_connections: 2", "temperature: 0.5"],
+            ["max_connections: 7"],
+        ),
+        (None, GenerateConfig(max_connections=2), ["max_connections: 2"], []),
+        (GenerateConfig(max_connections=7), None, ["max_connections: 7"], []),
+        (
+            GenerateConfig(max_connections=7),
+            GenerateConfig(batch=True, max_connections=2),
+            ["batch: True"],
+            ["max_connections: 2", "max_connections: 7"],
+        ),
+    ],
+    ids=["scan-over-model", "no-model", "legacy", "scan-batch"],
+)
+def test_scan_config_str_uses_effective_generate_config(
+    model_config: GenerateConfig | None,
+    generate_config: GenerateConfig | None,
+    expected_fields: list[str],
+    unexpected_fields: list[str],
+) -> None:
+    spec = ScanSpec(
+        scan_name="test",
+        scanners={},
+        model=(
+            ModelConfig(model="mockllm/model", config=model_config)
+            if model_config is not None
+            else None
+        ),
+        generate_config=generate_config,
+    )
+
+    text = scan_config_str(spec)
+    for field in expected_fields:
+        assert field in text
+    for field in unexpected_fields:
+        assert field not in text

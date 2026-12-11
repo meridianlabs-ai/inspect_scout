@@ -354,6 +354,7 @@ async for segment in transcript_messages(
 | `compaction` | How to handle compaction boundaries: `"all"` (default) merges across boundaries; `"last"` uses only the final segment. |
 | `depth` | Maximum depth of the span tree to process (timelines only). `None` recurses without limit. |
 | `include_scorers` | Whether to include scorer events in extraction (default `False`). |
+| `include_utility` | Whether to scan utility spans (timelines only, default `False`). |
 
 : {tbl-colwidths=\[25,75\]}
 
@@ -427,13 +428,15 @@ Because context-window segmentation can produce multiple results from a single s
 | Reducer | Behaviour |
 |-------------|----------------|
 | `ResultReducer.any` | Boolean OR---`True` if any result is `True`. |
-| `ResultReducer.mean` | Arithmetic mean of numeric values. |
-| `ResultReducer.median` | Median of numeric values. |
-| `ResultReducer.mode` | Mode (most common) of numeric values. |
-| `ResultReducer.max` | Maximum of numeric values. |
-| `ResultReducer.min` | Minimum of numeric values. |
+| `ResultReducer.all` | Boolean AND---`True` if every result with a boolean value is `True` (`False` if there are none). |
+| `ResultReducer.mean` | Arithmetic mean of numeric values (no value if there are none). |
+| `ResultReducer.median` | Median of numeric values (no value if there are none). |
+| `ResultReducer.mode` | Most common value, of any type. Results with no value do not count; ties go to the first. |
+| `ResultReducer.max` | Maximum of numeric values (no value if there are none). |
+| `ResultReducer.min` | Minimum of numeric values (no value if there are none). |
 | `ResultReducer.union` | Union of list values, deduplicated, preserving order. |
-| `ResultReducer.majority` | Most common value, with last-result tiebreaker. |
+| `ResultReducer.intersection` | Items present in every list value, in the order of the first. |
+| `ResultReducer.majority` | The value held by more than half of all results (those with no value count in the total), otherwise no value. |
 | `ResultReducer.last` | Returns the last result with merged auxiliary fields. |
 
 All reducers are async functions with signature `(list[Result]) -> Result`.

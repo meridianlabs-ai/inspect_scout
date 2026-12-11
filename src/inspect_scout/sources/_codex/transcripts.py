@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from inspect_ai.event import Event
-from inspect_ai.model import ChatMessage
 
 if TYPE_CHECKING:
     from inspect_scout import Transcript
@@ -35,7 +34,7 @@ from inspect_swe._codex_cli._events import (
     sum_model_tokens,
 )
 
-from .._util import apply_stable_message_ids, get_source_uri, total_active_time
+from .._util import get_source_uri, total_active_time
 from .client import (
     CODEX_SOURCE_TYPE,
     RolloutFinder,
@@ -204,7 +203,7 @@ async def _create_transcript(
     from inspect_ai.event import timeline_build
 
     from inspect_scout import Transcript
-    from inspect_scout._transcript.messages import span_messages
+    from inspect_scout._transcript.messages import span_conversation
 
     thread_id = meta.thread_id or rollout_thread_id(rollout_file)
     if thread_id is None:
@@ -224,13 +223,12 @@ async def _create_transcript(
     # explicit span_id by the rollout processor and remain excluded here.
     timeline = timeline_build(scout_events)
     root_events = [event for event in scout_events if event.span_id is None]
-    messages: list[ChatMessage] = span_messages(root_events, compaction="all")
+    conversation = span_conversation(root_events, compaction="all")
+    messages = conversation.messages
 
     # Skip transcripts with no messages (e.g. context-only threads)
     if not messages:
         return None
-
-    apply_stable_message_ids(scout_events, messages)
 
     model_name = first_model(events)
     total_tokens = sum_model_tokens(scout_events)
@@ -258,6 +256,7 @@ async def _create_transcript(
         error=None,
         limit=None,
         messages=messages,
+        messages_from=[e.uuid for e in conversation.model_events if e.uuid] or None,
         events=scout_events,
         metadata=_extract_metadata(meta),
     )

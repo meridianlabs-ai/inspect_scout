@@ -16,6 +16,12 @@ from inspect_ai.event import (
     ToolEvent,
 )
 
+from tests.sources.message_id_checks import (
+    assert_message_ids_consistent,
+    conversation,
+    ids,
+)
+
 if TYPE_CHECKING:
     from inspect_scout import Transcript
 
@@ -556,15 +562,34 @@ async def test_codex_home_discovery_and_thread_names(
 
 
 @pytest.mark.asyncio
+async def test_message_ids_and_messages_from_agree_with_events(
+    fixtures_dir: Path,
+) -> None:
+    transcripts = await _import_all(fixtures_dir)
+    assert transcripts
+    for transcript in transcripts:
+        assert_message_ids_consistent(transcript)
+
+
+@pytest.mark.asyncio
 async def test_reimport_produces_identical_ids(fixtures_dir: Path) -> None:
-    # transcript ids are deterministic (thread id), so re-imports dedup in the DB
+    # A re-import replaces a transcript by its id, so its messages and model
+    # events have to keep the ids that `messages_from` and scan results name.
     first = await _import_all(fixtures_dir)
     second = await _import_all(fixtures_dir)
-    assert {t.transcript_id for t in first} == {t.transcript_id for t in second}
+    assert _all_ids(first) == _all_ids(second)
 
-    # identical message content shares an id within a transcript
-    t1 = next(t for t in first if t.transcript_id == TID3)
-    model_events = [e for e in t1.events if isinstance(e, ModelEvent)]
-    first_input_id = model_events[0].input[0].id
-    matching = [m for m in t1.messages if m.id == first_input_id]
-    assert len(matching) == 1 and matching[0].text == "first question"
+
+def _all_ids(transcripts: list["Transcript"]) -> dict[str, Any]:
+    return {
+        t.transcript_id: (
+            t.messages_from,
+            ids(t.messages),
+            [
+                (e.uuid, ids(conversation(e)))
+                for e in t.events
+                if isinstance(e, ModelEvent)
+            ],
+        )
+        for t in transcripts
+    }

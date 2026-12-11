@@ -1,14 +1,13 @@
 """Shared helpers for filesystem-based transcript sources."""
 
 import json
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from logging import getLogger
 from pathlib import Path
 from typing import Any, TextIO
 
-from inspect_ai.event import Event, ModelEvent, TimelineSpan
-from inspect_ai.model import ChatMessage, stable_message_ids
+from inspect_ai.event import TimelineSpan
 
 logger = getLogger(__name__)
 
@@ -83,22 +82,6 @@ def get_source_uri(session_file: Path, fragment_id: str | None = None) -> str:
     if fragment_id:
         uri += f"#{fragment_id}"
     return uri
-
-
-def apply_stable_message_ids(
-    events: Sequence[Event], messages: list[ChatMessage]
-) -> None:
-    """Apply stable message IDs to model events and transcript messages.
-
-    Args:
-        events: Transcript events; ModelEvents get stable input/output ids.
-        messages: Transcript messages; assigned ids consistent with events.
-    """
-    apply_ids = stable_message_ids()
-    for event in events:
-        if isinstance(event, ModelEvent):
-            apply_ids(event)
-    apply_ids(messages)
 
 
 def total_active_time(root: TimelineSpan) -> float:

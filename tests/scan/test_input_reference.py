@@ -8,7 +8,7 @@ import sys
 import tempfile
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 
 import duckdb
 import pandas as pd
@@ -41,7 +41,10 @@ def _streaming_scanner() -> Scanner[Transcript]:
 
 
 @pytest.mark.asyncio
-async def test_record_failure_degrades_to_reference() -> None:
+@pytest.mark.parametrize("record_input", ["copy", "reference"])
+async def test_record_failure_degrades_to_reference(
+    record_input: Literal["copy", "reference"],
+) -> None:
     info = TranscriptInfo(transcript_id="t1", source_uri="file:///log.eval")
 
     async def failing_load() -> Transcript:
@@ -53,7 +56,9 @@ async def test_record_failure_degrades_to_reference() -> None:
     )
     reports = [
         await item.scan()
-        async for item in _scan_one(job, validation=None, fail_on_error=False)
+        async for item in _scan_one(
+            job, validation=None, fail_on_error=False, record_input=record_input
+        )
     ]
     assert len(reports) == 1
     report = reports[0]
@@ -66,9 +71,11 @@ async def test_record_failure_degrades_to_reference() -> None:
         report_input.content_json
         == TranscriptContent(messages="all", events="all", timeline=None).to_json()
     )
-    # The scan's value is kept; the read failure is surfaced as the row error.
+    # The scan's value is kept. Copy mode reads the transcript back for the
+    # record and surfaces the failure as the row error; reference mode never
+    # reads it.
     assert report.result is not None
-    assert report.error is not None
+    assert (report.error is not None) == (record_input == "copy")
 
 
 def _mock_yes_responses(n: int) -> list[ModelOutput]:
@@ -344,6 +351,73 @@ def test_reference_mode_records_custom_loader_output_inline() -> None:
         assert len(json.loads(input_cell)["messages"]) == 1
 
 
+def test_loader_error_row_refers_to_the_transcript_the_loader_was_given(
+    tmp_path: Path,
+) -> None:
+    """A loader is given the scan's shared read, so its error row resolves to it.
+
+    Here another scanner adds events to the read; the loader declared none.
+    """
+    from inspect_scout import resolve_input_reference
+
+    given: list[Transcript] = []
+
+    @loader(name="raising_loader", messages="all")
+    def raising_loader() -> Loader[Transcript]:
+        async def load(transcript: Transcript) -> AsyncIterator[Transcript]:
+            given.append(transcript)
+            raise RuntimeError("boom")
+            yield transcript  # pragma: no cover - makes this an async generator
+
+        return load
+
+    @scanner(name="raises", loader=raising_loader())
+    def raises() -> Scanner[Transcript]:
+        async def scan_fn(t: Transcript) -> Result:
+            return Result(value=1)
+
+        return scan_fn
+
+    @scanner(name="events", events="all")
+    def events() -> Scanner[Transcript]:
+        async def scan_fn(t: Transcript) -> Result:
+            return Result(value=1)
+
+        return scan_fn
+
+    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    status = scan(
+        scanners=[raises(), events()],
+        transcripts=transcripts_from(logs_dir),
+        scans=str(tmp_path),
+        limit=1,
+        max_processes=1,
+        record_input="reference",
+        display="none",
+    )
+    assert status.location is not None
+
+    columns = (
+        "input_storage",
+        "input_content",
+        "transcript_source_uri",
+        "transcript_id",
+    )
+    (values,) = (
+        duckdb.connect()
+        .execute(
+            f"SELECT {', '.join(columns)} FROM read_parquet(?)",
+            [(Path(status.location) / "raises.parquet").as_posix()],
+        )
+        .fetchall()
+    )
+    resolved = resolve_input_reference(dict(zip(columns, values, strict=True)))
+    (loader_input,) = given
+    assert loader_input.events
+    assert len(resolved.events) == len(loader_input.events)
+    assert len(resolved.messages) == len(loader_input.messages)
+
+
 def test_content_filters_round_trip_through_json() -> None:
     content = TranscriptContent(
         messages="all", events=["model"], timeline=True, metadata=False
@@ -545,6 +619,14 @@ async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
         ("", True),
         ("[1]", True),  # JSON, but not an object of filters
         ("null", True),
+        # An object with a value that is not a filter: any `metadata` but
+        # false reads the full metadata, and a string matches by substring.
+        ('{"messages": ["user"], "metadata": "false"}', True),
+        ('{"messages": "assistant user", "metadata": false}', True),
+        ('{"events": "all", "timeline": false}', True),
+        ('{"timeline": [["model"]]}', True),
+        # Nested past what the JSON decoder recurses into
+        pytest.param("[" * 100_000 + "]" * 100_000, True, id="nested-too-deep"),
     ],
 )
 async def test_resolve_reads_only_null_input_content_as_full_content(
@@ -571,6 +653,32 @@ async def test_resolve_reads_only_null_input_content_as_full_content(
     else:
         resolved = await resolve_input_reference_async(row)
         assert resolved.messages and resolved.events
+
+
+@pytest.mark.parametrize("null", [pd.NA, float("nan")])
+@pytest.mark.parametrize(
+    ("column", "message"),
+    [
+        ("input_storage", "not a reference"),
+        ("transcript_source_uri", "no transcript_source_uri"),
+        ("transcript_id", "no transcript_id"),
+    ],
+)
+def test_resolve_reads_a_null_cell_of_a_dataframe_row_as_missing(
+    column: str, message: str, null: Any
+) -> None:
+    """A DataFrame row holds NA or NaN for NULL; it is reported as None is."""
+    from inspect_scout import resolve_input_reference
+
+    row = {
+        "input_storage": "reference",
+        "transcript_source_uri": "file:///log.eval",
+        "transcript_id": "t1",
+        "input_content": None,
+        column: null,
+    }
+    with pytest.raises(ValueError, match=message):
+        resolve_input_reference(row)
 
 
 def test_resolve_reads_null_input_content_with_stored_timelines(

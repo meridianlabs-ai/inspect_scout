@@ -136,15 +136,37 @@ class TranscriptContent:
 
     @classmethod
     def from_json(cls, s: str) -> "TranscriptContent":
-        d = json.loads(s)
+        try:
+            d = json.loads(s)
+        except RecursionError as ex:
+            raise ValueError("input_content is nested too deeply to decode") from ex
         if not isinstance(d, dict):
             raise ValueError(f"input_content is not a JSON object (got {s[:80]!r})")
-        return cls(
-            messages=d.get("messages"),
-            events=d.get("events"),
-            timeline=d.get("timeline"),
-            metadata=d.get("metadata"),
-        )
+        filters = {
+            name: d.get(name) for name in ("messages", "events", "timeline", "metadata")
+        }
+        # A value `to_json` does not write could read as a broader filter:
+        # any `metadata` but false reads the full metadata.
+        for name, value in filters.items():
+            if name == "metadata":
+                valid = isinstance(value, bool)
+            else:
+                valid = (
+                    value == "all"
+                    or (
+                        isinstance(value, list)
+                        and all(isinstance(item, str) for item in value)
+                    )
+                    or (name == "timeline" and value is True)
+                )
+            if value is not None and not valid:
+                # The text, not the value: repr() of a deeply nested value
+                # can exceed the recursion limit where decoding did not.
+                raise ValueError(
+                    f"input_content is not a set of content filters "
+                    f"({name!r} is not one; got {s[:80]!r})"
+                )
+        return cls(**filters)
 
 
 class BytesContextManager:

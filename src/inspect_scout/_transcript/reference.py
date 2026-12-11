@@ -322,7 +322,7 @@ class _CappedReads:
         self, filename: str, start: int, end: int, **kwargs: Any
     ) -> bytes:
         if end - start > CENTRAL_DIRECTORY_MAX_BYTES:
-            raise _index_too_large()
+            raise _lookup_too_large("zip directory")
         return await self._fs.read_file_bytes_fully(filename, start, end, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
@@ -346,7 +346,12 @@ async def _find_summary(
     # same sample (a re-run of a requeued sample).
     # Keyed as the member name is, so ids 1 and "1" are one sample.
     latest: dict[tuple[str, Any], dict[str, Any]] = {}
-    data = await _read_member(zip_reader, index, SUMMARIES_MAX_BYTES, _index_too_large)
+    data = await _read_member(
+        zip_reader,
+        index,
+        SUMMARIES_MAX_BYTES,
+        lambda: _lookup_too_large("sample index"),
+    )
     for summary in _json_list(data):
         latest[(str(summary.get("id")), summary.get("epoch"))] = summary
     summaries = list(latest.values())
@@ -375,7 +380,9 @@ async def _eval_id(zip_reader: AsyncZipReader, cd: CentralDirectory) -> str:
     if entry is None:
         raise _not_found()
     header = json.loads(
-        await _read_member(zip_reader, entry, SUMMARIES_MAX_BYTES, _index_too_large)
+        await _read_member(
+            zip_reader, entry, SUMMARIES_MAX_BYTES, lambda: _lookup_too_large("header")
+        )
     )
     # Validated as inspect reads a log, which derives a stable eval_id when
     # it is missing or empty.
@@ -445,10 +452,9 @@ def _decompressed(data: bytes, method: int) -> Iterator[bytes]:
         raise NotImplementedError(f"Unsupported zip compression method: {method}")
 
 
-def _index_too_large() -> InputReferenceUnavailable:
+def _lookup_too_large(what: str) -> InputReferenceUnavailable:
     return InputReferenceUnavailable(
-        "too_large",
-        "This log's sample index is too large to look up referenced inputs.",
+        "too_large", f"This log's {what} is too large to look up referenced inputs."
     )
 
 

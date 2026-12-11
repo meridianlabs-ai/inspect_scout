@@ -466,6 +466,30 @@ async def test_oversized_central_directory_is_too_large(
     with pytest.raises(InputReferenceUnavailable) as ex:
         await read_referenced_transcript(str(log_copy), _ref())
     assert ex.value.reason == "too_large"
+    assert ex.value.message == (
+        "This log's zip directory is too large to look up referenced inputs."
+    )
+
+
+@pytest.mark.asyncio
+async def test_oversized_header_is_too_large(
+    monkeypatch: pytest.MonkeyPatch, log_copy: Path
+) -> None:
+    # A sample without a uuid is identified through the eval's id, read from
+    # the header. Without a sample index the header is the only bounded read.
+    def edit(members: dict[str, bytes]) -> None:
+        _edit_json(members, SAMPLE_MEMBER, lambda sample: sample.update(uuid=None))
+        del members["summaries.json"]
+
+    _build_log(log_copy, edit)
+    monkeypatch.setattr(reference, "SUMMARIES_MAX_BYTES", 100)
+
+    with pytest.raises(InputReferenceUnavailable) as ex:
+        await read_referenced_transcript(str(log_copy), _ref())
+    assert ex.value.reason == "too_large"
+    assert ex.value.message == (
+        "This log's header is too large to look up referenced inputs."
+    )
 
 
 @pytest.mark.asyncio

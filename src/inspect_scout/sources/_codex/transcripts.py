@@ -17,7 +17,7 @@ from datetime import datetime
 from logging import getLogger
 from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator, Iterator
 
 from inspect_ai.event import Event, SpanBeginEvent
 
@@ -67,14 +67,17 @@ async def codex(
     Each Codex thread is one rollout file and becomes one Scout transcript.
     Sub-agent threads spawned via spawn_agent are nested inside their
     parent's transcript (and excluded from top-level import). So is a
-    review thread, where its parent's rollout names it. A review of a
-    thread written by older codex is imported as a standalone transcript.
-    Internal threads (compaction, memory consolidation) are skipped.
+    review thread, where its parent is part of the import and its rollout
+    names the review thread. Any other review thread (its parent is not
+    being imported, or was written by older codex) is imported as a
+    standalone transcript. Internal threads (compaction, memory
+    consolidation) are skipped.
 
     Forked threads are imported as separate transcripts, with
     ``forked_from_id`` recorded in metadata. Threads that inherit a parent
     history prefix by reference (paginated ``history_base``) have that
-    prefix resolved from the parent rollout so the transcript is complete.
+    prefix resolved from the parent rollout, and from the parent's own
+    parent for a fork of a fork, so the transcript is complete.
 
     Args:
         path: Path to a Codex sessions directory or specific rollout file.
@@ -97,13 +100,17 @@ async def codex(
         logger.info("No Codex rollout files found")
         return
 
-    # Thread names live in session_index.jsonl next to the sessions tree being
-    # imported; only fall back to $CODEX_HOME when scanning it by default.
-    if path is None:
-        thread_names = load_thread_names()
-    else:
-        home = codex_home_for(rollout_files[0])
-        thread_names = load_thread_names(home) if home else {}
+    # Thread names live in session_index.jsonl next to the sessions tree a
+    # rollout is in; only fall back to $CODEX_HOME when scanning it by default.
+    default_names = load_thread_names() if path is None else None
+    names_by_home: dict[Path, dict[str, str]] = {}
+    # Thread id → rollout, for a review thread to find its parent among the
+    # rollouts being imported
+    importing = {
+        thread_id: rollout_file
+        for rollout_file in rollout_files
+        if (thread_id := rollout_thread_id(rollout_file)) is not None
+    }
     count = 0
 
     # One finder per set of related roots, shared across rollouts so each tree
@@ -128,11 +135,16 @@ async def codex(
             )
             continue
 
-        roots = tuple(related_rollout_roots(rollout_file, imported_path))
-        finder = finders.setdefault(roots, RolloutFinder(list(roots)))
-        if not _imports_standalone(meta, rollout_file, finder):
+        if not _imports_standalone(meta, rollout_file, importing):
             continue
 
+        roots = tuple(related_rollout_roots(rollout_file, imported_path))
+        finder = finders.setdefault(roots, RolloutFinder(list(roots)))
+        thread_names = (
+            _thread_names(rollout_file, names_by_home)
+            if default_names is None
+            else default_names
+        )
         transcript = await _process_rollout_file(
             rollout_file, meta, thread_names, finder
         )
@@ -141,28 +153,46 @@ async def codex(
             count += 1
 
 
+def _thread_names(
+    rollout_file: Path, names_by_home: dict[Path, dict[str, str]]
+) -> dict[str, str]:
+    """Thread names from the session index of the rollout's codex home."""
+    home = codex_home_for(rollout_file)
+    if home is None:
+        return {}
+    if home not in names_by_home:
+        names_by_home[home] = load_thread_names(home)
+    return names_by_home[home]
+
+
 def _imports_standalone(
-    meta: SessionMetaEvent, rollout_file: Path, finder: RolloutFinder
+    meta: SessionMetaEvent, rollout_file: Path, importing: dict[str, Path]
 ) -> bool:
     """Whether a rollout becomes a transcript of its own.
 
     Internal threads are dropped. A spawned sub-agent is nested inside its
     parent's transcript, and so is a review thread that its parent's
-    rollout names. Any other review thread imports standalone.
+    transcript holds. Any other review thread imports standalone.
     """
     kind = meta.thread_kind()
-    nested = kind == "spawned" or (kind == "review" and _held_by_parent(meta, finder))
+    nested = kind == "spawned" or (
+        kind == "review" and _held_by_parent(meta, importing)
+    )
     if nested or kind == "internal":
         logger.debug(f"Skipping {kind} rollout: {rollout_file}")
         return False
     return True
 
 
-def _held_by_parent(meta: SessionMetaEvent, finder: RolloutFinder) -> bool:
-    """Whether a review thread's parent rollout is on disk and names it."""
+def _held_by_parent(meta: SessionMetaEvent, importing: dict[str, Path]) -> bool:
+    """Whether this import nests a review thread in its parent's transcript.
+
+    The parent has to be one of the rollouts being imported, and its
+    rollout has to name the review thread.
+    """
     if meta.thread_id is None or meta.parent_thread_id is None:
         return False
-    parent_file = finder.find(meta.parent_thread_id)
+    parent_file = importing.get(meta.parent_thread_id)
     if parent_file is None:
         return False
     parent_events = parse_rollout_events(read_rollout_lines(parent_file))
@@ -182,13 +212,7 @@ async def _process_rollout_file(
 
     # Resolve a referenced parent-history prefix (paginated forks) so the
     # transcript is complete. Copied forks inline the prefix and need nothing.
-    if meta.history_base is not None:
-        prefix = _resolve_history_base(
-            meta.history_base.thread_id,
-            meta.history_base.end_ordinal_exclusive,
-            finder,
-        )
-        raw_lines = prefix + raw_lines
+    raw_lines = _inherited_lines(meta, finder, frozenset()) + raw_lines
 
     events = parse_rollout_events(raw_lines)
     if not events:
@@ -197,17 +221,31 @@ async def _process_rollout_file(
     return await _create_transcript(events, rollout_file, meta, thread_names, finder)
 
 
-def _resolve_history_base(
-    parent_thread_id: str,
-    end_ordinal_exclusive: int,
-    finder: RolloutFinder,
+def _inherited_lines(
+    meta: SessionMetaEvent, finder: RolloutFinder, seen: frozenset[str]
 ) -> list[dict[str, Any]]:
-    """Load the inherited prefix of a parent rollout."""
-    parent_file = finder.find(parent_thread_id)
-    if parent_file is None:
-        logger.warning(f"Parent rollout for history_base not found: {parent_thread_id}")
+    """The lines a thread inherits by reference (``history_base``), oldest first.
+
+    A fork of a fork refers to its parent, which refers to its own parent,
+    so this follows the chain. ``seen`` holds the threads already followed.
+    """
+    base = meta.history_base
+    if base is None:
         return []
-    return history_prefix(iter_rollout_lines(parent_file), end_ordinal_exclusive)
+    parent_file = None if base.thread_id in seen else finder.find(base.thread_id)
+    if parent_file is None:
+        logger.warning(f"Parent rollout for history_base not found: {base.thread_id}")
+        return []
+    first_line = peek_first_line(parent_file)
+    parent_meta = parse_session_meta(first_line) if first_line is not None else None
+    inherited = (
+        _inherited_lines(parent_meta, finder, seen | {base.thread_id})
+        if parent_meta is not None
+        else []
+    )
+    return inherited + history_prefix(
+        iter_rollout_lines(parent_file), base.end_ordinal_exclusive
+    )
 
 
 async def _create_transcript(
@@ -245,9 +283,10 @@ async def _create_transcript(
     if not conversation.messages:
         # `codex exec review` starts a thread that makes no model call of
         # its own: the review it hosts is the conversation.
-        conversation = span_conversation(
-            _first_agent_events(scout_events), compaction="all"
-        )
+        for agent_events in _top_level_agent_events(scout_events):
+            conversation = span_conversation(agent_events, compaction="all")
+            if conversation.messages:
+                break
     messages = conversation.messages
 
     # Skip transcripts with no messages (e.g. context-only threads)
@@ -289,21 +328,15 @@ async def _create_transcript(
     )
 
 
-def _first_agent_events(events: list[Event]) -> list[Event]:
-    """The events directly inside the first top-level agent span."""
-    agent = next(
-        (
-            event
-            for event in events
-            if isinstance(event, SpanBeginEvent)
-            and event.type == "agent"
-            and event.parent_id is None
-        ),
-        None,
-    )
-    if agent is None:
-        return []
-    return [event for event in events if event.span_id == agent.id]
+def _top_level_agent_events(events: list[Event]) -> Iterator[list[Event]]:
+    """The events directly inside each top-level agent span, in order."""
+    for agent in events:
+        if (
+            isinstance(agent, SpanBeginEvent)
+            and agent.type == "agent"
+            and agent.parent_id is None
+        ):
+            yield [event for event in events if event.span_id == agent.id]
 
 
 def _extract_metadata(meta: SessionMetaEvent) -> dict[str, Any]:

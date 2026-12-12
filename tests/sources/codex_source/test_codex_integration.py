@@ -455,11 +455,58 @@ async def test_review_run_is_one_transcript_holding_the_review(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_review_thread_without_its_parent_imports_standalone(
+async def test_review_thread_imports_standalone_when_its_parent_is_not_imported(
     tmp_path: Path,
 ) -> None:
-    transcripts = await _import_all(_copy_fixtures(tmp_path, [TID10C]))
+    # The parent's rollout is on disk and names the review, but this import
+    # does not cover it, so no transcript would hold the review.
+    sessions = tmp_path / "codex-home" / "sessions"
+    _copy_fixtures(sessions / "2026" / "08" / "01", [TID10])
+    review_day = _copy_fixtures(sessions / "2026" / "08" / "02", [TID10C])
+
+    transcripts = await _import_all(review_day)
     assert [t.transcript_id for t in transcripts] == [TID10C]
+
+    transcripts = await _import_all(sessions)
+    assert [t.transcript_id for t in transcripts] == [TID10]
+
+
+@pytest.mark.asyncio
+async def test_review_host_takes_the_first_review_that_has_a_conversation(
+    tmp_path: Path,
+) -> None:
+    # A thread that hosted two reviews. The first reviewing thread's rollout
+    # is gone.
+    session_dir = _copy_fixtures(tmp_path, [TID10, TID10C])
+    host = session_dir / _fixture_file(TID10)
+    meta, *rest = host.read_text().splitlines()
+    lost_review = [
+        json.dumps(
+            {
+                "timestamp": "2026-08-01T10:09:00.000Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "thread_id": thread_id,
+                    "item": {"type": item_type, "id": item_id},
+                },
+            }
+        )
+        for item_type, item_id, thread_id in [
+            ("EnteredReviewMode", "item-a", TID10),
+            ("UserMessage", "item-b", "0199aaaa-0000-7000-8000-00000000dead"),
+            ("ExitedReviewMode", "item-c", TID10),
+        ]
+    ]
+    host.write_text("\n".join([meta, *lost_review, *rest]) + "\n")
+
+    (t,) = await _import_all(session_dir)
+    assert t.transcript_id == TID10
+    agent_spans = [
+        e for e in t.events if isinstance(e, SpanBeginEvent) and e.type == "agent"
+    ]
+    assert len(agent_spans) == 2
+    assert t.messages[-1].text == "The patch is correct. No findings."
 
 
 @pytest.mark.asyncio
@@ -567,6 +614,96 @@ async def test_referenced_fork_resolves_history_base(tmp_path: Path) -> None:
     assert "parent q2" in parent_texts
 
 
+def _write_fork(
+    session_dir: Path,
+    thread_id: str,
+    base_thread_id: str,
+    first_ordinal: int,
+    turns: list[tuple[str, str]],
+) -> None:
+    """Write a fork that refers to its parent's history, as codex does.
+
+    Its own ordinals continue from where the inherited history ends.
+    """
+    payloads: list[tuple[str, dict[str, Any]]] = [
+        (
+            "session_meta",
+            {
+                "id": thread_id,
+                "cwd": "/home/user/testproj",
+                "forked_from_id": base_thread_id,
+                "history_mode": "paginated",
+                "history_base": {
+                    "thread_id": base_thread_id,
+                    "end_ordinal_exclusive": first_ordinal,
+                },
+            },
+        ),
+        ("turn_context", {"model": "gpt-5.1-codex"}),
+    ]
+    for question, answer in turns:
+        for role, content_type, text in [
+            ("user", "input_text", question),
+            ("assistant", "output_text", answer),
+        ]:
+            payloads.append(
+                (
+                    "response_item",
+                    {
+                        "type": "message",
+                        "role": role,
+                        "content": [{"type": content_type, "text": text}],
+                    },
+                )
+            )
+    lines = [
+        json.dumps(
+            {
+                "timestamp": f"2026-08-01T10:20:{index:02d}Z",
+                "type": line_type,
+                "payload": payload,
+                "ordinal": first_ordinal + index,
+            }
+        )
+        for index, (line_type, payload) in enumerate(payloads)
+    ]
+    rollout = session_dir / f"rollout-2026-08-01T10-20-00-{thread_id}.jsonl"
+    rollout.write_text("\n".join(lines) + "\n")
+
+
+@pytest.mark.asyncio
+async def test_fork_of_a_fork_inherits_both_ancestors_history(tmp_path: Path) -> None:
+    session_dir = _copy_fixtures(tmp_path, [TID8])
+    fork = "0199aaaa-0000-7000-8000-000000000208"
+    fork_of_fork = "0199aaaa-0000-7000-8000-000000000308"
+    # TID8 has ordinals 0 to 5. The fork takes the first four lines and adds
+    # ordinals 4 to 9. Its own fork takes everything before ordinal 8.
+    _write_fork(
+        session_dir,
+        fork,
+        TID8,
+        first_ordinal=4,
+        turns=[("fork q1", "fork a1"), ("fork q2", "fork a2")],
+    )
+    _write_fork(
+        session_dir,
+        fork_of_fork,
+        fork,
+        first_ordinal=8,
+        turns=[("second fork q1", "second fork a1")],
+    )
+
+    t = await _import_one(session_dir, fork_of_fork)
+    assert [m.text for m in t.messages] == [
+        "parent q1",
+        "parent a1",
+        "fork q1",
+        "fork a1",
+        "second fork q1",
+        "second fork a1",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_referenced_fork_with_missing_parent(tmp_path: Path) -> None:
     # child imports (with a warning) even when the parent file is gone
@@ -622,6 +759,25 @@ async def test_full_fixtures_dir(fixtures_dir: Path) -> None:
         TID9,
         TID10,
         TID11,
+    }
+
+
+@pytest.mark.asyncio
+async def test_thread_names_come_from_each_rollouts_own_codex_home(
+    tmp_path: Path,
+) -> None:
+    # a directory of codex homes copied from two machines
+    for home, thread_id, name in [("one", TID1, "first"), ("two", TID2, "second")]:
+        codex_home = tmp_path / home
+        _copy_fixtures(codex_home / "sessions" / "2026" / "08" / "01", [thread_id])
+        (codex_home / "session_index.jsonl").write_text(
+            json.dumps({"id": thread_id, "thread_name": name, "updated_at": 1}) + "\n"
+        )
+
+    transcripts = await _import_all(tmp_path)
+    assert {t.transcript_id: t.task_id for t in transcripts} == {
+        TID1: "first",
+        TID2: "second",
     }
 
 

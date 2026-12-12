@@ -433,8 +433,10 @@ Decisions made after the proposal:
    reviewing thread's items, each with that thread's id, so the parent's
    transcript holds the review as an agent span named `review`. A legacy
    parent records that a review ran and not which thread ran it, so that
-   review thread imports standalone. So does one whose parent's rollout is
-   not on disk. `codex exec review` starts a thread that makes no model
+   review thread imports standalone. So does one whose parent is not among
+   the rollouts being imported (another date directory, a time window, a
+   single `session_id`), since no transcript of that import would hold it.
+   `codex exec review` starts a thread that makes no model
    call of its own: the review it hosts is that transcript's conversation
    and gives it its model. Internal threads (compaction, memory
    consolidation) are skipped.
@@ -494,4 +496,5 @@ Not read yet:
 - `world_state` lines, and the untruncated command output in
   `CommandExecution` items.
 - A nested child's own `history_base`. A fork imported standalone resolves
-  it, a child loaded for its parent's transcript does not.
+  it, through every generation of a fork of a fork. A child loaded for its
+  parent's transcript does not.

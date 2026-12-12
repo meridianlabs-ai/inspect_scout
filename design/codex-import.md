@@ -526,6 +526,10 @@ Decisions made after the proposal:
       and does not count it as a turn.
     - The result codex writes into a reviewed thread when a review ends is
       history only: no model call of that thread produced it.
+    - A code mode script's `notify` adds an output to its `exec` call, which
+      already has one. Codex writes it with the tool's name. It is a tool
+      message in the model's next input, and the call's tool event keeps
+      its first output.
 
     Imported this way, the token totals of all 385 local transcripts equal
     codex's own `thread_token_usage`, including a thread with three
@@ -535,8 +539,9 @@ Not read yet:
 
 - `additional_tools` items (the tool definitions sent to the model), so
   `ModelEvent.tools` is empty.
-- `world_state` lines, and the untruncated command output in
-  `CommandExecution` items.
+- `world_state` lines, and the exit code and untruncated output in
+  `CommandExecution` items. A failed command is an error on its
+  `ToolEvent` only in the oldest output format.
 - A nested child's own `history_base`. A fork imported standalone resolves
   it, through every generation of a fork of a fork. A child loaded for its
   parent's transcript does not.
@@ -553,11 +558,25 @@ Not read yet:
   local thread that calls a model has it. A thread without that message
   has its system prompt in `session_meta` only, and its model calls do not
   show it.
-- A hosted `web_search_call` is a tool call with no tool message after it.
+- A hosted `web_search_call` is a tool call with no tool message after it,
+  and its response's stop reason is `tool_calls`.
+- A tool call left unanswered when codex exited, in a thread resumed
+  later. Its `aborted` answer comes at the end of the thread and not
+  before the resumed request. After an interrupt the answer comes where
+  the interrupt is recorded, which can be after the `<turn_aborted>`
+  message and not directly after the call.
+- The oldest form of a message from another agent, an assistant message
+  whose text is JSON. It imports as a model response.
 - A `compacted` line without `replacement_history` (legacy threads) keeps
   the summary and not the user messages codex kept with it.
 - Tool namespaces. A tool call keeps its bare name, as it does through the
-  agent bridge.
+  agent bridge. An MCP tool named `spawn_agent` would be read as a
+  sub-agent spawn.
+- A `local_shell_call` that a compaction keeps. Its output is then a tool
+  message with no call before it.
+- A legacy sub-agent's rollout that copied its parent's whole file, from
+  before codex recorded where the child's own lines start. The parent's
+  model calls would repeat inside the child's span, with their usage.
 - The context messages codex also drops when it undoes a turn. An undo
   removes the turn's messages and leaves a context update written just
   before it.
@@ -566,3 +585,6 @@ Not read yet:
   removes the turn from that.
 - An undo that is a thread's last line. `Transcript.messages` then still
   ends with the turn it removed.
+- The rollout codex writes when a thread is reverted
+  (`rollout-<ts>-<thread-id>_<rollout-id>.jsonl`). Codex keeps the old
+  file, and the importer reads only that one. No local file has the name.

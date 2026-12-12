@@ -14,6 +14,7 @@ forked_from_id / parent_thread_id.
 from __future__ import annotations
 
 from datetime import datetime
+from itertools import chain
 from logging import getLogger
 from os import PathLike
 from pathlib import Path
@@ -228,6 +229,9 @@ def _inherited_lines(
 
     A fork of a fork refers to its parent, which refers to its own parent,
     so this follows the chain. ``seen`` holds the threads already followed.
+
+    Ordinals run on from parent to fork, and the cut applies to the whole
+    chain: a fork can be made from a point inside what its parent inherited.
     """
     base = meta.history_base
     if base is None:
@@ -243,8 +247,8 @@ def _inherited_lines(
         if parent_meta is not None
         else []
     )
-    return inherited + history_prefix(
-        iter_rollout_lines(parent_file), base.end_ordinal_exclusive
+    return history_prefix(
+        chain(inherited, iter_rollout_lines(parent_file)), base.end_ordinal_exclusive
     )
 
 

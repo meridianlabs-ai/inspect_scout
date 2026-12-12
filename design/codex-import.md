@@ -475,7 +475,12 @@ Decisions made after the proposal:
     - A sub-agent's rollout starts with a copy of its parent's history, up
       to `subagent_history_start_ordinal`. Those lines become the
       sub-agent's model input and emit no events, since the parent's
-      rollout has them.
+      rollout has them. The copy ends with the parent's `spawn_agent` call
+      and a `turn_aborted` event.
+    - A tool call left without an output, by an interrupt or the end of the
+      thread's lines, is answered `aborted` in the next model input. Codex
+      adds that output when it builds the prompt and does not write it to
+      the rollout.
     - `agent_message` items (a task for a sub-agent, its reply) are user
       messages that start with `Agent message from <author>:`, the form
       Inspect's agent bridge gives them in a live run. Their metadata
@@ -487,12 +492,26 @@ Decisions made after the proposal:
       `compacted` line repeats the thread's latest usage record, which is
       that call's when both name the same response. `Transcript.messages`
       therefore keeps the tool outputs that arrived after the last agent
-      turn before the compaction.
+      turn before the compaction. `CompactionEvent.tokens_before` is that
+      call's input tokens.
+    - A response item's line can carry harness `metadata`. An item marked
+      `compaction_output` is what a compaction's call returned, which codex
+      writes when it makes the compaction itself. An item marked
+      `delivered_assistant_message` records a message a tool delivered to
+      the user. Both have an assistant message's form and neither is a
+      model response or a message: the first would count the compaction's
+      tokens twice.
     - A compaction's `replacement_history` keeps messages, `agent_message`
-      items, the tool outputs codex retained and the encrypted `compaction`
-      item. The last becomes a user message holding Inspect's
+      items, the tool calls and outputs codex retained and the encrypted
+      `compaction` item. A retained call joins the assistant message before
+      it. The compaction item becomes a user message holding Inspect's
       `compaction_metadata` content, as in an Inspect log of an OpenAI
       compaction.
+    - An `inter_agent_communication` line is the form older codex wrote an
+      `agent_message` item in, and converts to the same message.
+    - A message that is only an uploaded image or audio becomes a line of
+      text that says so (`[image file: <id>]`, `[audio]`), so the turn it
+      starts is kept.
     - Span ids carry the thread id. An older fork's rollout repeats its
       parent's spawn call, and both threads' spans are in one transcript.
     - Each message item says what its content is
@@ -503,7 +522,7 @@ Decisions made after the proposal:
     - The result codex writes into a reviewed thread when a review ends is
       history only: no model call of that thread produced it.
 
-    Imported this way, the token totals of all 381 local transcripts equal
+    Imported this way, the token totals of all 383 local transcripts equal
     codex's own `thread_token_usage`, including a thread with three
     compactions.
 
@@ -516,10 +535,16 @@ Not read yet:
 - A nested child's own `history_base`. A fork imported standalone resolves
   it, through every generation of a fork of a fork. A child loaded for its
   parent's transcript does not.
-- `tool_search_call` items and tool namespaces. A tool call keeps its bare
-  name, as it does through the agent bridge.
+- `tool_search_call`, `tool_search_output` and `image_generation_call`
+  items. A response made only of them has no model event, so its tokens
+  are missing from the total. No local rollout has one.
+- Tool namespaces. A tool call keeps its bare name, as it does through the
+  agent bridge.
 - The context messages codex also drops when it undoes a turn. An undo
   removes the turn's messages and leaves a context update written just
   before it.
+- An undo of a turn that compacted. Codex then goes back to the items from
+  before the compaction. The importer keeps the compacted history and
+  removes the turn from that.
 - An undo that is a thread's last line. `Transcript.messages` then still
   ends with the turn it removed.

@@ -50,7 +50,7 @@ def default_codex_home() -> Path:
     """The Codex home directory ($CODEX_HOME, defaulting to ~/.codex)."""
     codex_home = os.environ.get("CODEX_HOME")
     if codex_home:
-        return Path(codex_home).expanduser()
+        return user_path(codex_home)
     return Path.home() / ".codex"
 
 

@@ -508,6 +508,8 @@ async def test_paginated_sub_agent_session(tmp_path: Path) -> None:
         "system",
         "user",
         "assistant",
+        # the parent's spawn call, which codex answers "aborted" in the copy
+        "tool",
         "system",
         "user",
     ]
@@ -782,13 +784,23 @@ def _write_fork(
     rollout.write_text("\n".join(lines) + "\n")
 
 
+@pytest.mark.parametrize(
+    ("first_ordinal", "inherited"),
+    [
+        (8, ["parent q1", "parent a1", "fork q1", "fork a1"]),
+        # a point inside what the first fork itself inherited
+        (3, ["parent q1"]),
+    ],
+)
 @pytest.mark.asyncio
-async def test_fork_of_a_fork_inherits_both_ancestors_history(tmp_path: Path) -> None:
+async def test_fork_of_a_fork_inherits_both_ancestors_history(
+    tmp_path: Path, first_ordinal: int, inherited: list[str]
+) -> None:
     session_dir = _copy_fixtures(tmp_path, [TID8])
     fork = "0199aaaa-0000-7000-8000-000000000208"
     fork_of_fork = "0199aaaa-0000-7000-8000-000000000308"
     # TID8 has ordinals 0 to 5. The fork takes the first four lines and adds
-    # ordinals 4 to 9. Its own fork takes everything before ordinal 8.
+    # ordinals 4 to 9. Its own fork takes everything before ``first_ordinal``.
     _write_fork(
         session_dir,
         fork,
@@ -800,16 +812,13 @@ async def test_fork_of_a_fork_inherits_both_ancestors_history(tmp_path: Path) ->
         session_dir,
         fork_of_fork,
         fork,
-        first_ordinal=8,
+        first_ordinal=first_ordinal,
         turns=[("second fork q1", "second fork a1")],
     )
 
     t = await _import_one(session_dir, fork_of_fork)
     assert [m.text for m in t.messages] == [
-        "parent q1",
-        "parent a1",
-        "fork q1",
-        "fork a1",
+        *inherited,
         "second fork q1",
         "second fork a1",
     ]
@@ -960,6 +969,13 @@ async def test_codex_home_discovery_and_thread_names(
     bare_dir = _copy_fixtures(tmp_path / "bare-dir", [TID1])
     transcripts = [t async for t in codex(path=bare_dir)]
     assert transcripts[0].task_id == TID1
+
+    # a relative $CODEX_HOME still gives the transcript an absolute location
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CODEX_HOME", "codex-home")
+    (transcript,) = [t async for t in codex()]
+    assert transcript.source_uri is not None
+    assert transcript.source_uri.startswith(f"file://{sessions_day.resolve()}/")
 
 
 @pytest.mark.asyncio

@@ -273,6 +273,21 @@ async def test_compaction_keeps_post_compaction_messages(tmp_path: Path) -> None
             },
         ),
     ]
+    _write_rollout(tmp_path, thread_id, payloads)
+
+    transcript = await _import_one(tmp_path, thread_id)
+
+    assert [
+        message.text
+        for message in transcript.messages
+        if message.text in {"After compaction", "Post-compaction"}
+    ] == ["After compaction", "Post-compaction"]
+
+
+def _write_rollout(
+    directory: Path, thread_id: str, payloads: list[tuple[str, dict[str, Any]]]
+) -> None:
+    """Write a rollout of (line type, payload) pairs, one second apart."""
     lines = [
         json.dumps(
             {
@@ -283,16 +298,110 @@ async def test_compaction_keeps_post_compaction_messages(tmp_path: Path) -> None
         )
         for index, (type_, payload) in enumerate(payloads)
     ]
-    rollout = tmp_path / f"rollout-2026-08-01T10-00-00-{thread_id}.jsonl"
+    rollout = directory / f"rollout-2026-08-01T10-00-00-{thread_id}.jsonl"
     rollout.write_text("\n".join(lines) + "\n")
 
-    transcript = await _import_one(tmp_path, thread_id)
 
-    assert [
-        message.text
-        for message in transcript.messages
-        if message.text in {"After compaction", "Post-compaction"}
-    ] == ["After compaction", "Post-compaction"]
+def _usage_record(total_tokens: int, response_id: str) -> dict[str, Any]:
+    return {
+        "response_id": response_id,
+        "model": "gpt-5.6",
+        "usage": {
+            "input_tokens": total_tokens - 10,
+            "output_tokens": 10,
+            "total_tokens": total_tokens,
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_compaction_call_counts_its_tokens_and_keeps_the_last_tool_output(
+    tmp_path: Path,
+) -> None:
+    # A paginated thread records the usage of the call that compacts it. The
+    # tool output before it is in no agent turn's input: the next turn sees
+    # the compacted history.
+    thread_id = "0199aaaa-0000-7000-8000-00000000000c"
+    compaction_record = _usage_record(60, "resp_compact")
+    _write_rollout(
+        tmp_path,
+        thread_id,
+        [
+            ("session_meta", {"id": thread_id, "history_mode": "paginated"}),
+            (
+                "response_item",
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Run a command"}],
+                },
+            ),
+            (
+                "response_item",
+                {
+                    "type": "function_call",
+                    "name": "shell",
+                    "arguments": '{"command": ["true"]}',
+                    "call_id": "call_1",
+                },
+            ),
+            ("token_usage_record", _usage_record(100, "resp_1")),
+            (
+                "response_item",
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": "Command completed",
+                },
+            ),
+            ("token_usage_record", compaction_record),
+            (
+                "compacted",
+                {
+                    "message": "",
+                    "replacement_history": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                {"type": "input_text", "text": "Run a command"}
+                            ],
+                        },
+                        {
+                            "type": "compaction",
+                            "id": "cmp_1",
+                            "encrypted_content": "opaque",
+                        },
+                    ],
+                    "compaction_response_id": "resp_compact",
+                    "latest_token_usage_record": compaction_record,
+                },
+            ),
+            (
+                "response_item",
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Post-compaction"}],
+                },
+            ),
+            ("token_usage_record", _usage_record(40, "resp_2")),
+        ],
+    )
+
+    t = await _import_one(tmp_path, thread_id)
+
+    assert t.total_tokens == 100 + 60 + 40
+    # the compaction call is no assistant turn, and adds no message
+    assert [(m.role, m.text) for m in t.messages] == [
+        ("user", "Run a command"),
+        ("assistant", ""),
+        ("tool", "Command completed"),
+        ("user", "Run a command"),
+        ("user", ""),
+        ("assistant", "Post-compaction"),
+    ]
+    assert_message_ids_consistent(t)
 
 
 # ── sub-agents ───────────────────────────────────────────────────────────
@@ -402,12 +511,14 @@ async def test_paginated_sub_agent_session(tmp_path: Path) -> None:
         "system",
         "user",
     ]
-    assert task.text == "Count the lines in notes.txt."
+    # A message from another agent names its author, so it does not read as
+    # the user's.
+    assert task.text == "Agent message from /root:\nCount the lines in notes.txt."
     assert task.metadata == {"author": "/root", "recipient": "/root/counter"}
 
     # The sub-agent's reply reaches its parent as a message.
     assert [(m.role, m.text) for m in t.messages[-2:]] == [
-        ("user", "notes.txt has 3 lines."),
+        ("user", "Agent message from /root/counter:\nnotes.txt has 3 lines."),
         ("assistant", "notes.txt has 3 lines."),
     ]
     assert t.messages[-2].metadata == {"author": "/root/counter", "recipient": "/root"}

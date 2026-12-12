@@ -464,15 +464,37 @@ Decisions made after the proposal:
     - A `token_usage_record` line ends a model response and gives its usage
       and model. Codex writes `item_completed` events, and sometimes the
       previous `token_count` again, between the items of one response, so
-      neither ends it.
+      neither ends it. Codex migrates a legacy rollout to paginated history
+      and keeps its lines, so the responses before the first record still
+      take their usage from the `token_count` event.
     - A spawn is linked to its child by the `SubAgentActivity` item whose id
       is the spawn call's. The call's output names a task, not a thread.
+      In code mode the model spawns from inside an `exec` script, so no
+      call has the item's id. That spawn gets an agent span of its own,
+      named from the child's agent path, beside the `exec` tool span.
     - A sub-agent's rollout starts with a copy of its parent's history, up
       to `subagent_history_start_ordinal`. Those lines become the
       sub-agent's model input and emit no events, since the parent's
       rollout has them.
     - `agent_message` items (a task for a sub-agent, its reply) are user
-      messages whose metadata records `author` and `recipient`.
+      messages that start with `Agent message from <author>:`, the form
+      Inspect's agent bridge gives them in a live run. Their metadata
+      records `author` and `recipient`.
+    - The call that makes a compaction is a `ModelEvent` with
+      `origin="compaction"`, its usage and no output message, placed before
+      the `CompactionEvent`, whose `metadata["model_events"]` names it.
+      Inspect records its own native compaction the same way. The
+      `compacted` line repeats the thread's latest usage record, which is
+      that call's when both name the same response. `Transcript.messages`
+      therefore keeps the tool outputs that arrived after the last agent
+      turn before the compaction.
+    - A compaction's `replacement_history` keeps messages, `agent_message`
+      items, the tool outputs codex retained and the encrypted `compaction`
+      item. The last becomes a user message holding Inspect's
+      `compaction_metadata` content, as in an Inspect log of an OpenAI
+      compaction.
+    - Span ids carry the thread id. An older fork's rollout repeats its
+      parent's spawn call, and both threads' spans are in one transcript.
     - Each message item says what its content is
       (`content_item_kinds`: `user.text`, `environments.environment_context`,
       ...). Where the file says, that decides between a user message and a
@@ -481,16 +503,12 @@ Decisions made after the proposal:
     - The result codex writes into a reviewed thread when a review ends is
       history only: no model call of that thread produced it.
 
-    Imported this way, the token totals of 376 of the 377 local transcripts
-    equal codex's own `thread_token_usage`. The other one has three
-    compactions (see below).
+    Imported this way, the token totals of all 381 local transcripts equal
+    codex's own `thread_token_usage`, including a thread with three
+    compactions.
 
 Not read yet:
 
-- The model call that writes a compaction's summary. Its
-  `token_usage_record` sets the `CompactionEvent`'s `tokens_before`, but no
-  `ModelEvent` stands for it, so a compacted thread's `total_tokens` is short
-  by those calls.
 - `additional_tools` items (the tool definitions sent to the model), so
   `ModelEvent.tools` is empty.
 - `world_state` lines, and the untruncated command output in
@@ -498,3 +516,10 @@ Not read yet:
 - A nested child's own `history_base`. A fork imported standalone resolves
   it, through every generation of a fork of a fork. A child loaded for its
   parent's transcript does not.
+- `tool_search_call` items and tool namespaces. A tool call keeps its bare
+  name, as it does through the agent bridge.
+- The context messages codex also drops when it undoes a turn. An undo
+  removes the turn's messages and leaves a context update written just
+  before it.
+- An undo that is a thread's last line. `Transcript.messages` then still
+  ends with the turn it removed.

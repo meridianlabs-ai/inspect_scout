@@ -36,6 +36,10 @@ TID7 = "0199aaaa-0000-7000-8000-000000000007"
 TID8 = "0199aaaa-0000-7000-8000-000000000008"
 TID8C = "0199aaaa-0000-7000-8000-000000000108"
 TID9 = "0199aaaa-0000-7000-8000-000000000009"
+TID10 = "0199aaaa-0000-7000-8000-000000000010"
+TID10C = "0199aaaa-0000-7000-8000-000000000110"
+TID11 = "0199aaaa-0000-7000-8000-000000000011"
+TID11C = "0199aaaa-0000-7000-8000-000000000111"
 LEGACY_TID = "0199aaaa-0000-7000-8000-00000000000a"
 
 
@@ -143,7 +147,8 @@ async def test_compaction_session(fixtures_dir: Path) -> None:
 
     compactions = [e for e in t.events if isinstance(e, CompactionEvent)]
     assert len(compactions) == 1
-    assert compactions[0].tokens_before == 50000
+    # the context's size at the last response, not the thread's running total
+    assert compactions[0].tokens_before == 40100
     assert compactions[0].type == "summary"
     assert compactions[0].source == "codex_cli"
 
@@ -360,7 +365,107 @@ async def test_spawn_agent_child_found_in_archived_sessions(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_review_session_imported_standalone(fixtures_dir: Path) -> None:
+async def test_paginated_sub_agent_session(tmp_path: Path) -> None:
+    transcripts = await _import_all(_copy_fixtures(tmp_path, [TID11, TID11C]))
+    assert [t.transcript_id for t in transcripts] == [TID11]
+    t = transcripts[0]
+
+    (agent,) = [
+        e for e in t.events if isinstance(e, SpanBeginEvent) and e.type == "agent"
+    ]
+    assert agent.name == "counter"
+    assert agent.metadata == {
+        "task_name": "counter",
+        "thread_id": TID11C,
+        "agent_path": "/root/counter",
+    }
+
+    # The sub-agent's rollout starts with a copy of its parent's history.
+    # The transcript has those model calls once, from the parent.
+    model_events = [e for e in t.events if isinstance(e, ModelEvent)]
+    assert [(e.model, e.span_id == agent.id) for e in model_events] == [
+        ("gpt-5.1-codex", False),
+        ("gpt-5.1-codex-mini", True),
+        ("gpt-5.1-codex-mini", True),
+        ("gpt-5.1-codex", False),
+        ("gpt-5.1-codex", False),
+    ]
+    assert t.total_tokens == 500 + 520 + 560 + 300 + 340
+
+    # The copy is what the sub-agent's first call saw, followed by its task.
+    task = model_events[1].input[-1]
+    assert [m.role for m in model_events[1].input] == [
+        "system",
+        "system",
+        "user",
+        "assistant",
+        "system",
+        "user",
+    ]
+    assert task.text == "Count the lines in notes.txt."
+    assert task.metadata == {"author": "/root", "recipient": "/root/counter"}
+
+    # The sub-agent's reply reaches its parent as a message.
+    assert [(m.role, m.text) for m in t.messages[-2:]] == [
+        ("user", "notes.txt has 3 lines."),
+        ("assistant", "notes.txt has 3 lines."),
+    ]
+    assert t.messages[-2].metadata == {"author": "/root/counter", "recipient": "/root"}
+
+
+# ── reviews ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_review_run_is_one_transcript_holding_the_review(tmp_path: Path) -> None:
+    # `codex exec review` writes two rollouts: a thread that hosts the review
+    # and the thread that does it.
+    transcripts = await _import_all(_copy_fixtures(tmp_path, [TID10, TID10C]))
+    assert [t.transcript_id for t in transcripts] == [TID10]
+    t = transcripts[0]
+
+    (review,) = [
+        e for e in t.events if isinstance(e, SpanBeginEvent) and e.type == "agent"
+    ]
+    assert review.name == "review"
+    assert review.metadata == {"thread_id": TID10C}
+    info_types = [
+        e.data.get("type")
+        for e in t.events
+        if isinstance(e, InfoEvent) and isinstance(e.data, dict)
+    ]
+    assert info_types == ["entered_review_mode", "exited_review_mode"]
+
+    # The hosting thread makes no model call, so the review is the
+    # transcript's conversation.
+    model_events = [e for e in t.events if isinstance(e, ModelEvent)]
+    assert [e.span_id for e in model_events] == [review.id, review.id]
+    assert [m.role for m in t.messages] == [
+        "system",
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+    ]
+    assert t.messages[-1].text == "The patch is correct. No findings."
+    assert t.messages_from == [model_events[-1].uuid]
+    assert t.model == "gpt-5.1-codex"
+    assert t.total_tokens == 1000 + 1300
+
+
+@pytest.mark.asyncio
+async def test_review_thread_without_its_parent_imports_standalone(
+    tmp_path: Path,
+) -> None:
+    transcripts = await _import_all(_copy_fixtures(tmp_path, [TID10C]))
+    assert [t.transcript_id for t in transcripts] == [TID10C]
+
+
+@pytest.mark.asyncio
+async def test_review_of_a_legacy_thread_imports_standalone(fixtures_dir: Path) -> None:
+    # The parent's rollout is on disk, but a legacy thread does not record
+    # which thread reviewed it, so the parent's transcript can't hold it.
     t = await _import_one(fixtures_dir, TID9)
     assert t.metadata["source"] == {"subagent": "review"}
     assert t.metadata["parent_thread_id"] == TID4
@@ -502,8 +607,22 @@ async def test_zst_compressed_rollout(tmp_path: Path) -> None:
 async def test_full_fixtures_dir(fixtures_dir: Path) -> None:
     transcripts = await _import_all(fixtures_dir)
     ids = {t.transcript_id for t in transcripts}
-    # everything imports except the spawned child (nested) and the legacy file
-    assert ids == {TID1, TID2, TID3, TID4, TID5, TID6, TID7, TID8, TID8C, TID9}
+    # everything imports except the spawned children and the review thread
+    # its parent holds (all nested), and the legacy file
+    assert ids == {
+        TID1,
+        TID2,
+        TID3,
+        TID4,
+        TID5,
+        TID6,
+        TID7,
+        TID8,
+        TID8C,
+        TID9,
+        TID10,
+        TID11,
+    }
 
 
 # ── promoted parameters ──────────────────────────────────────────────────

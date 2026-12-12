@@ -19,7 +19,7 @@ from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
-from inspect_ai.event import Event
+from inspect_ai.event import Event, SpanBeginEvent
 
 if TYPE_CHECKING:
     from inspect_scout import Transcript
@@ -31,6 +31,7 @@ from inspect_swe._codex_cli._events import (
     history_prefix,
     parse_rollout_events,
     parse_session_meta,
+    review_thread_ids,
     sum_model_tokens,
 )
 
@@ -65,9 +66,10 @@ async def codex(
 
     Each Codex thread is one rollout file and becomes one Scout transcript.
     Sub-agent threads spawned via spawn_agent are nested inside their
-    parent's transcript (and excluded from top-level import); review-mode
-    threads are imported as standalone transcripts; internal threads
-    (compaction, memory consolidation) are skipped.
+    parent's transcript (and excluded from top-level import). So is a
+    review thread, where its parent's rollout names it. A review of a
+    thread written by older codex is imported as a standalone transcript.
+    Internal threads (compaction, memory consolidation) are skipped.
 
     Forked threads are imported as separate transcripts, with
     ``forked_from_id`` recorded in metadata. Threads that inherit a parent
@@ -126,11 +128,11 @@ async def codex(
             )
             continue
 
-        if not _imports_standalone(meta, rollout_file):
-            continue
-
         roots = tuple(related_rollout_roots(rollout_file, imported_path))
         finder = finders.setdefault(roots, RolloutFinder(list(roots)))
+        if not _imports_standalone(meta, rollout_file, finder):
+            continue
+
         transcript = await _process_rollout_file(
             rollout_file, meta, thread_names, finder
         )
@@ -139,18 +141,32 @@ async def codex(
             count += 1
 
 
-def _imports_standalone(meta: SessionMetaEvent, rollout_file: Path) -> bool:
+def _imports_standalone(
+    meta: SessionMetaEvent, rollout_file: Path, finder: RolloutFinder
+) -> bool:
     """Whether a rollout becomes a transcript of its own.
 
-    Spawned sub-agents are nested inside their parent's transcript and
-    internal threads are dropped. Review threads import standalone: their
-    parent has no anchoring tool call to nest them under.
+    Internal threads are dropped. A spawned sub-agent is nested inside its
+    parent's transcript, and so is a review thread that its parent's
+    rollout names. Any other review thread imports standalone.
     """
     kind = meta.thread_kind()
-    if kind in ("spawned", "internal"):
+    nested = kind == "spawned" or (kind == "review" and _held_by_parent(meta, finder))
+    if nested or kind == "internal":
         logger.debug(f"Skipping {kind} rollout: {rollout_file}")
         return False
     return True
+
+
+def _held_by_parent(meta: SessionMetaEvent, finder: RolloutFinder) -> bool:
+    """Whether a review thread's parent rollout is on disk and names it."""
+    if meta.thread_id is None or meta.parent_thread_id is None:
+        return False
+    parent_file = finder.find(meta.parent_thread_id)
+    if parent_file is None:
+        return False
+    parent_events = parse_rollout_events(read_rollout_lines(parent_file))
+    return meta.thread_id in review_thread_ids(parent_events)
 
 
 async def _process_rollout_file(
@@ -226,13 +242,22 @@ async def _create_transcript(
     timeline = timeline_build(scout_events)
     root_events = [event for event in scout_events if event.span_id is None]
     conversation = span_conversation(root_events, compaction="all")
+    if not conversation.messages:
+        # `codex exec review` starts a thread that makes no model call of
+        # its own: the review it hosts is the conversation.
+        conversation = span_conversation(
+            _first_agent_events(scout_events), compaction="all"
+        )
     messages = conversation.messages
 
     # Skip transcripts with no messages (e.g. context-only threads)
     if not messages:
         return None
 
-    model_name = first_model(events)
+    # A thread that only hosts a review has no model of its own
+    model_name = first_model(events) or next(
+        (event.model for event in conversation.model_events), None
+    )
     total_tokens = sum_model_tokens(scout_events)
     total_time = total_active_time(timeline.root)
     first_timestamp = meta.timestamp or events[0].timestamp
@@ -262,6 +287,23 @@ async def _create_transcript(
         events=scout_events,
         metadata=_extract_metadata(meta),
     )
+
+
+def _first_agent_events(events: list[Event]) -> list[Event]:
+    """The events directly inside the first top-level agent span."""
+    agent = next(
+        (
+            event
+            for event in events
+            if isinstance(event, SpanBeginEvent)
+            and event.type == "agent"
+            and event.parent_id is None
+        ),
+        None,
+    )
+    if agent is None:
+        return []
+    return [event for event in events if event.span_id == agent.id]
 
 
 def _extract_metadata(meta: SessionMetaEvent) -> dict[str, Any]:

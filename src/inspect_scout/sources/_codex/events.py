@@ -2,7 +2,8 @@
 
 Most conversion logic lives in inspect_swe._codex_cli._events.
 This module injects a file-based child-thread loader (spawned agents
-live in their own rollout files, located by thread id).
+and reviewing threads live in their own rollout files, located by thread
+id).
 """
 
 from collections.abc import AsyncIterator, Sequence
@@ -30,8 +31,8 @@ async def process_rollout_events(
     """Convert parsed rollout events to Scout events.
 
     Thin wrapper around the shared implementation that injects a
-    file-based child-thread loader: spawned-agent rollouts are located
-    via the finder, converted, and recursed into for nested spawns
+    file-based child-thread loader: a child thread's rollout is located
+    via the finder, converted, and recursed into for its own children
     (depth accounting is handled by the shared processor).
     """
 

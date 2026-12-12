@@ -438,8 +438,9 @@ Decisions made after the proposal:
    single `session_id`), since no transcript of that import would hold it.
    `codex exec review` starts a thread that makes no model
    call of its own: the review it hosts is that transcript's conversation
-   and gives it its model. Internal threads (compaction, memory
-   consolidation) are skipped.
+   and gives it its model. A review that codex stopped in has its span
+   too, closed where the next review starts or the file ends. Internal
+   threads (compaction, memory consolidation) are skipped.
 10. **Messages come from root-scoped events, not `timeline.root`.** This
     differs from the Claude Code source. `timeline_build` can classify a
     post-compaction model call as a utility agent when its refreshed system
@@ -496,11 +497,13 @@ Decisions made after the proposal:
       call's input tokens.
     - A response item's line can carry harness `metadata`. An item marked
       `compaction_output` is what a compaction's call returned, which codex
-      writes when it makes the compaction itself. An item marked
-      `delivered_assistant_message` records a message a tool delivered to
-      the user. Both have an assistant message's form and neither is a
-      model response or a message: the first would count the compaction's
-      tokens twice.
+      writes when it makes the compaction itself. It is neither a model
+      response nor a message: as a response it would count the compaction's
+      tokens twice. An assistant message marked
+      `delivered_assistant_message` is codex's record, for older clients,
+      that a tool delivered a message to the user. No model call made it
+      and the line is not read. The tool's output carries the same mark and
+      stays the call's output.
     - A compaction's `replacement_history` keeps messages, `agent_message`
       items, the tool calls and outputs codex retained and the encrypted
       `compaction` item. A retained call joins the assistant message before
@@ -518,11 +521,13 @@ Decisions made after the proposal:
       (`content_item_kinds`: `user.text`, `environments.environment_context`,
       ...). Where the file says, that decides between a user message and a
       system message. The opening-tag rule of decision 11 covers files that
-      do not.
+      do not. A goal the user set (`user.goal`) has a `user.` kind and is
+      still a system message: codex sends it as an internal-context block
+      and does not count it as a turn.
     - The result codex writes into a reviewed thread when a review ends is
       history only: no model call of that thread produced it.
 
-    Imported this way, the token totals of all 383 local transcripts equal
+    Imported this way, the token totals of all 385 local transcripts equal
     codex's own `thread_token_usage`, including a thread with three
     compactions.
 
@@ -537,7 +542,20 @@ Not read yet:
   parent's transcript does not.
 - `tool_search_call`, `tool_search_output` and `image_generation_call`
   items. A response made only of them has no model event, so its tokens
-  are missing from the total. No local rollout has one.
+  are missing from the total. The same holds for a response that was cut
+  short before its first item and still has a usage record. No local
+  rollout has either.
+- `session_meta.base_instructions`, the system prompt. Current codex also
+  writes it as a thread's first developer message (kind
+  `model.base_instructions`) for a model that takes its tools
+  incrementally, and that message is the first system message of every
+  model call here, as it is in a live run through the agent bridge. Every
+  local thread that calls a model has it. A thread without that message
+  has its system prompt in `session_meta` only, and its model calls do not
+  show it.
+- A hosted `web_search_call` is a tool call with no tool message after it.
+- A `compacted` line without `replacement_history` (legacy threads) keeps
+  the summary and not the user messages codex kept with it.
 - Tool namespaces. A tool call keeps its bare name, as it does through the
   agent bridge.
 - The context messages codex also drops when it undoes a turn. An undo

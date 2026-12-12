@@ -284,7 +284,7 @@ Claude Code transcripts are mapped to the database schema as follows:
 
 [Codex CLI](https://developers.openai.com/codex/cli) is OpenAI's agentic coding tool. Scout can import transcripts directly from Codex's session ("rollout") files, which are stored at `$CODEX_HOME/sessions/` (`~/.codex/sessions/` by default).
 
-Use the `codex()` transcript source to import sessions. Each Codex thread is one rollout file and becomes one transcript. Sub-agent threads spawned via `spawn_agent` are nested inside their parent's transcript; forked threads import as separate transcripts linked via `forked_from_id` metadata; compaction boundaries are preserved as `CompactionEvent`s while messages are stitched across them.
+Use the `codex()` transcript source to import sessions. Each Codex thread is one rollout file and becomes one transcript. Sub-agent threads spawned via `spawn_agent` are nested inside their parent's transcript, and so is a review (`codex review`, `/review`) of a thread written by current Codex; forked threads import as separate transcripts linked via `forked_from_id` metadata; compaction boundaries are preserved as `CompactionEvent`s while messages are stitched across them.
 
 ```python
 from inspect_scout import transcripts_db

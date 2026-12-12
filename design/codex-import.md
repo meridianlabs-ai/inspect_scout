@@ -15,7 +15,9 @@
 > replay tracks user-turn start indices; hosted `web_search_call` items have
 > no output item and emit self-contained tool spans; `token_count` events
 > arrive after the response, so usage is attached to the just-flushed
-> ModelEvent.
+> ModelEvent. Current codex writes every thread in `paginated` mode, which
+> the proposal treated as the exception. Decision 14 in section 6 says how
+> those threads are read.
 
 Research notes and a design proposal for a `codex` transcript source, based on
 (1) a deep-dive into the existing Claude Code importer, (2) the OpenAI Codex CLI
@@ -315,8 +317,8 @@ Transcript field mapping:
 | `date` | session_meta `timestamp` (fall back to first line timestamp) |
 | `task_set` | session_meta `cwd` |
 | `task_id` | thread name from `session_index.jsonl` if present, else thread id |
-| `model` | first `turn_context.model` (metadata records changes) |
-| `total_tokens` | sum of per-ModelEvent usage (from `token_count.last`), cross-checked against final cumulative |
+| `model` | first `turn_context.model` (metadata records changes). A thread that only hosts a review has none and takes the review's model |
+| `total_tokens` | sum of per-ModelEvent usage (from `token_usage_record`, or `token_count.last` in a legacy thread), cross-checked against final cumulative |
 | `metadata` | `cwd`, `git` (branch/commit/url), `cli_version`, `originator`, `source`, `forked_from_id`, `history_mode`, `model_provider` |
 
 **inspect_swe follow-on (separate PR)** — sandboxed eval runs currently discard
@@ -426,9 +428,16 @@ Decisions made after the proposal:
    no-index read path depend on. Refresh should come back as a general
    mechanism that a source declares and the database layer implements.
    Until then the importing docs tell users to re-create the database.
-9. **Review threads import standalone**; spawned sub-agents nest. A review
-   thread's parent has no tool call to anchor an agent span on. Internal
-   threads (compaction, memory consolidation) are skipped.
+9. **A review nests where its parent names it**; spawned sub-agents always
+   nest. While a review runs, a paginated parent's rollout also gets the
+   reviewing thread's items, each with that thread's id, so the parent's
+   transcript holds the review as an agent span named `review`. A legacy
+   parent records that a review ran and not which thread ran it, so that
+   review thread imports standalone. So does one whose parent's rollout is
+   not on disk. `codex exec review` starts a thread that makes no model
+   call of its own: the review it hosts is that transcript's conversation
+   and gives it its model. Internal threads (compaction, memory
+   consolidation) are skipped.
 10. **Messages come from root-scoped events, not `timeline.root`.** This
     differs from the Claude Code source. `timeline_build` can classify a
     post-compaction model call as a utility agent when its refreshed system
@@ -447,8 +456,42 @@ Decisions made after the proposal:
     rules that scout first carried (the sub-agent source taxonomy, cutting
     a parent's history at an ordinal, recognizing a `session_meta` line) now
     sit behind `inspect_swe._codex_cli._events`.
+14. **Paginated threads are read from the records codex writes for them.**
+    Every rollout that codex 0.171 to 0.177 wrote on the development machine
+    is `paginated`.
+    - A `token_usage_record` line ends a model response and gives its usage
+      and model. Codex writes `item_completed` events, and sometimes the
+      previous `token_count` again, between the items of one response, so
+      neither ends it.
+    - A spawn is linked to its child by the `SubAgentActivity` item whose id
+      is the spawn call's. The call's output names a task, not a thread.
+    - A sub-agent's rollout starts with a copy of its parent's history, up
+      to `subagent_history_start_ordinal`. Those lines become the
+      sub-agent's model input and emit no events, since the parent's
+      rollout has them.
+    - `agent_message` items (a task for a sub-agent, its reply) are user
+      messages whose metadata records `author` and `recipient`.
+    - Each message item says what its content is
+      (`content_item_kinds`: `user.text`, `environments.environment_context`,
+      ...). Where the file says, that decides between a user message and a
+      system message. The opening-tag rule of decision 11 covers files that
+      do not.
+    - The result codex writes into a reviewed thread when a review ends is
+      history only: no model call of that thread produced it.
 
-Known gap: section 3 treats `legacy` as the default history mode, but every
-rollout that `codex exec` 0.171–0.174 wrote on the development machine is
-`paginated`. The paginated-only records (`item_completed`,
-`token_usage_record`, `world_state`, `task_complete`) are not read yet.
+    Imported this way, the token totals of 376 of the 377 local transcripts
+    equal codex's own `thread_token_usage`. The other one has three
+    compactions (see below).
+
+Not read yet:
+
+- The model call that writes a compaction's summary. Its
+  `token_usage_record` sets the `CompactionEvent`'s `tokens_before`, but no
+  `ModelEvent` stands for it, so a compacted thread's `total_tokens` is short
+  by those calls.
+- `additional_tools` items (the tool definitions sent to the model), so
+  `ModelEvent.tools` is empty.
+- `world_state` lines, and the untruncated command output in
+  `CommandExecution` items.
+- A nested child's own `history_base`. A fork imported standalone resolves
+  it, a child loaded for its parent's transcript does not.

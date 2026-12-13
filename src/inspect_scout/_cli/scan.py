@@ -371,6 +371,13 @@ top_k_option = click.option(
     envvar="SCOUT_SCAN_TOP_K",
 )
 
+seed_option = click.option(
+    "--seed",
+    type=int,
+    help="Random seed. OpenAI, Google, Groq, Mistral, HuggingFace, and vLLM only.",
+    envvar="SCOUT_SCAN_SEED",
+)
+
 reasoning_effort_option = click.option(
     "--reasoning-effort",
     type=click.Choice(["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
@@ -444,6 +451,7 @@ SCAN_OPTIONS: list[Callable[..., Any]] = [
     temperature_option,
     top_p_option,
     top_k_option,
+    seed_option,
     reasoning_effort_option,
     reasoning_tokens_option,
     reasoning_summary_option,
@@ -502,6 +510,7 @@ def scan_command(
     temperature: float | None,
     top_p: float | None,
     top_k: int | None,
+    seed: int | None,
     reasoning_effort: Literal[
         "none", "minimal", "low", "medium", "high", "xhigh", "max"
     ]
@@ -672,6 +681,7 @@ def scan_command(
         ),
         top_p=resolve_scan_option(ctx, "top_p", top_p, scanjob_model_config.top_p),
         top_k=resolve_scan_option(ctx, "top_k", top_k, scanjob_model_config.top_k),
+        seed=resolve_scan_option(ctx, "seed", seed, scanjob_model_config.seed),
         reasoning_effort=resolve_scan_option(
             ctx,
             "reasoning_effort",

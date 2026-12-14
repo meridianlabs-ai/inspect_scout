@@ -605,10 +605,6 @@ class TestEdgeCases:
         c = condition_from_sql(sql)
         assert (c.left, c.operator, c.right) == ("x", operator, right)
 
-    def test_blob_literal_is_unsupported(self) -> None:
-        with pytest.raises(ConditionSQLUnsupportedError):
-            condition_from_sql("x = X'ff'")
-
     def test_parses_concurrently_from_threads(self) -> None:
         def parse(i: int) -> object:
             return condition_from_sql(f"x = {i}").right

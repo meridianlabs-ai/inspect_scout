@@ -25,7 +25,7 @@ _NEGATED_OPERATORS: dict[Operator, Operator] = {
     Operator.NOT_BETWEEN: Operator.BETWEEN,
 }
 
-# CAST type names are kept as written, so these include DuckDB's aliases.
+# DuckDB 2.x keeps CAST type names as written, so these include its aliases.
 _BOOLEAN_TYPES = ("BOOLEAN", "BOOL", "LOGICAL")
 _TIMESTAMP_TYPES = (
     "TIMESTAMP",
@@ -183,13 +183,15 @@ def _convert_operator(node: dict[str, Any]) -> Condition:
         column = _extract_column(children[0])
         return Condition(left=column, operator=Operator.IS_NOT_NULL, right=None)
 
-    # DuckDB puts IN under OPERATOR class
-    if op_type == "COMPARE_IN":
+    # DuckDB puts IN under OPERATOR class; 1.x also emits COMPARE_NOT_IN, where
+    # 2.x wraps COMPARE_IN in OPERATOR_NOT.
+    if op_type in ("COMPARE_IN", "COMPARE_NOT_IN"):
         if len(children) < 1:
             raise ValueError("IN requires at least 1 child")
         column = _extract_column(children[0])
         values = [_extract_value(c) for c in children[1:]]
-        return Condition(left=column, operator=Operator.IN, right=values)
+        operator = Operator.IN if op_type == "COMPARE_IN" else Operator.NOT_IN
+        return Condition(left=column, operator=operator, right=values)
 
     raise ValueError(f"Unsupported operator type: {op_type}")
 
@@ -313,10 +315,12 @@ def _extract_value(node: dict[str, Any]) -> ScalarValue:
     node_type = node.get("type", "")
 
     if node_class == "CONSTANT":
-        return _literal_value(node["literal"])
+        if "literal" in node:
+            return _literal_value(node["literal"])
+        return _typed_value(node["value"])
 
     if node_class == "CAST":
-        cast_type = node["type_expr"]["type_name"].upper()
+        cast_type = _cast_type_name(node)
         child_value = _extract_value(node["child"])
         if cast_type in _BOOLEAN_TYPES:
             if isinstance(child_value, str):
@@ -350,12 +354,83 @@ def _extract_value(node: dict[str, Any]) -> ScalarValue:
 
 
 def _function_args(node: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return a FUNCTION node's argument expressions."""
-    return [arg["expression"] for arg in node.get("arguments", [])]
+    """Return a FUNCTION node's argument expressions.
+
+    DuckDB 2.x lists them under `arguments` as `{"name", "expression"}` pairs;
+    1.x lists the expressions under `children`.
+    """
+    if "arguments" in node:
+        return [arg["expression"] for arg in node["arguments"]]
+    children: list[dict[str, Any]] = node.get("children", [])
+    return children
+
+
+def _cast_type_name(node: dict[str, Any]) -> str:
+    """Return a CAST node's upper-cased target type name.
+
+    DuckDB 2.x keeps the name as written (`type_expr`); 1.x resolves it to a
+    type id (`cast_type`).
+    """
+    if "type_expr" in node:
+        name: str = node["type_expr"]["type_name"]
+    else:
+        name = node["cast_type"]["id"]
+    return name.upper()
+
+
+def _typed_value(value_info: dict[str, Any]) -> ScalarValue:
+    """Convert a DuckDB 1.x constant `value` (a typed value)."""
+    type_info = value_info.get("type", {})
+    value_type = type_info.get("id", "")
+    value = value_info.get("value")
+
+    # Handle different value types
+    if value_type == "NULL" or value is None or value_info.get("is_null"):
+        return None
+    if value_type == "BOOLEAN":
+        return bool(value)
+    if value_type in ("INTEGER", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT"):
+        return int(value)
+    if value_type in ("FLOAT", "DOUBLE"):
+        return float(value)
+    if value_type == "DECIMAL":
+        # DECIMAL stores value as integer with scale
+        # e.g., 0.5 is stored as value=5, scale=1
+        type_details = type_info.get("type_info", {})
+        scale: int = type_details.get("scale", 0)
+        int_val: int = int(value) if value is not None else 0
+        if scale > 0:
+            result: float = float(int_val) / (10**scale)
+            return result
+        return float(int_val)
+    if value_type == "VARCHAR":
+        return str(value)
+    if value_type == "DATE":
+        if isinstance(value, str):
+            return date.fromisoformat(value)
+        elif isinstance(value, date):
+            return value
+        return None
+    if value_type in (
+        "TIMESTAMP",
+        "TIMESTAMP_NS",
+        "TIMESTAMP_MS",
+        "TIMESTAMP_S",
+    ):
+        if isinstance(value, str):
+            return datetime.fromisoformat(value)
+        elif isinstance(value, datetime):
+            return value
+        return None
+
+    # Default: convert to string or None
+    if value is not None:
+        return str(value)
+    return None
 
 
 def _literal_value(literal: dict[str, Any]) -> ScalarValue:
-    """Convert a constant's `literal` (a `kind` plus its source `text`)."""
+    """Convert a DuckDB 2.x constant `literal` (a `kind` plus its source `text`)."""
     kind = literal.get("kind", "")
     text = str(literal.get("text", ""))
 

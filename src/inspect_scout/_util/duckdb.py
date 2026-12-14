@@ -104,12 +104,12 @@ def fetch_one(
 ) -> tuple[Any, ...] | None:
     """Run a query and return its first row, or None if it has no rows.
 
-    DuckDB refuses other work on a connection (relation reads, registering
-    functions) while an `execute()` result is unfinished, so this finishes it.
+    Reads the whole result: DuckDB 2 refuses other work on a connection
+    (relation reads, registering functions) while an `execute()` result is
+    unfinished, and `fetchone()` leaves it unfinished.
     """
-    row = conn.execute(sql, params).fetchone()
-    conn.complete()
-    return row
+    rows = conn.execute(sql, params).fetchall()
+    return rows[0] if rows else None
 
 
 def to_arrow_table(conn: duckdb.DuckDBPyConnection, sql: str) -> pa.Table:

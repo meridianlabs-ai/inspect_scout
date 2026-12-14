@@ -22,6 +22,7 @@ from inspect_scout._scanner.extract import message_numbering
 from inspect_scout._transcript.messages import (
     MessagesSegment,
     segment_messages,
+    span_conversation,
     span_messages,
     span_tools,
     stream_segment_messages,
@@ -480,6 +481,71 @@ def test_span_messages_compaction_last_with_trim() -> None:
 # -- span_tools tests --
 
 
+@pytest.mark.parametrize(
+    "events,compaction,expected",
+    [
+        pytest.param(
+            [
+                _make_model_event([_sys, _user1], uuid="m1"),
+                _make_model_event([_sys, _user1, _asst1, _user2], uuid="m2"),
+            ],
+            "all",
+            ["m2"],
+            id="no_compaction",
+        ),
+        pytest.param(
+            [
+                _make_model_event([_sys, _user1], uuid="m1"),
+                _make_compaction_event("summary"),
+                _make_model_event([_sys, _user2], uuid="m2"),
+            ],
+            "all",
+            ["m1", "m2"],
+            id="summary",
+        ),
+        pytest.param(
+            [
+                _make_model_event([_sys, _user1, _asst1, _user2], uuid="m1"),
+                _make_compaction_event("trim"),
+                _make_model_event([_asst1, _user2, _user3], uuid="m2"),
+            ],
+            "all",
+            ["m1", "m2"],
+            id="trim",
+        ),
+        pytest.param(
+            [
+                _make_model_event([_sys, _user1], uuid="m1"),
+                _make_compaction_event("trim"),
+                _make_model_event([_sys, _user1, _user2], uuid="m2"),
+            ],
+            "all",
+            ["m2"],
+            id="trim_nothing_trimmed",
+        ),
+        pytest.param(
+            [
+                _make_model_event([_sys, _user1], uuid="m1"),
+                _make_compaction_event("summary"),
+                _make_model_event([_sys, _user2], uuid="m2"),
+            ],
+            "last",
+            ["m2"],
+            id="last",
+        ),
+        pytest.param([], "all", [], id="no_events"),
+    ],
+)
+def test_span_conversation_records_source_events(
+    events: list[Event],
+    compaction: Literal["all", "last"],
+    expected: list[str],
+) -> None:
+    result = span_conversation(events, compaction=compaction)
+
+    assert [e.uuid for e in result.model_events] == expected
+
+
 def _tool(name: str, description: str = "") -> ToolInfo:
     return ToolInfo(name=name, description=description or f"{name} tool")
 
@@ -818,6 +884,7 @@ async def _collect_timeline(
     *,
     context_window: int = 10_000,
     depth: int | None = None,
+    include_utility: bool = False,
 ) -> list[TimelineMessages]:
     """Helper to collect all TimelineMessages from timeline_messages."""
     model = get_model("mockllm/model")
@@ -829,6 +896,7 @@ async def _collect_timeline(
         model=model,
         context_window=context_window,
         depth=depth,
+        include_utility=include_utility,
     ):
         results.append(seg)
     return results
@@ -889,6 +957,11 @@ async def test_timeline_messages_include_none_skips_utility() -> None:
 
     assert len(results) == 1
     assert results[0].span is normal_span
+
+    with_utility = await _collect_timeline(root, include_utility=True)
+
+    assert [seg.span for seg in with_utility] == [utility_span, normal_span]
+    assert "Utility response" in with_utility[0].messages_str
 
 
 @pytest.mark.anyio
@@ -1101,6 +1174,11 @@ async def test_timeline_messages_depth_with_utility_in_chain() -> None:
 
     assert len(results) == 1
     assert results[0].span is agent
+
+    # a scanned utility span consumes a depth level
+    with_utility = await _collect_timeline(root, depth=1, include_utility=True)
+
+    assert [seg.span for seg in with_utility] == [util]
 
 
 @pytest.mark.anyio

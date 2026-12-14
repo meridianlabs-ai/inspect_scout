@@ -97,6 +97,8 @@ async def extract_input_messages(
         if isinstance(input_messages, list):
             # Normalize Pydantic AI format with 'parts' to standard format
             normalized = _normalize_pydantic_ai_messages(input_messages)
+            if instrumentor == Instrumentor.ANTHROPIC:
+                normalized = _openai_tool_messages_to_anthropic(normalized)
             return await _convert_messages(normalized, instrumentor)
 
     return []
@@ -172,12 +174,15 @@ def _normalize_pydantic_ai_messages(
                     continue
                 elif part_type == "tool_call_response":
                     # Pydantic AI tool response format (different keys)
-                    # Has: id, name, result instead of tool_call_id, content
+                    # Has: id, name, result (OTel semconv / logfire: response)
+                    # instead of tool_call_id, content
                     normalized.append(
                         {
                             "role": "tool",
                             "tool_call_id": part.get("id", ""),
-                            "content": str(part.get("result", "")),
+                            "content": str(
+                                part.get("response", part.get("result", ""))
+                            ),
                         }
                     )
                     continue
@@ -199,6 +204,62 @@ def _normalize_pydantic_ai_messages(
             normalized.append(msg)
 
     return normalized
+
+
+def _openai_tool_messages_to_anthropic(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Rewrite OpenAI-style tool messages as Anthropic content blocks.
+
+    The 'parts' normalization produces OpenAI-style tool messages (assistant
+    'tool_calls' and role 'tool'), which the Anthropic converter rejects.
+    Other messages are returned unchanged.
+
+    Args:
+        messages: Normalized messages
+
+    Returns:
+        Messages with tool calls and results as Anthropic content blocks
+    """
+    converted: list[dict[str, Any]] = []
+    for msg in messages:
+        role = msg.get("role")
+        if role == "tool":
+            converted.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": str(msg.get("tool_call_id", "")),
+                            "content": str(msg.get("content", "")),
+                        }
+                    ],
+                }
+            )
+        elif role == "assistant" and msg.get("tool_calls"):
+            blocks: list[dict[str, Any]] = []
+            if msg.get("content"):
+                blocks.append({"type": "text", "text": str(msg["content"])})
+            for tc in msg["tool_calls"]:
+                func = tc.get("function", {})
+                args = func.get("arguments", "{}")
+                try:
+                    args = json.loads(args) if isinstance(args, str) else args
+                except json.JSONDecodeError:
+                    args = {}
+                blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": str(tc.get("id", "")),
+                        "name": str(func.get("name", "")),
+                        "input": args if isinstance(args, dict) else {},
+                    }
+                )
+            converted.append({"role": "assistant", "content": blocks})
+        else:
+            converted.append(msg)
+    return converted
 
 
 def _extract_messages_from_events(

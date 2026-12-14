@@ -4,7 +4,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from inspect_scout._query.order_by import OrderBy
+from inspect_scout._query.order_by import OrderByNulls
 from inspect_scout._view._pagination_helpers import cursor_to_condition
 
 
@@ -24,11 +24,11 @@ class TestCursorToConditionNullHandling:
         """
         cursor: dict[str, Any] = {"timestamp": None, "scan_id": "scan-001"}
         order_columns = [
-            OrderBy("timestamp", "ASC"),
-            OrderBy("scan_id", "ASC"),
+            OrderByNulls("timestamp", "ASC", "FIRST"),
+            OrderByNulls("scan_id", "ASC", "FIRST"),
         ]
 
-        condition = cursor_to_condition(cursor, order_columns, "forward")
+        condition = cursor_to_condition(cursor, order_columns, "forward", "scan_id")
 
         # The condition should handle NULL properly, not convert to ""
         # This test will fail because the current implementation uses `or ""`
@@ -44,11 +44,11 @@ class TestCursorToConditionNullHandling:
         """
         cursor: dict[str, Any] = {"count": 0, "scan_id": "scan-001"}
         order_columns = [
-            OrderBy("count", "ASC"),
-            OrderBy("scan_id", "ASC"),
+            OrderByNulls("count", "ASC", "FIRST"),
+            OrderByNulls("scan_id", "ASC", "FIRST"),
         ]
 
-        condition = cursor_to_condition(cursor, order_columns, "forward")
+        condition = cursor_to_condition(cursor, order_columns, "forward", "scan_id")
 
         # The condition should contain 0, not ""
         # This test will fail because the current implementation uses `or ""`

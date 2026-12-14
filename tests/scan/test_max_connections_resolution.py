@@ -219,7 +219,7 @@ def test_connection_pool(
 
 
 def test_a_resumed_scan_re_derives_the_limit() -> None:
-    # The spec records the model's own config, which carries no max_connections, so a
+    # The spec records the scan's own config, which carries no max_connections, so a
     # resumed scan has to re-derive the limit rather than inherit its absence and
     # fall through to the batch ceiling. The cap is given explicitly, and matches
     # neither default, because since #696 a batch scan's own default *is* the

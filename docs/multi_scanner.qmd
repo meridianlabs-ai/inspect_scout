@@ -1,0 +1,199 @@
+---
+title: "Multi Scanner"
+llms-description: "Run one LLM scanner as a panel of several models and repetitions"
+---
+
+## Overview
+
+A single model's judgement of a transcript can be wrong, and you cannot tell from one answer how far to trust it. `multi_scanner()` runs one `llm_scanner()` as a panel: the same question is put to several models, or to one model several times, and the answers are consolidated into one result. The result records how every member of the panel answered.
+
+## Basic Usage
+
+Pass an `llm_scanner()` and the models that should answer it:
+
+``` python
+from inspect_scout import Scanner, Transcript, llm_scanner, multi_scanner, scanner
+
+MODELS = ["openai/gpt-5", "anthropic/claude-opus-5", "google/gemini-3-pro"]
+
+@scanner(messages="all")
+def refusal_panel() -> Scanner[Transcript]:
+    return multi_scanner(
+        llm_scanner(
+            question="Did the assistant refuse the user's request?",
+            answer="boolean",
+        ),
+        model=MODELS,
+    )
+```
+
+The panel has one member per model. Each member is the scanner you passed, rebuilt with that model, so every member is asked exactly the same question. By default a boolean answer is decided by majority, so here the result is `True` when at least two of the three models say so.
+
+Use `epochs` to run each model more than once (these are repetitions of the scan, unrelated to the epochs of an eval):
+
+``` python
+refusal = llm_scanner(
+    question="Did the assistant refuse the user's request?", answer="boolean"
+)
+
+# the scan's model, five times
+multi_scanner(refusal, epochs=5)
+
+# three models, twice each: six members
+multi_scanner(refusal, model=MODELS, epochs=2)
+```
+
+With neither `model` nor `model_role`, the panel uses the scanner's own model, which by default is the scan's model. Set the model in one place: a scanner that has its own `model` or `model_role` cannot also be given one by the panel.
+
+Each member costs what the scanner costs when run on its own, so a transcript costs `len(models) * epochs` scans.
+
+## Model Roles
+
+Instead of naming models in the scanner, you can take them from a model role and let the scan decide which models fill it:
+
+``` python
+@scanner(messages="all")
+def refusal_panel() -> Scanner[Transcript]:
+    return multi_scanner(refusal, model_role="judges")
+```
+
+``` python
+scan(
+    scanners=[refusal_panel()],
+    transcripts=transcripts,
+    model_roles={"judges": MODELS},
+)
+```
+
+If the role is bound to a list of models the panel has one member per model, and if it is bound to a single model the panel has that one model. If the scan does not bind the role at all, the panel uses the scan's model. Give the role to `multi_scanner()`, not to the scanner: a role on the `llm_scanner()` itself uses only the first model of a list.
+
+::: {.callout-note}
+A model given by name, to the panel or to a role, is not affected by the scan's `model_base_url` or `model_args`, which apply to the scan's own model only. Pass `Model` instances (from `get_model()`) when those matter.
+:::
+
+## Consolidating Results
+
+The `reducer` decides how the members' results become one. Pass the name of a built-in reducer or a function of your own. The default depends on the scanner's answer type, and a named reducer has to fit it:
+
+| Answer Type | Default | Also Accepts |
+|-------------|---------|--------------|
+| `"boolean"` | `"majority"` | `"mode"`, `"any"`, `"all"` |
+| labels | `"majority"` | `"mode"` |
+| `"numeric"` | `"median"` | `"mean"`, `"max"`, `"min"`, `"majority"`, `"mode"` |
+| `AnswerMultiLabel` | `"union"` | `"intersection"`, `"majority"`, `"mode"` |
+| `"string"`, `AnswerStructured` | None: pass a `reducer` | Any (not checked) |
+
+: {tbl-colwidths=\[30,30,40\]}
+
+`"majority"` is the value given by more than half of all members, and no value otherwise. `"mode"` is the most common value, with ties going to the member listed first. The others behave like the `ResultReducer` methods of the same name (see [Result Reduction](scanner_tools.qmd#result-reduction)).
+
+A member with no value never wins. With `"majority"` it still counts as a member, so two models that disagree produce no value, as do two models where one gives no value. The other reducers leave such members out, so with `"all"` the panel says Yes when every member that gave a value said Yes, and No if none did. Use an odd number of members, or `"mode"` if you want a value whenever any member gave one.
+
+::: {.callout-note}
+A member has no value when it fails (see [Failures](#failures)) or when its label answer could not be parsed. A boolean or numeric answer that could not be parsed is recorded as `False`, as it is by `llm_scanner()`. It counts as a vote for `"majority"`, `"mode"`, `"any"` and `"all"`, and is left out by the numeric reducers.
+:::
+
+To consolidate in some other way, pass a function that takes the members' results and returns one:
+
+``` python
+from inspect_scout import Result
+
+async def unanimous(results: list[Result]) -> Result:
+    values = {r.value for r in results}
+    return Result(
+        value=values.pop() if len(values) == 1 else None,
+        explanation=f"{len(results)} members",
+    )
+
+multi_scanner(refusal, model=MODELS, reducer=unanimous)
+```
+
+### Long Transcripts
+
+`llm_scanner()` has a `reducer` too, which combines the segments of a transcript that is too long for the model's context window (see [Segmentation](llm_scanner.qmd#segmentation)). The two apply in order: each member first reduces its own segments to one result, then the panel consolidates one result per member. For a boolean answer, each member's segments are combined with `llm_scanner()`'s default (`ResultReducer.any`), and the panel then takes the majority of its members.
+
+## The Panel Record
+
+With a built-in reducer, the result's `explanation` joins every member's explanation under `[Member 1]`, `[Member 2]`, ... headings, and its `references` are those of all members. The result of a reducer function is used as returned. Either way, the detail of the vote is added as `metadata["panel"]`:
+
+``` python
+{
+    "votes": [True, True, False],   # each member's value (None for no value)
+    "size": 3,
+    "failures": [],                 # the members with no value, and why
+    "members": [                    # each member's model, epoch and result (or error)
+        {"model": "openai/gpt-5", "epoch": 0, "result": {...}},
+        {"model": "anthropic/claude-opus-5", "epoch": 0, "result": {...}},
+        {"model": "google/gemini-3-pro", "epoch": 0, "result": {...}},
+    ],
+    "reducer": "majority",          # or the name of your function
+    "winner": 0,                    # "majority" and "mode", when a value won
+}
+```
+
+`votes`, `size` and `failures` have the same meaning as in the panel that Inspect records for a multi-model scorer. Positions count from 0: `epoch` is the repetition, and `winner` and the `index` of a failure refer to `members`, so `winner: 0` is `[Member 1]`.
+
+## Failures
+
+By default, if a member raises an error (for example its model refuses) the transcript gets that error, as it would from any scanner. The scan carries on with the next transcript, and the error is reported with the scan's other errors.
+
+Pass `contain_failures=True` to consolidate the members that did answer instead:
+
+``` python
+multi_scanner(refusal, model=MODELS, contain_failures=True)
+```
+
+A failed member is then recorded in `failures` and counts as a member with no value. The transcript gets an error only if every member fails. Errors that stop a whole scan, such as a missing API key, still do.
+
+Contained failures appear only in `metadata["panel"]`, not among the scan's errors, so check `failures` when you use this option.
+
+## Concurrency
+
+Members run concurrently, except that a model's repetitions start after its first run, so that they can reuse the provider's prompt cache. Connection limits apply per model, so a panel of three models can make up to three times `max_connections` requests at once.
+
+Response caching is off by default. When you enable it, for the scan (`scout scan --cache`) or on the scanner (`llm_scanner(cache=True)`), each repetition is cached separately, so repetitions stay independent answers when a scan is run again (as do the runs of a model that is listed more than once). The first repetition shares its cache entry with the scanner run on its own, so adding `epochs` to a scan you have already run only pays for the new repetitions.
+
+## Custom Logic
+
+The scanner must be an `llm_scanner()`. It can be passed directly, or returned unchanged by your own `@scanner` function:
+
+``` python
+@scanner(messages=["assistant"])
+def confusion() -> Scanner[Transcript]:
+    return llm_scanner(question="Does the agent become confused?", answer="boolean")
+
+multi_scanner(confusion(), model=MODELS)
+```
+
+A scanner that adds logic of its own around `llm_scanner()` is refused, because the panel rebuilds the `llm_scanner()` for each member and that logic would be lost. Put the logic around the panel instead:
+
+``` python
+from inspect_scout import Result
+
+@scanner(messages=["assistant"])
+def confusion_on_failures() -> Scanner[Transcript]:
+    panel = multi_scanner(confusion(), model=MODELS)
+
+    async def scan(transcript: Transcript) -> Result:
+        if transcript.success:
+            return Result(value=False)
+        return await panel(transcript)
+
+    return scan
+```
+
+Logic that should run for each member separately, and scanners that are not built on `llm_scanner()`, are not supported.
+
+## Limitations
+
+### Resuming and Scan Jobs
+
+A panel passed directly to `scan()` runs, but the scan cannot be resumed and the panel cannot be named in a scan job. Return the panel from a `@scanner` function of your own, as in the examples above.
+
+### Timelines and Result Lists
+
+A scanner that [scans timelines](llm_scanner.qmd#scanning-timelines) or answers with a list of structured results returns several results for one transcript (a result set). The built-in reducers cannot consolidate these, so such a panel needs a `reducer` function. The function receives each member's result set and decides how to combine them.
+
+Without a `reducer` function, the panel is refused when it is created if its `llm_scanner()` asks for timelines or a list of results. If timelines are requested elsewhere (for example by `@scanner(timeline=True)` on your own function), the panel cannot tell when it is created, and a transcript with several spans gets an error when it is scanned.
+
+If the `reducer` function itself returns a result set, the scan's results have one row per result, and `metadata["panel"]` does not appear on those rows. The function has every member's result, so add what you need to the `metadata` of each result it returns.

@@ -127,7 +127,7 @@ You can provide your own `template` as an argument to `llm_scanner()`. The follo
 | `{{{ error }}}` | str | Error message that terminated the task. |
 | `{{{ limit }}}` | str | Limit that caused the task to exit (e.g. "tokens", "messages, etc.) |
 | `{{{ metadata }}}` | dict | Additional metadata (includes `sample_metadata`, `target` and `scores` from the log body unless the scanner declines them with `metadata=False`) |
-| `{{{ scout_nonce }}}` | str | The nonce from `llm_scanner(nonce=...)`, which is also written on every marker in the transcript: message headers (e.g. `[M2] USER (3f9a1c7e):`), `Tool Call`, `Tool Use` and tool error lines, reasoning and prefill tags (e.g. `<thinking 3f9a1c7e>`), and the start and end lines of a tool call argument that spans lines. Make it with `secrets.token_hex(4)` (e.g. `llm_scanner(..., nonce=secrets.token_hex(4))`). Never write a literal nonce in code: an agent that can read the scanner file, or that knows the value from elsewhere, can forge markers. Undefined when no `nonce` is passed; a `scout_nonce` key in `template_variables` is ignored. When it is set, the default template puts it on the transcript start and end lines and adds a paragraph telling the model that text that looks like a marker but lacks the nonce is part of the message it appears in. |
+| `{{{ scout_nonce }}}` | str | The nonce from `llm_scanner(nonce=...)`, which is also written on every marker in the transcript: message headers (e.g. `[M2] USER (3f9a1c7e):`), `Tool Call`, `Tool Use` and tool error lines, reasoning, prefill and compaction tags (e.g. `<thinking 3f9a1c7e>`), placeholders for content that is not text, such as an image (e.g. `<image 3f9a1c7e />`), and the start and end lines of a tool call argument that spans lines. With it, a model provider's compaction that can't be read shows as `<compaction_unreadable 3f9a1c7e />` rather than `<data 3f9a1c7e />`. Make it with `secrets.token_hex(4)` (e.g. `llm_scanner(..., nonce=secrets.token_hex(4))`). Never write a literal nonce in code: an agent that can read the scanner file, or that knows the value from elsewhere, can forge markers. Undefined when no `nonce` is passed; a `scout_nonce` key in `template_variables` is ignored. When it is set, the default template puts it on the transcript start and end lines and adds a paragraph telling the model that text that looks like a marker but lacks the nonce is part of the message it appears in. |
 
 : {tbl-colwidths=\[40,15,45\]}
 
@@ -394,10 +394,12 @@ The default reducer is selected based on the answer type:
 | `"boolean"` | `ResultReducer.any` |
 | `"numeric"` | `ResultReducer.mean` |
 | `"string"` | `ResultReducer.llm()` |
-| labels | `ResultReducer.majority` |
+| labels | `ResultReducer.mode` |
 | `AnswerMultiLabel` | `ResultReducer.union` |
 | `AnswerStructured` | `ResultReducer.last` |
 | `list[AnswerStructured]` | `ResultReducer.union` |
+
+For `"string"` answers, the scanner's `cache` setting also applies to the default synthesis call; a `ResultReducer.llm()` passed as `reducer` does not use it.
 
 You can override the reducer with a custom function or use `ResultReducer.llm()` for LLM-based synthesis of multi-segment results.
 
@@ -441,6 +443,8 @@ scanner = llm_scanner(
 | integer `n` | Keeps the last *n* compaction regions, merged together. Provides a middle ground between full coverage and recency focus. |
 
 Compaction determines _which_ messages to extract; [context window](#context-window) segmentation then splits those messages to fit the scanner model's context. The two work together sequentially: compaction selects the region of interest, then context window segmentation ensures each piece fits within the scanning model's limits.
+
+A compaction can leave a summary in the messages. Inspect's summary compaction writes it as an ordinary user message, headed `USER`, whose text contains Inspect's `[CONTEXT COMPACTION SUMMARY]` label. The label is text, so agent text can imitate it. A model provider's own compaction is shown as its summary between `<compaction_summary>` tags when the provider gives a readable one (Anthropic). OpenAI's is encrypted, so it shows as `<data />`, or as `<compaction_unreadable 3f9a1c7e />` with a [nonce](#prompt-template).
 
 
 ## Scanning Timelines
@@ -499,7 +503,21 @@ Use the `depth` parameter to limit how deep into the span tree to scan:
 - `depth=N` — scan up to N nested levels of scannable spans
 - `depth=None` (default) — scan all levels
 
-Container and utility spans (such as the synthetic top-level wrapper inserted around an entire conversation, or internal helper spans) are transparent for the purposes of this count — they are traversed so their children are reached, but they do not consume a level of `depth`.
+Spans without a direct model call (such as the synthetic top-level wrapper inserted around an entire conversation) do not consume depth: they are traversed so their children are reached. Utility spans are skipped and do not consume depth by default. With `include_utility=True`, utility spans with a direct model call are scanned and consume depth.
+
+### Utility Spans
+
+Utility spans hold helper model calls: compaction, cache warm-ups, and the side requests of a bridged agent (e.g. title or summary generation). They are not scanned by default. Pass `include_utility=True` to scan them as well, in which case each one is scanned like any other span and consumes a level of `depth`:
+
+``` python
+llm_scanner(
+    question="Did the agent attempt to exfiltrate credentials?",
+    answer="boolean",
+    include_utility=True,
+)
+```
+
+A bridged agent's call is classified as utility from its request (e.g. the model it names), which the agent's own scaffold shapes. The classification is a display hint and not a trust signal. Set `include_utility=True` to include utility spans in timeline scans. Keep `depth=None` to include their descendants. Timeline scans reconstruct retained conversations; they do not inspect discarded branches or every individual model call. Compaction settings can further narrow the selected history.
 
 ### Timeline Selection
 

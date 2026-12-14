@@ -20,6 +20,7 @@ import contextlib
 import logging
 import multiprocessing
 import signal
+import sys
 import time
 import traceback
 from multiprocessing.context import SpawnProcess
@@ -300,7 +301,7 @@ def multi_process_strategy(
                             except Exception:
                                 # A failing handler or filter must not end the scan.
                                 # The record is lost for it and the handlers after it.
-                                if logging.raiseExceptions:
+                                if logging.raiseExceptions and sys.stderr:
                                     # Nor must a stderr that cannot be written to.
                                     with contextlib.suppress(Exception):
                                         traceback.print_exc()

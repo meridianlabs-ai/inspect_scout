@@ -1,8 +1,4 @@
-"""Log records from worker processes reach the handlers attached in the parent.
-
-NOTE: no ``from __future__ import annotations``: Scout's implicit-loader
-detection compares the scanner's parameter annotation by class identity.
-"""
+"""Log records from worker processes reach the handlers attached in the parent."""
 
 import asyncio
 import io
@@ -18,6 +14,7 @@ from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_scout import Result, Scanner, Status, scan, scanner, transcripts_db
 from inspect_scout._transcript.factory import transcripts_from
 from inspect_scout._transcript.types import Transcript
+from inspect_scout._util.log import init_log
 
 pytestmark = pytest.mark.skipif(
     os.name == "nt", reason="Scout uses single process on Windows"
@@ -128,20 +125,20 @@ class _FailsOnWorkerRecords(logging.Handler):
             raise RuntimeError("the application's handler failed")
 
 
-@pytest.mark.parametrize("stderr_closed", [False, True])
+@pytest.mark.parametrize("stderr", ["working", "closed", "missing"])
 def test_a_failing_parent_handler_does_not_end_the_scan(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-    stderr_closed: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stderr: str
 ) -> None:
+    # Scout's log handler keeps the stderr it finds when it is created, on the first
+    # scan in the process. Create it before stderr is replaced.
+    init_log("warning")
+    out, err = io.StringIO(), io.StringIO()
+    if stderr == "closed":
+        err.close()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", None if stderr == "missing" else err)
     handler = _FailsOnWorkerRecords()
     logging.getLogger().addHandler(handler)
-    if stderr_closed:
-        # Then the failure cannot be reported either, which must not end the scan.
-        stderr = io.StringIO()
-        stderr.close()
-        monkeypatch.setattr(sys, "stderr", stderr)
     try:
         status = _scan_in_two_processes(tmp_path)
     finally:
@@ -149,5 +146,9 @@ def test_a_failing_parent_handler_does_not_end_the_scan(
 
     assert handler.failures
     assert status.complete
-    if not stderr_closed:
-        assert "the application's handler failed" in capsys.readouterr().err
+    assert status.summary.scanners["logging_scanner"].results == len(_TRANSCRIPT_IDS)
+    # The failure is reported on stderr when there is one, and never on stdout.
+    report = "the application's handler failed"
+    assert report not in out.getvalue()
+    if stderr == "working":
+        assert report in err.getvalue()

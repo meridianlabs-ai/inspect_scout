@@ -324,7 +324,9 @@ Codex transcripts are mapped to the database schema as follows:
 | `task_id` | Thread name (from `session_index.jsonl`), else thread ID |
 | `agent` | `"codex-cli"` |
 
-Note that imports are additive: a transcript ID that already exists in the database is not re-imported. Because resuming a Codex session appends to the same rollout file (the thread ID is unchanged), turns added after an import will not appear until you re-create the database (e.g. choose **Overwrite** when running `scout import` interactively).
+Note that imports are additive: a transcript ID that already exists in the database is not re-imported. Because resuming a Codex session appends to the same rollout file (the thread ID is unchanged), turns added after an import will not appear until you re-create the database (e.g. choose **Overwrite** when running `scout import` interactively). The same holds for a review run after its thread was imported, since the review belongs to that thread's transcript. A review imported without its thread (by thread ID, or in a time range its thread is outside of) is its own transcript, and a later import that includes both stores it again inside the thread's transcript.
+
+When [scanning timelines](llm_scanner.qmd#scanning-timelines), a `/review` that answers in a single model call is classified as a [utility span](llm_scanner.qmd#utility-spans) and is not scanned by default. Pass `include_utility=True` to scan it.
 
 
 ## Harbor

@@ -8,9 +8,10 @@
 > from `inspect_swe._codex_cli._events`). Sections 1–3 are the research as
 > of August 2026, and section 1 describes the Claude Code importer as it
 > was then. Section 6 records the decisions, including the ones made after
-> the proposal. Fixtures were cross-validated against
-> the real codex 0.146.1 binary (`codex exec resume <thread-id>` loads every
-> fixture without parse errors). Notable deltas from the plan below:
+> the proposal. The legacy-history fixtures were cross-validated against
+> the real codex 0.146.1 binary (`codex exec resume <thread-id>` loads each
+> of them without parse errors). The paginated fixtures follow rollouts
+> that codex 0.171 to 0.177 wrote and the codex 0.177.3 source. Notable deltas from the plan below:
 > `thread_rolled_back` carries `num_turns` (user turns to drop), so rollback
 > replay tracks user-turn start indices; hosted `web_search_call` items have
 > no output item and emit self-contained tool spans; `token_count` events
@@ -317,7 +318,7 @@ Transcript field mapping:
 | `date` | session_meta `timestamp` (fall back to first line timestamp) |
 | `task_set` | session_meta `cwd` |
 | `task_id` | thread name from `session_index.jsonl` if present, else thread id |
-| `model` | first `turn_context.model` (metadata records changes). A thread that only hosts a review has none and takes the review's model |
+| `model` | model of the thread's own first response. A thread that only hosts a review has none and takes the review's model |
 | `total_tokens` | sum of per-ModelEvent usage (from `token_usage_record`, or `token_count.last` in a legacy thread), cross-checked against final cumulative |
 | `metadata` | `cwd`, `git` (branch/commit/url), `cli_version`, `originator`, `source`, `forked_from_id`, `history_mode`, `model_provider` |
 
@@ -354,7 +355,8 @@ token counts and ids chosen so tests assert `== 300`, not `> 0`):
   encrypted compaction
 - interrupted turn (`turn_aborted`, dangling function_call) → flushed pending
   tool
-- review thread (`source: {subagent: "review"}`) → standalone transcript;
+- review thread (`source: {subagent: "review"}`) → agent span in the
+  parent that names it, standalone transcript otherwise (decision 9);
   thread_spawn multi-agent pair → nested agent span
 - copied fork (second `session_meta` mid-file, `forked_from_id`) — first meta
   wins; referenced fork (`history_base`) → parent backfill incl. the
@@ -435,12 +437,21 @@ Decisions made after the proposal:
    parent records that a review ran and not which thread ran it, so that
    review thread imports standalone. So does one whose parent is not among
    the rollouts being imported (another date directory, a time window, a
-   single `session_id`), since no transcript of that import would hold it.
-   `codex exec review` starts a thread that makes no model
-   call of its own: the review it hosts is that transcript's conversation
-   and gives it its model. A review that codex stopped in has its span
-   too, closed where the next review starts or the file ends. Internal
-   threads (compaction, memory consolidation) are skipped.
+   single `session_id`), since no transcript of that import would hold it,
+   and one whose parent is in another Codex home, where the parent's
+   lookup cannot find it. `codex exec review` starts a thread that makes
+   no model call of its own: the reviews it hosts are that transcript's
+   conversation, in order, and the first gives it its model. A review that
+   codex stopped in has its span too, closed where the next review starts
+   or the file ends. Internal threads (compaction, memory consolidation,
+   approval review) are skipped.
+
+   Where a review lands depends on what the import selects, and imports
+   are additive (decision 8), so two cases follow. A review made after its
+   parent was imported is not stored, like the turns of a resumed session.
+   A review imported alone is stored again, inside its parent, when a later
+   import selects both. The alternatives lose the first case too: a stored
+   transcript is never rewritten, whatever identity the review has.
 10. **Messages come from root-scoped events, not `timeline.root`.** This
     differs from the Claude Code source. `timeline_build` can classify a
     post-compaction model call as a utility agent when its refreshed system
@@ -531,7 +542,7 @@ Decisions made after the proposal:
       message in the model's next input, and the call's tool event keeps
       its first output.
 
-    Imported this way, the token totals of all 385 local transcripts equal
+    Imported this way, the token totals of all 386 local transcripts equal
     codex's own `thread_token_usage`, including a thread with three
     compactions.
 
@@ -539,9 +550,10 @@ Not read yet:
 
 - `additional_tools` items (the tool definitions sent to the model), so
   `ModelEvent.tools` is empty.
-- `world_state` lines, and the exit code and untruncated output in
-  `CommandExecution` items. A failed command is an error on its
-  `ToolEvent` only in the oldest output format.
+- `world_state` lines, the exit code and untruncated output in
+  `CommandExecution` items, and the status and error in `McpToolCall`
+  items. A failed command is an error on its `ToolEvent` only in the
+  oldest output format.
 - A nested child's own `history_base`. A fork imported standalone resolves
   it, through every generation of a fork of a fork. A child loaded for its
   parent's transcript does not.
@@ -587,4 +599,48 @@ Not read yet:
   ends with the turn it removed.
 - The rollout codex writes when a thread is reverted
   (`rollout-<ts>-<thread-id>_<rollout-id>.jsonl`). Codex keeps the old
-  file, and the importer reads only that one. No local file has the name.
+  file, and the importer reads only that one, so the thread still ends
+  with the turns the revert discarded. A fork of the reverted thread names
+  the new file's rollout id as its `history_base`. The importer does not
+  find it and warns: the fork imports without the history it inherited, or
+  not at all if it made no turn of its own. No local file has the name.
+- Where a fork's inherited history spawned a sub-agent, the fork's
+  transcript holds all of that sub-agent's rollout, with the work it did
+  after the fork point and its tokens.
+- A message recorded after the thread's last model response: a prompt
+  whose turn ended in an error or an interrupt before the model answered,
+  or a review's result in a thread that made no later call.
+  `Transcript.messages` is the input and output of the last model call,
+  so it ends before them. The events keep them.
+- Tool outputs as the model saw them. Codex cuts an output that is longer
+  than the limit its line records before it sends it, and the rollout
+  keeps the full text. `ModelEvent.input` has the full text. No local
+  output is over its limit.
+- A `role: system` message. Codex leaves it out of the model's history,
+  and it imports as a system message.
+- A `reasoning` item that a compaction keeps, and the summarization prompt
+  codex appends to the input of the call that makes a local compaction.
+- A legacy response that codex retried after a partial stream. The
+  `token_count` codex repeats for the retry is counted as well.
+
+What a scanner that reads events sees:
+
+`Transcript.messages` is what a scanner reads by default. A scanner that
+asks for events or timelines gets its messages from `timeline_build`, and
+Inspect's timeline infers utility agents from the shape of the events.
+Three inferences change what such a scanner reads unless it sets
+`include_utility`:
+
+- A review run inside the thread it reviews (`/review`) that answers in
+  one model call, or in two around one tool call, has its own system
+  prompt under a parent with a tool loop. The timeline marks its agent
+  span as a utility agent. A review that `codex exec review` hosts is not
+  affected, since its host calls no tools.
+- The call that makes a compaction has `origin="compaction"` and is a
+  utility call, as in an Inspect log of a native compaction. The last tool
+  output before the compaction is in that call's input only.
+- A model call after a compaction whose system prompt differs from the
+  thread's first one is a utility call (decision 10).
+
+The events hold the explicit agent span and the compaction event in every
+case. Changing the inference is a change to inspect_ai's timeline.

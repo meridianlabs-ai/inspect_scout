@@ -85,7 +85,7 @@ def get_source_uri(session_file: Path, fragment_id: str | None = None) -> str:
         fragment_id: Optional identifier appended as a URI fragment (e.g. a
             transcript id within the file).
     """
-    uri = f"file://{session_file}"
+    uri = session_file.absolute().as_uri()
     if fragment_id:
         uri += f"#{fragment_id}"
     return uri

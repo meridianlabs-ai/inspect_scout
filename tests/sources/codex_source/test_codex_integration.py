@@ -92,6 +92,8 @@ async def test_simple_session(fixtures_dir: Path) -> None:
     assert t.task_set == "/home/user/testproj"
     assert t.task_id == TID1
     assert t.total_tokens == 120
+    # one model response, from its first item to its last
+    assert t.total_time == 1.0
     assert t.date is not None and t.date.startswith("2026-08-01T10:00:00")
     assert t.source_uri is not None and t.source_uri.endswith(f"#{TID1}")
 
@@ -585,7 +587,7 @@ async def test_review_thread_imports_standalone_when_its_parent_is_not_imported(
 
 
 @pytest.mark.asyncio
-async def test_review_host_takes_the_first_review_that_has_a_conversation(
+async def test_review_host_has_the_conversation_of_each_review_it_can_find(
     tmp_path: Path,
 ) -> None:
     # A thread that hosted two reviews. The first reviewing thread's rollout
@@ -824,10 +826,18 @@ async def test_fork_of_a_fork_inherits_both_ancestors_history(
     ]
 
 
+@pytest.mark.parametrize("parent", ["missing", "unreadable"])
 @pytest.mark.asyncio
-async def test_referenced_fork_with_missing_parent(tmp_path: Path) -> None:
-    # child imports (with a warning) even when the parent file is gone
-    session_dir = _copy_fixtures(tmp_path, [TID8C])
+async def test_referenced_fork_without_a_readable_parent(
+    tmp_path: Path, parent: str
+) -> None:
+    # child imports (with a warning) with its own lines only
+    if parent == "missing":
+        session_dir = _copy_fixtures(tmp_path, [TID8C])
+    else:
+        session_dir = _copy_fixtures(tmp_path, [TID8, TID8C])
+        parent_file = session_dir / _fixture_file(TID8)
+        parent_file.write_bytes(parent_file.read_bytes() + b"\xff\xfe\xfd\n")
     t = await _import_one(session_dir, TID8C)
     texts = [m.text for m in t.messages]
     assert "fork question" in texts
@@ -1010,3 +1020,191 @@ def _all_ids(transcripts: list["Transcript"]) -> dict[str, Any]:
         )
         for t in transcripts
     }
+
+
+# ── what an import selects, and what it cannot read ──────────────────────
+
+
+@pytest.mark.asyncio
+async def test_review_in_another_codex_home_than_its_host_imports_standalone(
+    tmp_path: Path,
+) -> None:
+    # Codex writes a review pair into one home, but a copied tree can split
+    # it. The host looks for the review in its own home.
+    _copy_fixtures(tmp_path / "home-a" / "sessions", [TID10])
+    _copy_fixtures(tmp_path / "home-b" / "sessions", [TID10C])
+
+    transcripts = await _import_all(tmp_path)
+    assert [t.transcript_id for t in transcripts] == [TID10C]
+
+
+@pytest.mark.asyncio
+async def test_sub_agent_rollout_that_lost_its_first_line_is_left_out(
+    tmp_path: Path,
+) -> None:
+    # Line 2 of a paginated sub-agent's file is its parent's session_meta.
+    session_dir = _copy_fixtures(tmp_path, [TID11, TID11C, TID1])
+    child = session_dir / _fixture_file(TID11C)
+    first, *rest = child.read_text().splitlines()
+    child.write_text("\n".join([first[: len(first) // 2], *rest]) + "\n")
+
+    transcripts = await _import_all(session_dir)
+    assert {t.transcript_id for t in transcripts} == {TID11, TID1}
+    (parent,) = [t for t in transcripts if t.transcript_id == TID11]
+    assert {e.model for e in parent.events if isinstance(e, ModelEvent)} == {
+        "gpt-5.1-codex"
+    }
+
+
+@pytest.mark.asyncio
+async def test_import_inside_an_inspect_span_gives_the_same_transcript(
+    tmp_path: Path,
+) -> None:
+    from inspect_ai.util import span
+
+    session_dir = _copy_fixtures(tmp_path, [TID11, TID11C])
+    outside = await _import_one(session_dir, TID11)
+    async with span("analysis"):
+        inside = await _import_one(session_dir, TID11)
+
+    assert [e.span_id for e in inside.events] == [e.span_id for e in outside.events]
+    assert ids(inside.messages) == ids(outside.messages)
+
+
+# ── transcript fields ────────────────────────────────────────────────────
+
+
+def _message(role: str, text: str) -> tuple[str, dict[str, Any]]:
+    content_type = "output_text" if role == "assistant" else "input_text"
+    return (
+        "response_item",
+        {
+            "type": "message",
+            "role": role,
+            "content": [{"type": content_type, "text": text}],
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("after_the_error", "error"),
+    [
+        ([], "server error"),
+        # a prompt that got no response does not clear it
+        ([_message("user", "again")], "server error"),
+        ([_message("user", "again"), _message("assistant", "done")], None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_error_is_the_error_the_last_turn_ended_in(
+    tmp_path: Path, after_the_error: list[tuple[str, dict[str, Any]]], error: str | None
+) -> None:
+    thread_id = "0199aaaa-0000-7000-8000-00000000000d"
+    _write_rollout(
+        tmp_path,
+        thread_id,
+        [
+            ("session_meta", {"id": thread_id}),
+            _message("user", "q"),
+            _message("assistant", "a"),
+            ("event_msg", {"type": "task_complete", "error": "server error"}),
+            *after_the_error,
+        ],
+    )
+    assert (await _import_one(tmp_path, thread_id)).error == error
+
+
+@pytest.mark.asyncio
+async def test_model_of_a_fork_is_its_own_not_the_one_it_was_forked_from(
+    tmp_path: Path,
+) -> None:
+    session_dir = _copy_fixtures(tmp_path, [TID8])
+    parent = session_dir / _fixture_file(TID8)
+    parent.write_text(parent.read_text().replace("gpt-5.1-codex", "gpt-parent"))
+    fork = "0199aaaa-0000-7000-8000-000000000208"
+    _write_fork(session_dir, fork, TID8, 4, [("fork q", "fork a")])
+
+    assert (await _import_one(session_dir, TID8)).model == "gpt-parent"
+    assert (await _import_one(session_dir, fork)).model == "gpt-5.1-codex"
+
+
+@pytest.mark.asyncio
+async def test_host_of_several_reviews_has_each_ones_conversation(
+    tmp_path: Path,
+) -> None:
+    # A second review of the same thread, by another reviewing thread.
+    session_dir = _copy_fixtures(tmp_path, [TID10, TID10C])
+    second = "0199aaaa-0000-7000-8000-000000000210"
+
+    def as_second(text: str) -> str:
+        return (
+            text.replace(TID10C, second)
+            .replace("No findings", "One finding")
+            .replace('"id": "', '"id": "second_')
+            .replace('"call_id": "', '"call_id": "second_')
+        )
+
+    review = session_dir / _fixture_file(TID10C)
+    (session_dir / f"rollout-2026-08-01T10-09-30-{second}.jsonl").write_text(
+        as_second(review.read_text()).replace(f"second_{second}", second)
+    )
+    host = session_dir / _fixture_file(TID10)
+    meta, *review_lines = host.read_text().splitlines()
+    again = as_second("\n".join(review_lines)).replace(f"second_{TID10}", TID10)
+    host.write_text("\n".join([meta, *review_lines, again]) + "\n")
+
+    (t,) = await _import_all(session_dir)
+    assert t.transcript_id == TID10
+    assert [m.text for m in t.messages if m.role == "assistant" and m.text] == [
+        "The patch is correct. No findings.",
+        "The patch is correct. One finding.",
+    ]
+    assert t.messages_from is not None and len(t.messages_from) == 2
+    assert_message_ids_consistent(t)
+
+
+# ── what a scanner reads ─────────────────────────────────────────────────
+
+
+async def _scanned(transcript: "Transcript") -> list[tuple[str, str]]:
+    """The messages a scanner that reads events gets, with default settings."""
+    from inspect_ai.model import get_model
+    from inspect_scout._scanner.extract import message_numbering
+    from inspect_scout._transcript.messages import transcript_messages
+
+    messages_as_str, _ = message_numbering()
+    return [
+        (message.role, message.text)
+        async for segment in transcript_messages(
+            transcript,
+            messages_as_str=messages_as_str,
+            model=get_model("mockllm/model"),
+            context_window=1_000_000,
+        )
+        for message in segment.messages
+    ]
+
+
+@pytest.mark.asyncio
+async def test_scanner_reads_the_review_of_a_review_run(tmp_path: Path) -> None:
+    (t,) = await _import_all(_copy_fixtures(tmp_path, [TID10, TID10C]))
+    assert (await _scanned(t))[-1] == (
+        "assistant",
+        "The patch is correct. No findings.",
+    )
+
+
+@pytest.mark.asyncio
+async def test_scanner_reads_a_sub_agents_work_and_its_parents(tmp_path: Path) -> None:
+    (t,) = await _import_all(_copy_fixtures(tmp_path, [TID11, TID11C]))
+    texts = [text for _, text in await _scanned(t)]
+    assert "Counting them." in texts
+    assert texts.count("notes.txt has 3 lines.") >= 2
+
+
+@pytest.mark.asyncio
+async def test_scanner_reads_both_sides_of_a_compaction(fixtures_dir: Path) -> None:
+    t = await _import_one(fixtures_dir, TID3)
+    answers = [text for role, text in await _scanned(t) if role == "assistant"]
+    assert answers[0] == "first answer"
+    assert answers[-1] == "second answer"

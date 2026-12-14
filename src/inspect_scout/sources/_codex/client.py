@@ -43,7 +43,7 @@ _ROLLOUT_FILE_RE = re.compile(
 # Errors reading a rollout file can raise: filesystem failures, corrupt zstd
 # frames, a zstd frame cut short (EOFError from the stdlib reader), and
 # non-UTF-8 content.
-_ROLLOUT_READ_ERRORS = (OSError, ZstdError, EOFError, UnicodeDecodeError)
+ROLLOUT_READ_ERRORS = (OSError, ZstdError, EOFError, UnicodeDecodeError)
 
 
 def default_codex_home() -> Path:
@@ -247,19 +247,30 @@ def _open_rollout_text(path: Path) -> TextIO:
 
 
 def iter_rollout_lines(path: Path) -> Iterator[dict[str, Any]]:
-    """Lazily read parsed lines from a rollout file, skipping malformed ones."""
-    try:
-        with _open_rollout_text(path) as f:
-            for parsed in iter_jsonl_values(f, path):
-                if isinstance(parsed, dict):
-                    yield parsed
-    except _ROLLOUT_READ_ERRORS as e:
-        logger.warning(f"Failed to read rollout file {path}: {e}")
+    """Lazily read parsed lines from a rollout file, skipping malformed ones.
+
+    Raises:
+        OSError, ZstdError, EOFError, UnicodeDecodeError: The file cannot be
+            read, possibly after some of its lines were yielded.
+    """
+    with _open_rollout_text(path) as f:
+        for parsed in iter_jsonl_values(f, path):
+            if isinstance(parsed, dict):
+                yield parsed
 
 
 def read_rollout_lines(path: Path) -> list[dict[str, Any]]:
-    """Read all lines from a rollout file, skipping malformed ones."""
-    return list(iter_rollout_lines(path))
+    """Read all lines from a rollout file, skipping malformed ones.
+
+    A file that cannot be read to its end gives no lines. Imports only add,
+    so the part before the error would stay a transcript after the file is
+    whole again.
+    """
+    try:
+        return list(iter_rollout_lines(path))
+    except ROLLOUT_READ_ERRORS as e:
+        logger.warning(f"Skipping rollout file that cannot be read: {path}: {e}")
+        return []
 
 
 def peek_first_line(path: Path) -> dict[str, Any] | None:
@@ -279,7 +290,7 @@ def peek_first_line(path: Path) -> dict[str, Any] | None:
                 except json.JSONDecodeError:
                     return None
                 return parsed if isinstance(parsed, dict) else None
-    except _ROLLOUT_READ_ERRORS as e:
+    except ROLLOUT_READ_ERRORS as e:
         logger.warning(f"Could not read rollout file {path}: {e}")
     return None
 

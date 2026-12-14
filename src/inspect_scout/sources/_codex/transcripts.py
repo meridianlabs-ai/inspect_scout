@@ -13,14 +13,15 @@ forked_from_id / parent_thread_id.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from itertools import chain
 from logging import getLogger
 from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncIterator, Iterator
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Iterator
 
-from inspect_ai.event import Event, SpanBeginEvent
+from inspect_ai.event import Event, InfoEvent, ModelEvent, SpanBeginEvent
 
 if TYPE_CHECKING:
     from inspect_scout import Transcript
@@ -39,6 +40,7 @@ from inspect_swe._codex_cli._events import (
 from .._util import get_source_uri, total_active_time
 from .client import (
     CODEX_SOURCE_TYPE,
+    ROLLOUT_READ_ERRORS,
     RolloutFinder,
     codex_home_for,
     discover_rollout_files,
@@ -72,7 +74,7 @@ async def codex(
     names the review thread. Any other review thread (its parent is not
     being imported, or was written by older codex) is imported as a
     standalone transcript. Internal threads (compaction, memory
-    consolidation) are skipped.
+    consolidation, approval review) are skipped.
 
     Forked threads are imported as separate transcripts, with
     ``forked_from_id`` recorded in metadata. Threads that inherit a parent
@@ -123,6 +125,10 @@ async def codex(
     finders: dict[tuple[Path, ...], RolloutFinder] = {}
     imported_path = user_path(path) if path is not None else None
 
+    def finder_for(rollout_file: Path) -> RolloutFinder:
+        roots = tuple(related_rollout_roots(rollout_file, imported_path))
+        return finders.setdefault(roots, RolloutFinder(list(roots)))
+
     for rollout_file in rollout_files:
         if limit is not None and count >= limit:
             return
@@ -136,11 +142,10 @@ async def codex(
             )
             continue
 
-        if not _imports_standalone(meta, rollout_file, importing):
+        if not _imports_standalone(meta, rollout_file, importing, finder_for):
             continue
 
-        roots = tuple(related_rollout_roots(rollout_file, imported_path))
-        finder = finders.setdefault(roots, RolloutFinder(list(roots)))
+        finder = finder_for(rollout_file)
         thread_names = (
             _thread_names(rollout_file, names_by_home)
             if default_names is None
@@ -167,7 +172,10 @@ def _thread_names(
 
 
 def _imports_standalone(
-    meta: SessionMetaEvent, rollout_file: Path, importing: dict[str, Path]
+    meta: SessionMetaEvent,
+    rollout_file: Path,
+    importing: dict[str, Path],
+    finder_for: Callable[[Path], RolloutFinder],
 ) -> bool:
     """Whether a rollout becomes a transcript of its own.
 
@@ -177,7 +185,7 @@ def _imports_standalone(
     """
     kind = meta.thread_kind()
     nested = kind == "spawned" or (
-        kind == "review" and _held_by_parent(meta, importing)
+        kind == "review" and _held_by_parent(meta, importing, finder_for)
     )
     if nested or kind == "internal":
         logger.debug(f"Skipping {kind} rollout: {rollout_file}")
@@ -185,16 +193,21 @@ def _imports_standalone(
     return True
 
 
-def _held_by_parent(meta: SessionMetaEvent, importing: dict[str, Path]) -> bool:
+def _held_by_parent(
+    meta: SessionMetaEvent,
+    importing: dict[str, Path],
+    finder_for: Callable[[Path], RolloutFinder],
+) -> bool:
     """Whether this import nests a review thread in its parent's transcript.
 
-    The parent has to be one of the rollouts being imported, and its
-    rollout has to name the review thread.
+    The parent has to be one of the rollouts being imported, its rollout
+    has to name the review thread, and the review's rollout has to be
+    where the parent's conversion looks for it.
     """
     if meta.thread_id is None or meta.parent_thread_id is None:
         return False
     parent_file = importing.get(meta.parent_thread_id)
-    if parent_file is None:
+    if parent_file is None or finder_for(parent_file).find(meta.thread_id) is None:
         return False
     parent_events = parse_rollout_events(read_rollout_lines(parent_file))
     return meta.thread_id in review_thread_ids(parent_events)
@@ -247,9 +260,16 @@ def _inherited_lines(
         if parent_meta is not None
         else []
     )
-    return history_prefix(
-        chain(inherited, iter_rollout_lines(parent_file)), base.end_ordinal_exclusive
-    )
+    try:
+        return history_prefix(
+            chain(inherited, iter_rollout_lines(parent_file)),
+            base.end_ordinal_exclusive,
+        )
+    except ROLLOUT_READ_ERRORS as e:
+        logger.warning(
+            f"Parent rollout for history_base unreadable: {parent_file}: {e}"
+        )
+        return []
 
 
 async def _create_transcript(
@@ -263,7 +283,7 @@ async def _create_transcript(
     from inspect_ai.event import timeline_build
 
     from inspect_scout import Transcript
-    from inspect_scout._transcript.messages import span_conversation
+    from inspect_scout._transcript.messages import SpanConversation, span_conversation
 
     thread_id = meta.thread_id or rollout_thread_id(rollout_file)
     if thread_id is None:
@@ -286,11 +306,15 @@ async def _create_transcript(
     conversation = span_conversation(root_events, compaction="all")
     if not conversation.messages:
         # `codex exec review` starts a thread that makes no model call of
-        # its own: the review it hosts is the conversation.
-        for agent_events in _top_level_agent_events(scout_events):
-            conversation = span_conversation(agent_events, compaction="all")
-            if conversation.messages:
-                break
+        # its own: the reviews it hosts are the conversation, in order.
+        hosted = [
+            span_conversation(agent_events, compaction="all")
+            for agent_events in _top_level_agent_events(scout_events)
+        ]
+        conversation = SpanConversation(
+            messages=[m for review in hosted for m in review.messages],
+            model_events=[e for review in hosted for e in review.model_events],
+        )
     messages = conversation.messages
 
     # Skip transcripts with no messages (e.g. context-only threads)
@@ -323,13 +347,25 @@ async def _create_transcript(
         message_count=len(messages),
         total_tokens=total_tokens if total_tokens > 0 else None,
         total_time=total_time if total_time > 0 else None,
-        error=None,
+        error=_final_turn_error(root_events),
         limit=None,
         messages=messages,
         messages_from=[e.uuid for e in conversation.model_events if e.uuid] or None,
         events=scout_events,
         metadata=_extract_metadata(meta),
     )
+
+
+def _final_turn_error(root_events: list[Event]) -> str | None:
+    """The error the thread's last turn ended in, if no model call came after."""
+    for event in reversed(root_events):
+        if isinstance(event, ModelEvent):
+            return None
+        if isinstance(event, InfoEvent) and isinstance(event.data, dict):
+            if event.data.get("type") == "turn_error":
+                error = event.data.get("error")
+                return error if isinstance(error, str) else json.dumps(error)
+    return None
 
 
 def _top_level_agent_events(events: list[Event]) -> Iterator[list[Event]]:

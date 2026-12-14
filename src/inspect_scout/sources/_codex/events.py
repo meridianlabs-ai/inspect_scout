@@ -13,12 +13,13 @@ from inspect_ai.event import Event
 from inspect_swe._codex_cli._events import (
     RolloutEvent,
     parse_rollout_events,
+    parse_session_meta,
 )
 from inspect_swe._codex_cli._events import (
     process_rollout_events as _swe_process_rollout_events,
 )
 
-from .client import RolloutFinder, read_rollout_lines
+from .client import RolloutFinder, peek_first_line, read_rollout_lines
 
 logger = getLogger(__name__)
 
@@ -40,6 +41,17 @@ async def process_rollout_events(
         child_file = finder.find(thread_id)
         if child_file is None:
             logger.debug(f"Child rollout not found for thread: {thread_id}")
+            return []
+        # A sub-agent's file goes on with a copy of its parent's history,
+        # session_meta included. Without its own first line, conversion
+        # would take the parent's identity and nest the parent in itself.
+        first_line = peek_first_line(child_file)
+        meta = parse_session_meta(first_line) if first_line is not None else None
+        if meta is None or meta.thread_id != thread_id:
+            logger.warning(
+                f"Skipping child rollout that does not start with its own "
+                f"session_meta line: {child_file}"
+            )
             return []
         raw_lines = read_rollout_lines(child_file)
         if not raw_lines:

@@ -227,6 +227,20 @@ def test_read_truncated_zst_rollout_does_not_raise(tmp_path: Path, kept: float) 
     peek_first_line(truncated)
 
 
+def test_rollout_that_cannot_be_read_to_its_end_gives_no_lines(tmp_path: Path) -> None:
+    # Imports only add, so the lines before the damage would stay a
+    # transcript after the file is whole again.
+    lines = [_line("session_meta", {"id": THREAD_ID})] + [
+        _line("event_msg", {"type": "token_count", "n": n}) for n in range(2000)
+    ]
+    data = "".join(json.dumps(line) + "\n" for line in lines).encode()
+    damaged = tmp_path / ROLLOUT_NAME
+    cut = len(data) * 3 // 4
+    damaged.write_bytes(data[:cut] + b"\xff\xfe\xfd" + data[cut:])
+
+    assert read_rollout_lines(damaged) == []
+
+
 def test_read_rollout_skips_malformed_lines(tmp_path: Path) -> None:
     f = tmp_path / ROLLOUT_NAME
     f.write_text(

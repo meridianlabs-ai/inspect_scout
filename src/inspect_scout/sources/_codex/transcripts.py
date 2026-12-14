@@ -32,7 +32,6 @@ from inspect_swe._codex_cli._events import (
     first_model,
     history_prefix,
     parse_rollout_events,
-    parse_session_meta,
     review_thread_ids,
     sum_model_tokens,
 )
@@ -46,13 +45,12 @@ from .client import (
     discover_rollout_files,
     iter_rollout_lines,
     load_thread_names,
-    peek_first_line,
     read_rollout_lines,
     related_rollout_roots,
     rollout_thread_id,
     user_path,
 )
-from .events import process_rollout_events
+from .events import own_session_meta, process_rollout_events
 
 logger = getLogger(__name__)
 
@@ -133,11 +131,10 @@ async def codex(
         if limit is not None and count >= limit:
             return
 
-        first_line = peek_first_line(rollout_file)
-        meta = parse_session_meta(first_line) if first_line is not None else None
+        meta = own_session_meta(rollout_file)
         if meta is None:
             logger.warning(
-                f"Skipping file without a session_meta line "
+                f"Skipping file without a session_meta line of its own "
                 f"(not a supported codex rollout): {rollout_file}"
             )
             continue
@@ -200,14 +197,19 @@ def _held_by_parent(
 ) -> bool:
     """Whether this import nests a review thread in its parent's transcript.
 
-    The parent has to be one of the rollouts being imported, its rollout
-    has to name the review thread, and the review's rollout has to be
-    where the parent's conversion looks for it.
+    The parent has to be one of the rollouts being imported and start with
+    its own ``session_meta``, its rollout has to name the review thread,
+    and the review's rollout has to be where the parent's conversion looks
+    for it.
     """
     if meta.thread_id is None or meta.parent_thread_id is None:
         return False
     parent_file = importing.get(meta.parent_thread_id)
-    if parent_file is None or finder_for(parent_file).find(meta.thread_id) is None:
+    if (
+        parent_file is None
+        or own_session_meta(parent_file) is None
+        or finder_for(parent_file).find(meta.thread_id) is None
+    ):
         return False
     parent_events = parse_rollout_events(read_rollout_lines(parent_file))
     return meta.thread_id in review_thread_ids(parent_events)
@@ -253,8 +255,7 @@ def _inherited_lines(
     if parent_file is None:
         logger.warning(f"Parent rollout for history_base not found: {base.thread_id}")
         return []
-    first_line = peek_first_line(parent_file)
-    parent_meta = parse_session_meta(first_line) if first_line is not None else None
+    parent_meta = own_session_meta(parent_file)
     inherited = (
         _inherited_lines(parent_meta, finder, seen | {base.thread_id})
         if parent_meta is not None

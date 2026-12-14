@@ -210,7 +210,7 @@ def test_read_corrupt_zst_rollout_is_skipped(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("kept", [0.1, 0.5, 0.9])
-def test_read_truncated_zst_rollout_does_not_raise(tmp_path: Path, kept: float) -> None:
+def test_read_truncated_zst_rollout_gives_no_lines(tmp_path: Path, kept: float) -> None:
     """A .zst cut off mid-frame (still being written, partly copied) is not fatal."""
     import zstandard
 
@@ -223,7 +223,7 @@ def test_read_truncated_zst_rollout_does_not_raise(tmp_path: Path, kept: float) 
     truncated = tmp_path / (ROLLOUT_NAME + ".zst")
     truncated.write_bytes(whole[: int(len(whole) * kept)])
 
-    assert len(read_rollout_lines(truncated)) < len(lines)
+    assert read_rollout_lines(truncated) == []
     peek_first_line(truncated)
 
 

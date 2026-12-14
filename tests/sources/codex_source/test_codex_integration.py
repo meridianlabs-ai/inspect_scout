@@ -1039,17 +1039,31 @@ async def test_review_in_another_codex_home_than_its_host_imports_standalone(
 
 
 @pytest.mark.asyncio
-async def test_sub_agent_rollout_that_lost_its_first_line_is_left_out(
+async def test_review_whose_host_lost_its_first_line_imports_standalone(
     tmp_path: Path,
+) -> None:
+    session_dir = _copy_fixtures(tmp_path, [TID10, TID10C])
+    host = session_dir / _fixture_file(TID10)
+    host.write_text("".join(host.read_text().splitlines(keepends=True)[1:]))
+
+    transcripts = await _import_all(session_dir)
+    assert [t.transcript_id for t in transcripts] == [TID10C]
+
+
+@pytest.mark.parametrize("first_line", ["cut short", "gone"])
+@pytest.mark.asyncio
+async def test_sub_agent_rollout_that_lost_its_first_line_is_left_out(
+    tmp_path: Path, first_line: str
 ) -> None:
     # Line 2 of a paginated sub-agent's file is its parent's session_meta.
     session_dir = _copy_fixtures(tmp_path, [TID11, TID11C, TID1])
     child = session_dir / _fixture_file(TID11C)
     first, *rest = child.read_text().splitlines()
-    child.write_text("\n".join([first[: len(first) // 2], *rest]) + "\n")
+    kept = [first[: len(first) // 2]] if first_line == "cut short" else []
+    child.write_text("\n".join([*kept, *rest]) + "\n")
 
     transcripts = await _import_all(session_dir)
-    assert {t.transcript_id for t in transcripts} == {TID11, TID1}
+    assert sorted(t.transcript_id for t in transcripts) == [TID1, TID11]
     (parent,) = [t for t in transcripts if t.transcript_id == TID11]
     assert {e.model for e in parent.events if isinstance(e, ModelEvent)} == {
         "gpt-5.1-codex"

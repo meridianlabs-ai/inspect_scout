@@ -238,12 +238,28 @@ def _open_rollout_text(path: Path) -> TextIO:
 
             return io.TextIOWrapper(zstd.ZstdFile(path, "rb"), encoding="utf-8")
         else:
-            import zstandard
-
-            fh = path.open("rb")
-            reader = zstandard.ZstdDecompressor().stream_reader(fh, closefd=True)
-            return io.TextIOWrapper(reader, encoding="utf-8")
+            decompressed = io.BytesIO(_decompress(path.read_bytes()))
+            return io.TextIOWrapper(decompressed, encoding="utf-8")
     return path.open("r", encoding="utf-8")
+
+
+def _decompress(data: bytes) -> bytes:
+    """Decompress a .zst file's frames, on Python before 3.14.
+
+    Raises:
+        EOFError: A frame is cut short, as 3.14's ``ZstdFile`` raises. The
+            zstandard package's stream reader ends there without an error.
+    """
+    import zstandard
+
+    frames: list[bytes] = []
+    while data:
+        frame = zstandard.ZstdDecompressor().decompressobj()
+        frames.append(frame.decompress(data))
+        if not frame.eof:
+            raise EOFError("zstd frame ends before its end-of-stream marker")
+        data = frame.unused_data
+    return b"".join(frames)
 
 
 def iter_rollout_lines(path: Path) -> Iterator[dict[str, Any]]:

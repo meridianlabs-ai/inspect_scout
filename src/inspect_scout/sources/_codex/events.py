@@ -8,10 +8,12 @@ id).
 
 from collections.abc import AsyncIterator, Sequence
 from logging import getLogger
+from pathlib import Path
 
 from inspect_ai.event import Event
 from inspect_swe._codex_cli._events import (
     RolloutEvent,
+    SessionMetaEvent,
     parse_rollout_events,
     parse_session_meta,
 )
@@ -19,9 +21,29 @@ from inspect_swe._codex_cli._events import (
     process_rollout_events as _swe_process_rollout_events,
 )
 
-from .client import RolloutFinder, peek_first_line, read_rollout_lines
+from .client import (
+    RolloutFinder,
+    peek_first_line,
+    read_rollout_lines,
+    rollout_thread_id,
+)
 
 logger = getLogger(__name__)
+
+
+def own_session_meta(rollout_file: Path) -> SessionMetaEvent | None:
+    """The ``session_meta`` a rollout starts with, if it is the file's own.
+
+    A sub-agent's file goes on with a copy of its parent's history,
+    ``session_meta`` included. A file that lost its first line starts with
+    its parent's, and would be read as the parent's thread.
+    """
+    first_line = peek_first_line(rollout_file)
+    meta = parse_session_meta(first_line) if first_line is not None else None
+    named = rollout_thread_id(rollout_file)
+    if meta is None or (named is not None and meta.thread_id != named):
+        return None
+    return meta
 
 
 async def process_rollout_events(
@@ -42,12 +64,7 @@ async def process_rollout_events(
         if child_file is None:
             logger.debug(f"Child rollout not found for thread: {thread_id}")
             return []
-        # A sub-agent's file goes on with a copy of its parent's history,
-        # session_meta included. Without its own first line, conversion
-        # would take the parent's identity and nest the parent in itself.
-        first_line = peek_first_line(child_file)
-        meta = parse_session_meta(first_line) if first_line is not None else None
-        if meta is None or meta.thread_id != thread_id:
+        if own_session_meta(child_file) is None:
             logger.warning(
                 f"Skipping child rollout that does not start with its own "
                 f"session_meta line: {child_file}"

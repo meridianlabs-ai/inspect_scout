@@ -1,5 +1,6 @@
 """Tests for condition_sql module - SQL serialization and parsing."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 
 import pytest
@@ -580,6 +581,40 @@ class TestEdgeCases:
         assert c.left == "created"
         assert c.operator == Operator.EQ
         assert c.right == datetime(2024, 1, 15, 10, 30, 0)
+
+    @pytest.mark.parametrize(
+        "sql, operator, right",
+        [
+            ("x = '2024-01-15'::date", Operator.EQ, date(2024, 1, 15)),
+            (
+                "x = DATETIME '2024-01-15 10:30'",
+                Operator.EQ,
+                datetime(2024, 1, 15, 10, 30),
+            ),
+            ("x = CAST('t' AS bool)", Operator.EQ, True),
+            ("x = 1e3", Operator.EQ, 1000.0),
+            ("NOT (x < 1)", Operator.GE, 1),
+            ("NOT (x >= 1)", Operator.LT, 1),
+            ("NOT (x IN (1, 2))", Operator.NOT_IN, [1, 2]),
+            ("NOT (NOT (x = 1))", Operator.EQ, 1),
+        ],
+    )
+    def test_simple_comparison_forms(
+        self, sql: str, operator: Operator, right: object
+    ) -> None:
+        c = condition_from_sql(sql)
+        assert (c.left, c.operator, c.right) == ("x", operator, right)
+
+    def test_blob_literal_is_unsupported(self) -> None:
+        with pytest.raises(ConditionSQLUnsupportedError):
+            condition_from_sql("x = X'ff'")
+
+    def test_parses_concurrently_from_threads(self) -> None:
+        def parse(i: int) -> object:
+            return condition_from_sql(f"x = {i}").right
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            assert list(pool.map(parse, range(2000))) == list(range(2000))
 
 
 class TestConditionAsSqlParameterized:

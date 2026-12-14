@@ -42,6 +42,7 @@ from ...._util.duckdb import (
     parquet_view,
     relation_columns,
     restrict_external_access,
+    to_arrow_table,
 )
 from ...json.load_filtered import load_filtered_transcript
 from ...transcripts import (
@@ -2083,9 +2084,9 @@ class ParquetTranscriptsDB(TranscriptsDB):
             with parquet_view(
                 self._conn, session_files, union_by_name=True
             ) as source_view:
-                table = self._conn.execute(
-                    f"SELECT * FROM {quote_identifier(source_view)}"
-                ).fetch_arrow_table()
+                table = to_arrow_table(
+                    self._conn, f"SELECT * FROM {quote_identifier(source_view)}"
+                )
 
             # 3. Write to new file(s) WITHOUT session_id using existing logic
             # Fetch batches manually since we need to write in batches

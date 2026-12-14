@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import duckdb
+import pyarrow as pa
 
 from .._query.sql import quote_identifier
 
@@ -93,6 +94,12 @@ def parquet_view(
         yield view_name
     finally:
         drop_view(conn, view_name)
+
+
+def to_arrow_table(conn: duckdb.DuckDBPyConnection, sql: str) -> pa.Table:
+    """Run a query and return its rows as an Arrow table."""
+    table: pa.Table = conn.sql(sql).to_arrow_table()
+    return table
 
 
 def relation_columns(

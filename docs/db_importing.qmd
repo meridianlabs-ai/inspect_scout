@@ -521,14 +521,14 @@ import duckdb
 from inspect_scout import transcripts_db
 
 conn = duckdb.connect("my_database.db")
-reader = conn.execute("""
+reader = conn.sql("""
     SELECT
         trace_id as transcript_id,
         messages,
         'myapp' as source_type,
         project_id as source_id
     FROM traces
-""").fetch_record_batch()
+""").to_arrow_reader()
 
 async with transcripts_db("s3://my-transcripts") as db:
     await db.insert(reader)

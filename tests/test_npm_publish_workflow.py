@@ -2,12 +2,12 @@
 
 The build job installs the ts-mono workspace, runs its checks and packs the
 viewer without the publishing id-token. The publish job holds the id-token,
-runs nothing from the repository, and uploads the packed tarball only after
-checking its members, name and version. The manifest may not set a dist-tag
-or publishConfig, and the publish command names the registry.
+runs nothing from the repository, extracts the packed tarball, checks the
+extracted files, name and version, and publishes that directory. The manifest
+may not set a dist-tag or publishConfig, and the publish command names the
+registry.
 """
 
-import gzip
 import io
 import json
 import os
@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
-from typing import Any, Literal, NamedTuple
+from typing import Any, NamedTuple
 
 import pytest
 import yaml
@@ -29,7 +29,7 @@ VIEWER_PACKAGE = REPO / "src" / "inspect_scout" / "_view" / "ts-mono" / "apps" /
 PACKAGE_NAME = "@meridianlabs/inspect-scout-viewer"
 
 # npm lifecycle scripts that `npm publish` from the package directory runs and
-# a tarball publish (or `npm pack --ignore-scripts`) does not.
+# a publish (or pack) with --ignore-scripts does not.
 PUBLISH_LIFECYCLE_SCRIPTS = {
     "prepublish",
     "prepare",
@@ -120,7 +120,8 @@ def test_publish_job_runs_nothing_from_the_repository() -> None:
     for step in steps:
         assert "pnpm" not in step.get("run", "")
     publish = next(s for s in steps if s.get("name") == "Publish to NPM")
-    assert publish["run"].startswith('npm publish "$TARBALL" --ignore-scripts')
+    assert publish["env"] == {"DIRECTORY": "${{ steps.package.outputs.directory }}"}
+    assert publish["run"].startswith('npm publish "$DIRECTORY" --ignore-scripts')
 
 
 def test_publish_job_publishes_only_a_checked_release() -> None:
@@ -137,22 +138,35 @@ def test_publish_job_publishes_only_a_checked_release() -> None:
     }
     publish = next(s for s in steps if s.get("name") == "Publish to NPM")
     assert publish["if"] == "${{ steps.npm-version.outputs.published != 'true' }}"
-    assert "${{ inputs.prerelease && '--tag beta' || '' }}" in publish["run"]
 
 
-def test_publish_command_sets_the_registry() -> None:
-    # The package check refuses a manifest with publishConfig, and the command
-    # names the registry, so the package never chooses it. A normal release
-    # passes no --tag: npm then uses latest, keeping its own checks on it.
+@pytest.mark.parametrize(
+    "prerelease,tag_args", [(False, []), (True, ["--tag", "beta"])]
+)
+def test_publish_command_sets_the_registry_and_tags_only_prereleases(
+    prerelease: bool, tag_args: list[str]
+) -> None:
+    # The package check refuses a manifest with publishConfig or a tag, and
+    # the command names the registry. A normal release passes no --tag, so npm
+    # uses latest and keeps its own checks on it.
     publish = next(s for s in job_steps("publish") if s.get("name") == "Publish to NPM")
-    command = shlex.split(publish["run"])
+    expression = "${{ inputs.prerelease && '--tag beta' || '' }}"
+    run = publish["run"].replace(expression, "--tag beta" if prerelease else "")
+    assert "${{" not in run
+    command = shlex.split(run)
     assert command[:2] == ["npm", "publish"]
     assert command[command.index("--registry") + 1] == "https://registry.npmjs.org/"
+    tags = [
+        arg
+        for i, arg in enumerate(command)
+        if arg.startswith("--tag") or command[i - 1] == "--tag"
+    ]
+    assert tags == tag_args
 
 
 def test_build_runs_prepublish_before_packing() -> None:
-    # Publishing a tarball runs no lifecycle scripts, so the build job must run
-    # prepublishOnly itself.
+    # The publish job runs no lifecycle scripts (--ignore-scripts), so the
+    # build job must run prepublishOnly itself.
     runs = [s.get("run", "") for s in job_steps("build")]
     prepublish = next(i for i, r in enumerate(runs) if "run prepublishOnly" in r)
     pack = next(i for i, r in enumerate(runs) if "npm pack" in r)
@@ -167,7 +181,7 @@ def test_build_runs_prepublish_before_packing() -> None:
 )
 def test_viewer_has_no_other_publish_lifecycle_scripts() -> None:
     # The build job runs prepublishOnly explicitly; any other publish
-    # lifecycle script would be silently skipped by the tarball publish.
+    # lifecycle script would be silently skipped by the publish job.
     scripts = json.loads((VIEWER_PACKAGE / "package.json").read_text())["scripts"]
     assert PUBLISH_LIFECYCLE_SCRIPTS & set(scripts) == {"prepublishOnly"}
 
@@ -205,21 +219,16 @@ def run_package_check(
     name: str = PACKAGE_NAME,
     tarballs: int = 1,
     members: list[tuple[tarfile.TarInfo, bytes]] | None = None,
-    raw: bytes | None = None,
 ) -> PackageCheck:
     """Run the publish job's "Check the package" script on packed tarballs.
 
-    Each tarball holds `members`, by default only `package/package.json`, or
-    is the gzipped `raw` tar stream.
+    Each tarball holds `members`, by default only `package/package.json`.
     """
     if members is None:
         members = [member("package/package.json", manifest(name, version))]
     (tmp_path / "npm-package").mkdir()
     for i in range(tarballs):
         path = tmp_path / "npm-package" / f"pkg{i}.tgz"
-        if raw is not None:
-            path.write_bytes(gzip.compress(raw))
-            continue
         with tarfile.open(path, "w:gz", format=tarfile.USTAR_FORMAT) as tar:
             for info, data in members:
                 tar.addfile(info, io.BytesIO(data) if info.isreg() else None)
@@ -245,23 +254,26 @@ def run_package_check(
 
 
 _no_package_check = sys.platform == "win32" or not (
-    shutil.which("jq") and shutil.which("python3")
+    shutil.which("jq") and shutil.which("node")
 )
+_SKIP_REASON = "needs a POSIX shell, jq and node"
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, jq and python3")
-def test_package_check_hands_npm_an_absolute_tarball_path(
+@pytest.mark.skipif(_no_package_check, reason=_SKIP_REASON)
+def test_package_check_hands_npm_an_absolute_directory(
     tmp_path: pathlib.Path,
 ) -> None:
-    # npm reads a relative `dir/file.tgz` as a GitHub `user/repo` shorthand.
+    # npm reads a relative `dir/name` as a GitHub `user/repo` shorthand.
     check = run_package_check(tmp_path, "0.6.2", "0.6.2")
     assert check.returncode == 0, check.stdout
-    assert pathlib.Path(check.outputs["tarball"]).is_absolute()
+    directory = pathlib.Path(check.outputs["directory"])
+    assert directory.is_absolute()
+    assert json.loads((directory / "package.json").read_text())["version"] == "0.6.2"
     assert check.outputs["name"] == PACKAGE_NAME
     assert check.outputs["version"] == "0.6.2"
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, jq and python3")
+@pytest.mark.skipif(_no_package_check, reason=_SKIP_REASON)
 @pytest.mark.parametrize(
     "version,tag,prerelease,ok",
     [
@@ -278,7 +290,7 @@ def test_package_check_publishes_only_the_release_version(
     assert (check.returncode == 0) is ok, check.stdout
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, jq and python3")
+@pytest.mark.skipif(_no_package_check, reason=_SKIP_REASON)
 @pytest.mark.parametrize(
     "name,tarballs,error",
     [
@@ -299,7 +311,7 @@ def test_package_check_rejects_anything_but_one_viewer_tarball(
 _MANIFEST = member("package/package.json", manifest())
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, jq and python3")
+@pytest.mark.skipif(_no_package_check, reason=_SKIP_REASON)
 def test_package_check_accepts_files_under_package(tmp_path: pathlib.Path) -> None:
     members = [
         _MANIFEST,
@@ -308,16 +320,27 @@ def test_package_check_accepts_files_under_package(tmp_path: pathlib.Path) -> No
     ]
     check = run_package_check(tmp_path, "0.6.2", "0.6.2", members=members)
     assert check.returncode == 0, check.stdout
-    assert check.outputs["version"] == "0.6.2"
+    directory = pathlib.Path(check.outputs["directory"])
+    assert (directory / "lib" / "index.js").read_bytes() == b"export {};"
 
 
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, jq and python3")
+@pytest.mark.skipif(_no_package_check, reason=_SKIP_REASON)
 @pytest.mark.parametrize(
     "members,error",
     [
         pytest.param(
+            [_MANIFEST, member("package/../index.js")],
+            "Could not extract the package tarball",
+            id="unextractable",
+        ),
+        pytest.param(
+            [_MANIFEST, member("package/lib", kind=tarfile.SYMTYPE, linkname="/etc")],
+            "Package entry 'package/lib' is not a regular file or directory",
+            id="symlink",
+        ),
+        pytest.param(
             [_MANIFEST, member("other/package.json", manifest())],
-            "Package member 'other/package.json' is outside package/",
+            "Package entry 'other' is outside package/",
             id="second-manifest-outside-package",
         ),
         pytest.param(
@@ -326,41 +349,20 @@ def test_package_check_accepts_files_under_package(tmp_path: pathlib.Path) -> No
             id="second-manifest-inside-package",
         ),
         pytest.param(
-            [_MANIFEST, _MANIFEST],
-            "Package member 'package/package.json' appears more than once",
-            id="duplicate-manifest",
-        ),
-        pytest.param(
-            [_MANIFEST, member("lib/index.js")],
-            "Package member 'lib/index.js' is outside package/",
-            id="outside-package",
-        ),
-        pytest.param(
-            [_MANIFEST, member("/package/lib/index.js")],
-            "Package member '/package/lib/index.js' has an absolute path",
-            id="absolute",
-        ),
-        pytest.param(
-            [_MANIFEST, member("package/../index.js")],
-            "Package member 'package/../index.js' has an empty, '.' or '..' path component",
-            id="dot-dot",
-        ),
-        pytest.param(
-            [_MANIFEST, member("package/lib", kind=tarfile.SYMTYPE, linkname="/etc")],
-            "Package member 'package/lib' is not a regular file (type '2')",
-            id="symlink",
+            [member("package/lib/index.js")],
+            "Package has no package/package.json",
+            id="no-manifest",
         ),
         pytest.param(
             [
-                _MANIFEST,
                 member(
-                    "package/lib/index.js",
-                    kind=tarfile.LNKTYPE,
-                    linkname="package/package.json",
-                ),
+                    "package/package.json",
+                    b'{"name": "%s", "version": "0.6.2", "size": NaN}'
+                    % PACKAGE_NAME.encode(),
+                )
             ],
-            "Package member 'package/lib/index.js' is not a regular file (type '1')",
-            id="hard-link",
+            "package/package.json is not a JSON object",
+            id="manifest-not-json",
         ),
         pytest.param(
             [member("package/package.json", manifest(tag="next"))],
@@ -376,19 +378,9 @@ def test_package_check_accepts_files_under_package(tmp_path: pathlib.Path) -> No
             "package/package.json sets 'publishConfig'",
             id="manifest-publish-config",
         ),
-        pytest.param(
-            [member("package/package.json", manifest() + manifest(tag="next"))],
-            "package/package.json is not one JSON object",
-            id="manifest-two-objects",
-        ),
-        pytest.param(
-            [member("package/lib/index.js")],
-            "Package has no package/package.json",
-            id="no-manifest",
-        ),
     ],
 )
-def test_package_check_rejects_unexpected_members_and_manifest_fields(
+def test_package_check_rejects_unexpected_entries_and_manifest_fields(
     tmp_path: pathlib.Path,
     members: list[tuple[tarfile.TarInfo, bytes]],
     error: str,
@@ -397,79 +389,3 @@ def test_package_check_rejects_unexpected_members_and_manifest_fields(
     assert check.returncode != 0
     assert f"::error::{error}" in check.stdout
     assert check.outputs == {}
-
-
-def ustar(
-    info: tarfile.TarInfo,
-    data: bytes = b"",
-    fmt: Literal[0, 1, 2] = tarfile.USTAR_FORMAT,
-) -> bytes:
-    """One raw tar member: its header block(s) and its data, padded."""
-    info.size = len(data)
-    padding = bytes(-len(data) % tarfile.BLOCKSIZE)
-    return info.tobuf(format=fmt) + data + padding
-
-
-_END = bytes(2 * tarfile.BLOCKSIZE)
-
-
-def _raw_manifest() -> bytes:
-    return ustar(tarfile.TarInfo("package/package.json"), manifest())
-
-
-def _pax_path(path: str) -> tarfile.TarInfo:
-    info = tarfile.TarInfo("package/lib/index.js")
-    info.pax_headers = {"path": path}
-    return info
-
-
-@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell, jq and python3")
-@pytest.mark.parametrize(
-    "raw,error",
-    [
-        pytest.param(
-            _raw_manifest() + _END,
-            None,
-            id="plain-ustar",
-        ),
-        pytest.param(
-            _raw_manifest()
-            + bytes(tarfile.BLOCKSIZE)
-            + ustar(tarfile.TarInfo("package/lib/index.js"))
-            + _END,
-            "Package tarball has data after its end-of-archive block",
-            id="member-after-lone-zero-block",
-        ),
-        pytest.param(
-            _raw_manifest() + _END + ustar(tarfile.TarInfo("package/lib/index.js")),
-            "Package tarball has data after its end-of-archive block",
-            id="member-after-end-of-archive",
-        ),
-        pytest.param(
-            _raw_manifest()
-            + ustar(_pax_path("package/package.json"), manifest(), tarfile.PAX_FORMAT)
-            + _END,
-            "is not a regular file (type 'x')",
-            id="pax-path",
-        ),
-        pytest.param(
-            _raw_manifest()
-            + ustar(tarfile.TarInfo("package/" + "y" * 120), b"", tarfile.GNU_FORMAT)
-            + _END,
-            "Package member '././@LongLink' does not have a ustar header",
-            id="gnu-long-name",
-        ),
-    ],
-)
-def test_package_check_reads_the_archive_as_npm_does(
-    tmp_path: pathlib.Path, raw: bytes, error: str | None
-) -> None:
-    # Only plain ustar headers up to one end-of-archive block, so GNU tar and
-    # npm's tar reader see the same members with the same names.
-    check = run_package_check(tmp_path, "0.6.2", "0.6.2", raw=raw)
-    if error is None:
-        assert check.returncode == 0, check.stdout
-    else:
-        assert check.returncode != 0
-        assert error in check.stdout
-        assert check.outputs == {}

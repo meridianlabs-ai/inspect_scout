@@ -39,7 +39,7 @@ jobs:
 
   # Installs, checks and packs without id-token, so the workspace's
   # dependencies never run in a job that can publish; the publish job only
-  # uploads the packed tarball.
+  # publishes the packed files.
   build:
     name: Build npm package
     runs-on: ubuntu-latest
@@ -100,8 +100,8 @@ jobs:
         working-directory: src/inspect_scout/_view/ts-mono
         run: pnpm check
 
-      # The publish job uploads a tarball, which runs no lifecycle scripts,
-      # so the package's prepublishOnly (the library build) runs here instead.
+      # The publish job runs no lifecycle scripts (--ignore-scripts), so the
+      # package's prepublishOnly (the library build) runs here instead.
       - name: Build library
         run: pnpm run prepublishOnly
 
@@ -156,9 +156,9 @@ jobs:
           path: npm-package/
 
       # The build job chose the name and version; publish only the release
-      # being run (or, for a prerelease, a beta version). The tarball must hold
-      # only regular files under package/ and one manifest, and the manifest
-      # must not choose the dist-tag or registry.
+      # being run (or, for a prerelease, a beta version). The tarball is
+      # extracted and the extracted directory is what gets published, so npm
+      # reads the same files this step checks.
       - name: Check the package
         id: package
         env:
@@ -167,87 +167,32 @@ jobs:
         run: |
           fail() { echo "::error::$1"; exit 1; }
           shopt -s nullglob
-          # Absolute: npm reads a bare `dir/file.tgz` as a GitHub shorthand.
           TARBALLS=("$PWD"/npm-package/*.tgz)
           [ ${#TARBALLS[@]} -eq 1 ] || fail "Expected one package tarball, found ${#TARBALLS[@]}"
-          # npm pack writes plain ustar headers for regular files only. Reading
-          # the raw headers refuses anything GNU tar and npm's tar reader could
-          # interpret differently: extended (PAX or GNU) headers, links, and
-          # data after the end-of-archive block.
-          python3 -I - "${TARBALLS[0]}" <<'PY'
-          import gzip
-          import sys
-
-
-          def fail(message):
-              print(f"::error::{message}")
-              sys.exit(1)
-
-
-          def text(block, start, end):
-              return block[start:end].split(b"\0", 1)[0]
-
-
-          def octal(block, start, end, what):
-              try:
-                  return int(text(block, start, end).strip(b" "), 8)
-              except ValueError:
-                  fail(f"Package tarball has an unreadable {what}")
-
-
-          data = gzip.open(sys.argv[1]).read()
-          seen = set()
-          pos = 0
-          while pos < len(data):
-              block = data[pos : pos + 512]
-              if block.count(0) == len(block):
-                  if data[pos:].count(0) != len(data) - pos:
-                      fail("Package tarball has data after its end-of-archive block")
-                  break
-              if len(block) < 512:
-                  fail("Package tarball is truncated")
-              stored = octal(block, 148, 156, "header checksum")
-              if stored != sum(block[:148]) + 8 * 32 + sum(block[156:]):
-                  fail("Package tarball has a header with a bad checksum")
-              raw = text(block, 0, 100)
-              prefix = text(block, 345, 500)
-              try:
-                  name = (prefix + b"/" + raw if prefix else raw).decode()
-              except UnicodeDecodeError:
-                  fail("Package tarball has a member name that is not UTF-8")
-              if block[257:265] != b"ustar\x0000":
-                  fail(f"Package member '{name}' does not have a ustar header")
-              kind = block[156:157].decode("latin-1")
-              if kind != "0":
-                  fail(f"Package member '{name}' is not a regular file (type '{kind}')")
-              if name.startswith("/"):
-                  fail(f"Package member '{name}' has an absolute path")
-              if any(part in ("", ".", "..") for part in name.split("/")):
-                  fail(f"Package member '{name}' has an empty, '.' or '..' path component")
-              if not name.startswith("package/"):
-                  fail(f"Package member '{name}' is outside package/")
-              if name.endswith("/package.json") and name != "package/package.json":
-                  fail(f"Unexpected manifest '{name}'")
-              if name in seen:
-                  fail(f"Package member '{name}' appears more than once")
-              seen.add(name)
-              size = octal(block, 124, 136, "member size")
-              pos += 512 + -(-size // 512) * 512
-              if pos > len(data):
-                  fail("Package tarball is truncated")
-          if "package/package.json" not in seen:
-              fail("Package has no package/package.json")
-          PY
-          MANIFEST=$(tar -xOzf "${TARBALLS[0]}" package/package.json)
-          jq -se 'length == 1 and (.[0] | type) == "object"' <<< "$MANIFEST" > /dev/null ||
-            fail "package/package.json is not one JSON object"
+          # Absolute: npm reads a bare `dir/name` as a GitHub shorthand.
+          EXTRACTED="$PWD/npm-extracted"
+          mkdir "$EXTRACTED"
+          tar -xzf "${TARBALLS[0]}" -C "$EXTRACTED" || fail "Could not extract the package tarball"
+          ENTRY=$(cd "$EXTRACTED" && find . -mindepth 1 ! -type f ! -type d -print -quit)
+          [ -z "$ENTRY" ] || fail "Package entry '${ENTRY#./}' is not a regular file or directory"
+          ENTRY=$(cd "$EXTRACTED" && find . -mindepth 1 -maxdepth 1 ! -name package -print -quit)
+          [ -z "$ENTRY" ] || fail "Package entry '${ENTRY#./}' is outside package/"
+          ENTRY=$(cd "$EXTRACTED" && find . -name package.json ! -path ./package/package.json -print -quit)
+          [ -z "$ENTRY" ] || fail "Unexpected manifest '${ENTRY#./}'"
+          MANIFEST="$EXTRACTED/package/package.json"
+          [ -f "$MANIFEST" ] || fail "Package has no package/package.json"
+          # Parse as npm does: jq accepts some input (NaN, for one) that npm refuses.
+          node -e '
+            const manifest = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest)) process.exit(1);
+          ' "$MANIFEST" 2> /dev/null || fail "package/package.json is not a JSON object"
           for FIELD in tag publishConfig; do
-            if jq -e --arg field "$FIELD" 'has($field)' <<< "$MANIFEST" > /dev/null; then
+            if jq -e --arg field "$FIELD" 'has($field)' "$MANIFEST" > /dev/null; then
               fail "package/package.json sets '$FIELD'"
             fi
           done
-          NAME=$(jq -r .name <<< "$MANIFEST")
-          VERSION=$(jq -r .version <<< "$MANIFEST")
+          NAME=$(jq -r .name "$MANIFEST")
+          VERSION=$(jq -r .version "$MANIFEST")
           [ "$NAME" = "@meridianlabs/inspect-scout-viewer" ] || fail "Unexpected package name '$NAME'"
           if [ "$PRERELEASE" = "true" ]; then
             [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]] ||
@@ -256,7 +201,7 @@ jobs:
             [ "$VERSION" = "$TAG" ] || fail "Package version '$VERSION' does not match release tag '$TAG'"
           fi
           {
-            echo "tarball=${TARBALLS[0]}"
+            echo "directory=$EXTRACTED/package"
             echo "name=$NAME"
             echo "version=$VERSION"
           } >> "$GITHUB_OUTPUT"
@@ -278,5 +223,7 @@ jobs:
       - name: Publish to NPM
         if: ${{ steps.npm-version.outputs.published != 'true' }}
         env:
-          TARBALL: ${{ steps.package.outputs.tarball }}
-        run: npm publish "$TARBALL" --ignore-scripts --access public --registry https://registry.npmjs.org/ ${{ inputs.prerelease && '--tag beta' || '' }}
+          DIRECTORY: ${{ steps.package.outputs.directory }}
+        # --ignore-scripts: npm packs the directory without running its
+        # prepack or prepare scripts.
+        run: npm publish "$DIRECTORY" --ignore-scripts --access public --registry https://registry.npmjs.org/ ${{ inputs.prerelease && '--tag beta' || '' }}

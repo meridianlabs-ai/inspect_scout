@@ -622,6 +622,12 @@ Not read yet:
   codex appends to the input of the call that makes a local compaction.
 - A legacy response that codex retried after a partial stream. The
   `token_count` codex repeats for the retry is counted as well.
+- Rollouts from codex 0.36 to about 0.6x. That codex wrote a response's
+  `token_count` before the response's items, and each tool call directly
+  before its output. Read in the later order, each response takes the
+  next one's usage and the last has none, and a response with two tool
+  calls is two model events. Seen in the codex source at 0.50, not in a
+  file.
 - The error a `turn_aborted` event can carry. Its info event keeps the
   reason only, and `Transcript.error` reads completed turns.
 - Where a copied fork's own lines start. Its file does not say, so its

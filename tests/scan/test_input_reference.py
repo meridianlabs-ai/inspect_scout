@@ -701,6 +701,13 @@ async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
     assert resolved.messages and resolved.events
 
 
+def _nested(depth: int) -> list[Any]:
+    value: list[Any] = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("input_content", "refused"),
@@ -723,6 +730,8 @@ async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
         ('{"messages": ["user"], "metdata": false}', True),
         # Nested past what the JSON decoder recurses into
         pytest.param("[" * 100_000 + "]" * 100_000, True, id="nested-too-deep"),
+        # Already decoded, and nested past what repr() recurses into
+        pytest.param({"messages": _nested(100_000)}, True, id="decoded-nested"),
     ],
 )
 async def test_resolve_reads_only_null_input_content_as_full_content(

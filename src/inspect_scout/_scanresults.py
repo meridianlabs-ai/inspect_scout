@@ -157,10 +157,13 @@ async def resolve_input_reference_async(
         content = TranscriptContent(messages="all", events="all", timeline="all")
     else:
         # Not NULL either: full content would be more than the scanner read.
+        # The type, not the value: repr() of a deeply nested value can exceed
+        # the recursion limit. The one string that gets here is the empty one.
+        got = "''" if isinstance(content_json, str) else type(content_json).__name__
         raise ValueError(
             "reference row's input_content is neither a JSON string nor NULL "
-            f"(got {repr(content_json)[:80]}), so the content the scanner "
-            "read is unknown. Pass the column's value as stored."
+            f"(got {got}), so the content the scanner read is unknown. Pass "
+            "the column's value as stored."
         )
     location = str(source_uri)
     source = transcripts_from(location).where(Column("transcript_id") == transcript_id)

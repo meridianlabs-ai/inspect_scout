@@ -33,7 +33,6 @@ from .pool import slice_positions
 from .reducer import (
     ATTACHMENT_PREFIX,
     ATTACHMENT_PREFIX_LEN,
-    ATTACHMENT_REF_LEN,
     ATTACHMENTS_PREFIX,
     CALL_POOL_ITEM_PREFIX,
     EVENTS_DATA_CALLS_ITEM_PREFIX,
@@ -493,12 +492,9 @@ def _spool_attachments_coroutine(
             continue
         if not prefix.startswith(ATTACHMENTS_PREFIX):
             continue
-        end = prefix.find(".", attachments_prefix_len)
-        attachment_id = (
-            prefix[attachments_prefix_len:]
-            if end == -1
-            else prefix[attachments_prefix_len:end]
-        )
+        # The id is the rest of the prefix, dots included: attachment values
+        # are strings, so nothing nests below the id.
+        attachment_id = prefix[attachments_prefix_len:]
         if attachment_refs is None or attachment_id in attachment_refs:
             blobs.put(attachment_id, value)
 
@@ -515,7 +511,7 @@ def _resolve_strings(obj: Any, blobs: BlobSpool) -> Any:
     ids up in the on-disk BlobSpool, mutating dict/list containers in place.
     """
     if isinstance(obj, str):
-        if len(obj) != ATTACHMENT_REF_LEN or not obj.startswith(ATTACHMENT_PREFIX):
+        if not obj.startswith(ATTACHMENT_PREFIX):
             return obj
         resolved = blobs.get(obj[ATTACHMENT_PREFIX_LEN:])
         return obj if resolved is None else resolved

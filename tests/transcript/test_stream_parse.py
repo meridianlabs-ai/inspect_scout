@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
-from typing import IO, Any, Callable
+from typing import IO, Any, Callable, Literal
 
 import ijson
 import pytest
@@ -17,6 +17,13 @@ from inspect_scout._transcript.json.stream_parse import (
     replay_messages,
     stream_parse_to_spool,
 )
+
+ATTACHMENT_IDS = [
+    pytest.param("0123456789abcdef" * 2, id="32-hex"),
+    pytest.param("0123456789abcdef" * 4, id="64-hex"),
+    pytest.param("image-01.png", id="non-hex"),
+    pytest.param("café", id="non-ascii"),
+]
 
 
 def _stream(data: dict[str, Any]) -> io.BytesIO:
@@ -217,6 +224,30 @@ async def test_embedded_attachment_ref_is_not_a_ref(tmp_path: Path) -> None:
         result.close()
     assert messages[0].content == embedded
     assert messages[1].content == "SECRET"
+
+
+@pytest.mark.parametrize("attachment_id", ATTACHMENT_IDS)
+@pytest.mark.parametrize("events", ["all", None])
+@pytest.mark.asyncio
+async def test_attachment_ids_of_any_shape_resolve(
+    tmp_path: Path, attachment_id: str, events: Literal["all"] | None
+) -> None:
+    """The id is whatever follows the prefix; only an unknown id stays a ref."""
+    sample: dict[str, Any] = {
+        "id": "s-ids",
+        "messages": [
+            {"id": "m1", "role": "user", "content": f"attachment://{attachment_id}"},
+            {"id": "m2", "role": "user", "content": f"attachment://{attachment_id}x"},
+        ],
+        "attachments": {attachment_id: "BODY"},
+    }
+    result = await stream_parse_to_spool(_stream(sample), "all", events, tmp_path)
+    try:
+        messages = list(replay_messages(result))
+    finally:
+        result.close()
+    assert messages[0].content == "BODY"
+    assert messages[1].content == f"attachment://{attachment_id}x"
 
 
 @pytest.mark.asyncio

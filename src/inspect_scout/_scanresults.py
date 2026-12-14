@@ -21,7 +21,6 @@ from ._recorder.recorder import (
 from ._transcript.json.reducer import (
     ATTACHMENT_PREFIX,
     ATTACHMENT_PREFIX_LEN,
-    ATTACHMENT_REF_LEN,
 )
 from ._validation.validate import is_positive_value
 
@@ -512,7 +511,7 @@ def _expand_events_in_df(df: pd.DataFrame) -> pd.DataFrame:
 def _input_data_attachments(input_data_json: str) -> dict[str, str]:
     """The `attachments` lookup table carried inside an `input_data` value.
 
-    The pooled-passthrough record path leaves `attachment://<hash>` refs in
+    The pooled-passthrough record path leaves `attachment://<id>` refs in
     `input` and ships their contents here. `expand_events` reads only
     `messages`/`calls`, so the refs have to be resolved separately or every
     value inspect_ai chose to externalize (any text over 100 chars) reaches
@@ -540,7 +539,7 @@ def _resolve_attachment_refs(value: Any, attachments: dict[str, str]) -> Any:
     if not attachments:
         return value
     if isinstance(value, str):
-        if len(value) != ATTACHMENT_REF_LEN or not value.startswith(ATTACHMENT_PREFIX):
+        if not value.startswith(ATTACHMENT_PREFIX):
             return value
         return attachments.get(value[ATTACHMENT_PREFIX_LEN:], value)
     if isinstance(value, dict):

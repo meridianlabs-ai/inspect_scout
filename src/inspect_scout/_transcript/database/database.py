@@ -131,7 +131,7 @@ class TranscriptsView(abc.ABC):
 
         Note: The JSON may contain an 'attachments' dict at the top level.
         Strings within 'messages' and 'events' may contain references like
-        'attachment://<32-char-hex-id>' that must be resolved by looking up
+        'attachment://<id>' that must be resolved by looking up
         the ID in the 'attachments' dict.
 
         Args:

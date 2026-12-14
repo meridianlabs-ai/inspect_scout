@@ -559,6 +559,39 @@ def test_resolve_reads_the_rows_source_among_several_with_the_id(
         assert str(retry) in str(refused.value)
 
 
+def test_resolve_reads_the_sample_at_its_own_logs_id(tmp_path: Path) -> None:
+    """Two logs can hold one sample uuid under different sample ids."""
+    from inspect_scout import resolve_input_reference
+
+    examples = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    source = sorted(examples.glob("*.eval"))[0]
+    log = read_eval_log(str(source))
+    assert log.samples
+    sample, other = log.samples[:2]
+    texts = [message.text for message in sample.messages]
+    assert texts != [message.text for message in other.messages]
+    log.samples = [sample]
+    write_eval_log(log, str(tmp_path / source.name))
+    # The second log holds each of the two samples under the other one's id.
+    log.samples = [
+        other.model_copy(update={"id": sample.id}),
+        sample.model_copy(update={"id": other.id}),
+    ]
+    second = tmp_path / source.name.replace("T08-", "T09-")  # listed after the first
+    write_eval_log(log, str(second))
+
+    resolved = resolve_input_reference(
+        {
+            "input_storage": "reference",
+            "transcript_source_uri": str(second),
+            "transcript_id": sample.uuid,
+            "input_content": TranscriptContent(messages="all").to_json(),
+        },
+        transcripts=str(tmp_path),
+    )
+    assert [message.text for message in resolved.messages] == texts
+
+
 @pytest.mark.asyncio
 async def test_resolve_closes_the_source_index() -> None:
     """The index is closed on return, not left for the garbage collector.

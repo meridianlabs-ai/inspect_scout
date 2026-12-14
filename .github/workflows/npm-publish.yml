@@ -172,9 +172,17 @@ jobs:
           # Absolute: npm reads a bare `dir/name` as a GitHub shorthand.
           EXTRACTED="$PWD/npm-extracted"
           mkdir "$EXTRACTED"
-          tar -xzf "${TARBALLS[0]}" -C "$EXTRACTED" || fail "Could not extract the package tarball"
+          # --keep-old-files: a member repeated in the tarball fails instead of
+          # overwriting the one before it.
+          tar -xzf "${TARBALLS[0]}" -C "$EXTRACTED" --keep-old-files ||
+            fail "Could not extract the package tarball"
           ENTRY=$(cd "$EXTRACTED" && find . -mindepth 1 ! -type f ! -type d -print -quit)
           [ -z "$ENTRY" ] || fail "Package entry '${ENTRY#./}' is not a regular file or directory"
+          ENTRY=$(cd "$EXTRACTED" && find . -type f -links +1 -print -quit)
+          [ -z "$ENTRY" ] || fail "Package entry '${ENTRY#./}' is a hard link"
+          # npm reads Git metadata when it prepares a directory for publishing.
+          ENTRY=$(cd "$EXTRACTED" && find . -name .git -print -quit)
+          [ -z "$ENTRY" ] || fail "Package entry '${ENTRY#./}' is Git metadata"
           ENTRY=$(cd "$EXTRACTED" && find . -mindepth 1 -maxdepth 1 ! -name package -print -quit)
           [ -z "$ENTRY" ] || fail "Package entry '${ENTRY#./}' is outside package/"
           ENTRY=$(cd "$EXTRACTED" && find . -name package.json ! -path ./package/package.json -print -quit)

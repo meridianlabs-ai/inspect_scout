@@ -156,6 +156,8 @@ def test_publish_command_sets_the_registry_and_tags_only_prereleases(
     command = shlex.split(run)
     assert command[:2] == ["npm", "publish"]
     assert command[command.index("--registry") + 1] == "https://registry.npmjs.org/"
+    assert "--ignore-scripts" in command
+    assert command[command.index("--access") + 1] == "public"
     tags = [
         arg
         for i, arg in enumerate(command)
@@ -334,9 +336,37 @@ def test_package_check_accepts_files_under_package(tmp_path: pathlib.Path) -> No
             id="unextractable",
         ),
         pytest.param(
+            [_MANIFEST, _MANIFEST],
+            "Could not extract the package tarball",
+            id="duplicate-member",
+        ),
+        pytest.param(
             [_MANIFEST, member("package/lib", kind=tarfile.SYMTYPE, linkname="/etc")],
             "Package entry 'package/lib' is not a regular file or directory",
             id="symlink",
+        ),
+        pytest.param(
+            [
+                _MANIFEST,
+                member(
+                    "package/index.js",
+                    kind=tarfile.LNKTYPE,
+                    linkname="package/package.json",
+                ),
+            ],
+            # Either path may be found first; both are the same file.
+            r"Package entry 'package/(index\.js|package\.json)' is a hard link",
+            id="hard-link",
+        ),
+        pytest.param(
+            [_MANIFEST, member("package/.git/config", b"[core]")],
+            "Package entry 'package/.git' is Git metadata",
+            id="git-metadata",
+        ),
+        pytest.param(
+            [_MANIFEST, member("index.js")],
+            "Package entry 'index.js' is outside package/",
+            id="outside-package",
         ),
         pytest.param(
             [_MANIFEST, member("other/package.json", manifest())],
@@ -387,5 +417,5 @@ def test_package_check_rejects_unexpected_entries_and_manifest_fields(
 ) -> None:
     check = run_package_check(tmp_path, "0.6.2", "0.6.2", members=members)
     assert check.returncode != 0
-    assert f"::error::{error}" in check.stdout
+    assert re.search(f"::error::{error}", check.stdout), check.stdout
     assert check.outputs == {}

@@ -49,7 +49,15 @@ from inspect_ai.event import (
     timeline_build,
     timeline_filter,
 )
-from inspect_ai.model import ChatMessageSystem, ChatMessageUser, ContentText, Model
+from inspect_ai.model import (
+    ChatMessageAssistant,
+    ChatMessageSystem,
+    ChatMessageUser,
+    Content,
+    ContentText,
+    ContentToolUse,
+    Model,
+)
 
 from inspect_scout._transcript.timeline import (
     TimelineMessages,
@@ -95,8 +103,8 @@ def _stub_model_event(event: ModelEvent, interner: _PromptInterner) -> ModelEven
 
     Keeps `uuid`, `span_id`, timestamps, `input` reduced to its
     `ChatMessageSystem` entries (content interned), and `output` reduced to
-    the first choice's message with `tool_calls` kept (arguments emptied) so
-    `_has_tool_calls` still reads correctly. When `config.max_tokens <= 1`,
+    each choice's message with its tool use kept (`_stub_output_message`) so
+    the tool-use classifiers still read correctly. When `config.max_tokens <= 1`,
     the trailing `ChatMessageUser` is also retained (truncated) to preserve
     the `_is_warmup_call` signal; see the inline note below.
     """
@@ -135,32 +143,19 @@ def _stub_model_event(event: ModelEvent, interner: _PromptInterner) -> ModelEven
                 # Non-string user content never qualifies as a warmup call.
                 break
 
-    if event.output.choices:
-        first_choice = event.output.choices[0]
-        stub_tool_calls = (
-            [
-                dataclasses.replace(call, arguments={})
-                for call in first_choice.message.tool_calls
-            ]
-            if first_choice.message.tool_calls
-            else first_choice.message.tool_calls
+    # Every choice is kept: the classifier asks whether any of them used a
+    # tool. logprobs carry per-token top-k tables that can dwarf the message
+    # itself, and no classifier or extractor reads them.
+    stub_choices = [
+        choice.model_copy(
+            update={
+                "message": _stub_output_message(choice.message),
+                "logprobs": None,
+                "prompt_logprobs": None,
+            }
         )
-        stub_message = first_choice.message.model_copy(
-            update={"content": "", "tool_calls": stub_tool_calls}
-        )
-        # logprobs carry per-token top-k tables that can dwarf the message
-        # itself, and no classifier or extractor reads them.
-        stub_choices = [
-            first_choice.model_copy(
-                update={
-                    "message": stub_message,
-                    "logprobs": None,
-                    "prompt_logprobs": None,
-                }
-            )
-        ]
-    else:
-        stub_choices = []
+        for choice in event.output.choices
+    ]
     stub_output = event.output.model_copy(
         update={"choices": stub_choices, "completion": ""}
     )
@@ -173,6 +168,46 @@ def _stub_model_event(event: ModelEvent, interner: _PromptInterner) -> ModelEven
             "call": None,
             "output": stub_output,
         }
+    )
+
+
+def _stub_output_message(message: ChatMessageAssistant) -> ChatMessageAssistant:
+    """Return `message` reduced to the tool use the classifier reads.
+
+    Keeps `tool_calls` (arguments, parse error and view emptied) and, of its content, the
+    provider-side tool uses (`ContentToolUse`: web search, code execution,
+    remote MCP) with their arguments, result, context, error and provider-internal
+    payload (`internal`, where Gemini keeps the original parts) emptied. A
+    model call that used a tool is classified differently from one that used
+    none, wherever in its output the tool use is recorded.
+    """
+    tool_calls = (
+        [
+            dataclasses.replace(call, arguments={}, parse_error=None, view=None)
+            for call in message.tool_calls
+        ]
+        if message.tool_calls
+        else message.tool_calls
+    )
+    tool_uses: list[Content] = (
+        [
+            part.model_copy(
+                update={
+                    "arguments": "",
+                    "result": "",
+                    "context": None,
+                    "error": None,
+                    "internal": None,
+                }
+            )
+            for part in message.content
+            if isinstance(part, ContentToolUse)
+        ]
+        if isinstance(message.content, list)
+        else []
+    )
+    return message.model_copy(
+        update={"content": tool_uses or "", "tool_calls": tool_calls, "metadata": None}
     )
 
 

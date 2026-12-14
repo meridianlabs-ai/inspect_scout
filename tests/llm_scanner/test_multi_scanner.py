@@ -136,6 +136,7 @@ async def test_panel_of_models_and_epochs() -> None:
         pytest.param(None, None, None, id="default_majority_has_no_winner"),
         pytest.param("mode", True, 0, id="mode_takes_first"),
         pytest.param("any", True, None, id="computed_value_has_no_winner"),
+        pytest.param("all", False, None, id="all_needs_every_member"),
     ],
 )
 async def test_two_members_disagree(
@@ -193,6 +194,62 @@ async def test_any_panel_of_scored_booleans_survives_a_later_any(
     assert (result.value, result.answer) == expected
 
     reduced = await ResultReducer.any([result])
+
+    assert (reduced.value, reduced.answer) == expected
+
+
+@pytest.mark.asyncio
+async def test_all_panel_says_yes_when_every_member_does() -> None:
+    result = await multi_scanner(
+        _boolean(), model=[_judge("a", "yes"), _judge("b", "yes")], reducer="all"
+    )(TRANSCRIPT)
+
+    assert isinstance(result, Result) and result.metadata is not None
+    assert (result.value, result.answer) == (True, "Yes")
+    assert result.metadata["panel"]["reducer"] == "all"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "true_score", "false_score"),
+    [
+        pytest.param("yes", 1.0, 0.0, id="yes_scores_high"),
+        pytest.param("yes", 0.0, 1.0, id="yes_scores_low"),
+        pytest.param("no", -2.0, 3.0, id="no_scores_high"),
+    ],
+)
+@pytest.mark.parametrize(
+    "segment_reducer",
+    [
+        pytest.param(ResultReducer.all, id="segments_all"),
+        pytest.param(ResultReducer.majority, id="segments_majority"),
+        pytest.param(ResultReducer.mode, id="segments_mode"),
+        pytest.param(ResultReducer.last, id="segments_last"),
+    ],
+)
+async def test_all_panel_keeps_scored_booleans(
+    answer: str,
+    true_score: float,
+    false_score: float,
+    segment_reducer: Callable[[list[Result]], Awaitable[Result]],
+) -> None:
+    result = await multi_scanner(
+        llm_scanner(
+            question="Is it?",
+            answer="boolean",
+            model=_judge("j", answer),
+            context_window=8000,
+            reducer=segment_reducer,
+            value_to_float=lambda value: true_score if value else false_score,
+        ),
+        epochs=2,
+        reducer="all",
+    )(LONG_TRANSCRIPT)
+    assert isinstance(result, Result)
+    expected = (true_score, "Yes") if answer == "yes" else (false_score, "No")
+    assert (result.value, result.answer) == expected
+
+    reduced = await ResultReducer.all([result])
 
     assert (reduced.value, reduced.answer) == expected
 
@@ -550,6 +607,14 @@ def _wraps_scan() -> Scanner[Transcript]:
             ValueError,
             "does not fit",
             id="reducer_does_not_fit_answer",
+        ),
+        pytest.param(
+            lambda: multi_scanner(
+                llm_scanner(question="q", answer="numeric"), reducer="all"
+            ),
+            ValueError,
+            "does not fit",
+            id="all_does_not_fit_numeric",
         ),
         pytest.param(
             lambda: multi_scanner(

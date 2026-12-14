@@ -190,6 +190,39 @@ def _any(results: list[Result]) -> _Reduced:
     )
 
 
+def _all(results: list[Result]) -> _Reduced:
+    selected: Result | None = None
+    value = True
+    for result in results:
+        boolean = result.parsed if isinstance(result.parsed, bool) else result.value
+        if not isinstance(boolean, bool):
+            continue
+        if not boolean:
+            # The first No decides. A parsed No replaces a failed parse's fallback.
+            if value or (
+                isinstance(result.parsed, bool)
+                and selected is not None
+                and not isinstance(selected.parsed, bool)
+            ):
+                selected = result
+            value = False
+        elif value and (
+            selected is None
+            or (
+                isinstance(result.parsed, bool)
+                and not isinstance(selected.parsed, bool)
+            )
+        ):
+            selected = result
+    if selected is None:
+        return _Reduced(value=False, answer="No")
+    return _Reduced(
+        value=selected.value,
+        answer="Yes" if value else "No",
+        parsed=value if isinstance(selected.parsed, bool) else None,
+    )
+
+
 PANEL_REDUCERS: dict[str, Callable[[list[Result]], _Reduced]] = {
     "majority": partial(_vote, strict=True),
     "mode": partial(_vote, strict=False),
@@ -200,6 +233,7 @@ PANEL_REDUCERS: dict[str, Callable[[list[Result]], _Reduced]] = {
     "union": _union,
     "intersection": _intersection,
     "any": _any,
+    "all": _all,
 }
 """The reducers `multi_scanner` accepts by name."""
 
@@ -246,6 +280,15 @@ class ResultReducer:
     async def any(results: list[Result]) -> Result:
         """Boolean OR, preserving the selected answer's numeric conversion."""
         return _build_result(results, _any(results))
+
+    @staticmethod
+    async def all(results: list[Result]) -> Result:
+        """Boolean AND, preserving the selected answer's numeric conversion.
+
+        Results without a boolean answer are left out. ``False`` if no
+        result has one.
+        """
+        return _build_result(results, _all(results))
 
     @staticmethod
     async def union(results: list[Result]) -> Result:

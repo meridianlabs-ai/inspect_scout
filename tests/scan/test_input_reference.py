@@ -357,8 +357,19 @@ def test_loader_error_row_refers_to_the_transcript_the_loader_was_given(
     """A loader is given the scan's shared read, so its error row resolves to it.
 
     Here another scanner adds events to the read; the loader declared none.
+    The read returns the log's stored timeline with them, which nobody asked for.
     """
     from inspect_scout import resolve_input_reference
+
+    examples = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    source = sorted(examples.glob("*.eval"))[0]
+    log = read_eval_log(str(source))
+    assert log.samples
+    log.samples = log.samples[:1]
+    log.samples[0].timelines = [timeline_build(log.samples[0].events)]
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    write_eval_log(log, str(logs_dir / source.name))
 
     given: list[Transcript] = []
 
@@ -385,12 +396,10 @@ def test_loader_error_row_refers_to_the_transcript_the_loader_was_given(
 
         return scan_fn
 
-    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
     status = scan(
         scanners=[raises(), events()],
         transcripts=transcripts_from(logs_dir),
-        scans=str(tmp_path),
-        limit=1,
+        scans=str(tmp_path / "scans"),
         max_processes=1,
         record_input="reference",
         display="none",
@@ -413,9 +422,10 @@ def test_loader_error_row_refers_to_the_transcript_the_loader_was_given(
     )
     resolved = resolve_input_reference(dict(zip(columns, values, strict=True)))
     (loader_input,) = given
-    assert loader_input.events
+    assert loader_input.events and loader_input.timelines
     assert len(resolved.events) == len(loader_input.events)
     assert len(resolved.messages) == len(loader_input.messages)
+    assert resolved.timelines == loader_input.timelines
 
 
 def test_content_filters_round_trip_through_json() -> None:

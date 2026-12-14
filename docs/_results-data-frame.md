@@ -113,13 +113,13 @@ Whether a row is a copy or a reference is visible in the `input_storage` column,
 |---|---|---|
 | `input` | Serialized scanner input | NULL |
 | `input_data` | Pools/attachments, or NULL | NULL |
-| `input_content` | NULL | Content filters that reproduce the input, as one JSON string (e.g. `{"messages": "all", "events": ["model"], "timeline": null, "metadata": null}`), or NULL. The message, event and timeline filters are the scanner's own. `metadata` is `false` only when every scanner in the scan declined metadata: a transcript is read once for all scanners, so a scanner that declined it receives it when another wants it. |
+| `input_content` | NULL | Content filters that reproduce the input, as one JSON string (e.g. `{"messages": "all", "events": ["model"], "timeline": null, "metadata": null}`), or NULL. The message, event and timeline filters are the scanner's own, except on the error row of a loader that raised, which holds filters that reproduce the read the loader was given (the one the scan shares among its scanners). `metadata` is `false` only when every scanner in the scan declined metadata: a transcript is read once for all scanners, so a scanner that declined it receives it when another wants it. |
 
 A NULL `input_content` on a reference row means the filters weren't available when the row was recorded, and resolving the reference falls back to full content (`messages="all", events="all", timeline="all"`).
 
-Even a `record_input="copy"` scan can produce reference rows: when a transcript's serialized input is too large to store inline, or otherwise can't be read, Scout degrades that row to a reference rather than failing the scan. Filter by `input_storage == "reference"` to find these rows regardless of the scan's `record_input` setting.
+Even a `record_input="copy"` scan can produce reference rows: when a transcript's serialized input is too large to store inline, Scout degrades that row to a reference rather than failing the scan. It does the same, with the failure as the row's error, when the transcript can't be read back for the record, unless the scan runs with `fail_on_error=True`, which raises the failure. Filter by `input_storage == "reference"` to find these rows regardless of the scan's `record_input` setting.
 
-Use `resolve_input_reference()` to turn a reference row back into the `Transcript` the scanner saw. It re-reads the source named by `transcript_source_uri`, selects the sample by `transcript_id`, and applies the recorded `input_content` filters. It accepts any mapping of column name to value — for example a row obtained from the `duckdb` connection returned by `scan_results_db()`, or from a record batch returned by `scan_results_arrow()`:
+Use `resolve_input_reference()` to turn a reference row back into the `Transcript` the scanner saw. It re-reads the source named by `transcript_source_uri`, selects the sample by `transcript_id`, and applies the recorded `input_content` filters. It accepts any mapping of column name to value — for example a row of a data frame returned by `scan_results_df()`, or one from a record batch returned by `scan_results_arrow()`:
 
 ``` python
 from inspect_scout import resolve_input_reference

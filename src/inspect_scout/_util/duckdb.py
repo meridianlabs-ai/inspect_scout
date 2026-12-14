@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import duckdb
@@ -94,6 +95,21 @@ def parquet_view(
         yield view_name
     finally:
         drop_view(conn, view_name)
+
+
+def fetch_one(
+    conn: duckdb.DuckDBPyConnection,
+    sql: str,
+    params: Sequence[object] | None = None,
+) -> tuple[Any, ...] | None:
+    """Run a query and return its first row, or None if it has no rows.
+
+    DuckDB refuses other work on a connection (relation reads, registering
+    functions) while an `execute()` result is unfinished, so this finishes it.
+    """
+    row = conn.execute(sql, params).fetchone()
+    conn.complete()
+    return row
 
 
 def to_arrow_table(conn: duckdb.DuckDBPyConnection, sql: str) -> pa.Table:

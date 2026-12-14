@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from typing import Any, AsyncIterator, Literal
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal
 
 import pyarrow as pa
 import pytest
@@ -491,6 +491,31 @@ async def test_shuffle_deterministic(populated_db: ParquetTranscriptsDB) -> None
         )
     ]
     assert results1 != results3  # Shuffled vs ordered should differ
+
+
+async def _count(db: ParquetTranscriptsDB, info: TranscriptInfo) -> None:
+    await db.count()
+
+
+async def _read(db: ParquetTranscriptsDB, info: TranscriptInfo) -> None:
+    await db.read(info, TranscriptContent(messages="all"))
+
+
+async def _read_messages_events(db: ParquetTranscriptsDB, info: TranscriptInfo) -> None:
+    await db.read_messages_events(info)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", [_count, _read, _read_messages_events])
+async def test_shuffle_after_single_row_read(
+    populated_db: ParquetTranscriptsDB,
+    operation: Callable[[ParquetTranscriptsDB, TranscriptInfo], Awaitable[None]],
+) -> None:
+    """A shuffled query works after a read that fetches one row."""
+    info = [info async for info in populated_db.select(Query(limit=1))][0]
+    await operation(populated_db, info)
+    ids = await populated_db.transcript_ids(Query(shuffle=42))
+    assert len(ids) == 20
 
 
 @pytest.mark.asyncio

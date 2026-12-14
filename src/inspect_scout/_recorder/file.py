@@ -59,7 +59,7 @@ from .._scanner.result import Error, ResultReport
 from .._scanspec import ScanSpec, ScanTranscripts
 from .._transcript.types import TranscriptInfo
 from .._util._async import as_value
-from .._util.duckdb import create_parquet_view, restrict_external_access
+from .._util.duckdb import create_parquet_view, fetch_one, restrict_external_access
 from .recorder import (
     ScanRecorder,
     ScanResultsArrow,
@@ -1260,10 +1260,11 @@ def _has_resultsets(conn: duckdb.DuckDBPyConnection, source_view: str) -> bool:
     Returns:
         True if any rows have value_type == 'resultset', False otherwise
     """
-    result = conn.execute(
+    result = fetch_one(
+        conn,
         f"SELECT COUNT(*) FROM {quote_identifier(source_view)} "
-        "WHERE value_type = 'resultset' LIMIT 1"
-    ).fetchone()
+        "WHERE value_type = 'resultset' LIMIT 1",
+    )
     return result is not None and result[0] > 0
 
 

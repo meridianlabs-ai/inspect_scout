@@ -27,7 +27,7 @@ import duckdb
 from inspect_scout._util.appdirs import scout_cache_dir
 
 from ...._query.sql import quote_identifier
-from ...._util.duckdb import parquet_view
+from ...._util.duckdb import fetch_one, parquet_view
 from .types import IndexStorage
 
 # Cache version - bump this to invalidate all existing caches
@@ -113,9 +113,7 @@ def load_cached_index(
                 CREATE TABLE {quote_identifier(table_name)} AS
                 SELECT * FROM {quote_identifier(source_view)}
             """)
-        result = conn.execute(
-            f"SELECT COUNT(*) FROM {quote_identifier(table_name)}"
-        ).fetchone()
+        result = fetch_one(conn, f"SELECT COUNT(*) FROM {quote_identifier(table_name)}")
         return result[0] if result else 0
     except Exception:
         # Cache is corrupted or incompatible - will rebuild

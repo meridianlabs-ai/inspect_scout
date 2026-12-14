@@ -47,6 +47,7 @@ from shortuuid import uuid
 from ...._query.sql import quote_identifier
 from ...._util.duckdb import (
     escape_duckdb_glob,
+    fetch_one,
     generated_identifier,
     parquet_view,
     relation_columns,
@@ -390,9 +391,7 @@ async def init_index_table(
         _delete_repeated_rows(conn, table_name)
 
     # Return row count
-    result = conn.execute(
-        f"SELECT COUNT(*) FROM {quote_identifier(table_name)}"
-    ).fetchone()
+    result = fetch_one(conn, f"SELECT COUNT(*) FROM {quote_identifier(table_name)}")
     row_count = result[0] if result else 0
 
     # For remote storage, save to cache

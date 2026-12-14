@@ -718,6 +718,9 @@ async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
         ('{"messages": "assistant user", "metadata": false}', True),
         ('{"events": "all", "timeline": false}', True),
         ('{"timeline": [["model"]]}', True),
+        # A key that is not a filter: this one leaves `metadata` unset, which
+        # reads the full metadata.
+        ('{"messages": ["user"], "metdata": false}', True),
         # Nested past what the JSON decoder recurses into
         pytest.param("[" * 100_000 + "]" * 100_000, True, id="nested-too-deep"),
     ],

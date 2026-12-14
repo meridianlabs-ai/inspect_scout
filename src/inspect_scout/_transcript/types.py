@@ -145,8 +145,14 @@ class TranscriptContent:
         filters = {
             name: d.get(name) for name in ("messages", "events", "timeline", "metadata")
         }
-        # A value `to_json` does not write could read as a broader filter:
-        # any `metadata` but false reads the full metadata.
+        # A key or a value `to_json` does not write could read as a broader
+        # filter: any `metadata` but false reads the full metadata, and so
+        # does a misspelt key, which leaves it unset.
+        if unknown := sorted(d.keys() - filters.keys()):
+            raise ValueError(
+                "input_content is not a set of content filters "
+                f"(no filter is named {unknown[0]!r}; got {s[:80]!r})"
+            )
         for name, value in filters.items():
             if name == "metadata":
                 valid = isinstance(value, bool)

@@ -301,7 +301,8 @@ def multi_process_strategy(
                                 # A failing handler or filter must not end the scan.
                                 # The record is lost for it and the handlers after it.
                                 if logging.raiseExceptions:
-                                    with contextlib.suppress(OSError):
+                                    # Nor must a stderr that cannot be written to.
+                                    with contextlib.suppress(Exception):
                                         traceback.print_exc()
 
                         case SemaphoreRequest(name, concurrency, visible):

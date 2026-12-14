@@ -5,8 +5,10 @@ detection compares the scanner's parameter annotation by class identity.
 """
 
 import asyncio
+import io
 import logging
 import os
+import sys
 from collections.abc import Iterator
 from logging.handlers import BufferingHandler
 from pathlib import Path
@@ -126,11 +128,20 @@ class _FailsOnWorkerRecords(logging.Handler):
             raise RuntimeError("the application's handler failed")
 
 
+@pytest.mark.parametrize("stderr_closed", [False, True])
 def test_a_failing_parent_handler_does_not_end_the_scan(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    stderr_closed: bool,
 ) -> None:
     handler = _FailsOnWorkerRecords()
     logging.getLogger().addHandler(handler)
+    if stderr_closed:
+        # Then the failure cannot be reported either, which must not end the scan.
+        stderr = io.StringIO()
+        stderr.close()
+        monkeypatch.setattr(sys, "stderr", stderr)
     try:
         status = _scan_in_two_processes(tmp_path)
     finally:
@@ -138,4 +149,5 @@ def test_a_failing_parent_handler_does_not_end_the_scan(
 
     assert handler.failures
     assert status.complete
-    assert "the application's handler failed" in capsys.readouterr().err
+    if not stderr_closed:
+        assert "the application's handler failed" in capsys.readouterr().err

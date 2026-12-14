@@ -709,10 +709,13 @@ class EvalLogTranscriptsView(TranscriptsView):
     def _get_sample_id_and_epoch(self, t: TranscriptInfo) -> tuple[str, int]:
         """Get sample id and epoch from database."""
         assert self._conn is not None
+        # `t`'s own log first: another log can hold the sample uuid (an
+        # eval-set retry log carries completed samples forward), at another id.
+        source = "source_uri" if "source_uri" in self._columns else "log"
         cursor = self._conn.execute(
             f"SELECT id, epoch FROM {quote_identifier(TRANSCRIPTS)} "
-            "WHERE sample_id = ?",
-            (t.transcript_id,),
+            f"WHERE sample_id = ? ORDER BY {quote_identifier(source)} = ? DESC",
+            (t.transcript_id, t.source_uri),
         )
         row = cursor.fetchone()
         assert row is not None

@@ -1,6 +1,7 @@
 """Reference-mode rows through GET /scans/{dir}/{scan}/{scanner}/{uuid}."""
 
 import base64
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -10,12 +11,15 @@ import pyarrow.parquet as pq
 import pytest
 from fastapi.testclient import TestClient
 from inspect_scout import Result, Scanner, scan, scanner
+from inspect_scout._recorder.recorder import ScanResultsArrow
+from inspect_scout._scanresults import scan_results_arrow_async
 from inspect_scout._transcript.factory import transcripts_from
 from inspect_scout._transcript.reference import (
     InputReference,
     InputReferenceUnavailable,
 )
 from inspect_scout._transcript.types import Transcript
+from inspect_scout._view import _api_v2_scans
 from inspect_scout._view._api_v2 import v2_api_app
 from inspect_scout._view._input_reference import source_uri_locator
 from inspect_scout._view.network import resolve_viewer_network_policy
@@ -223,3 +227,28 @@ def test_input_is_not_resolved_unless_requested(reference_row: ScanRow) -> None:
 
     assert set(body) == {"scan_events"}
     assert "input_error" not in body
+
+
+def test_row_lookup_runs_off_the_server_loop(
+    reference_row: ScanRow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    threads: dict[str, int] = {}
+
+    async def results(scan_location: str) -> ScanResultsArrow:
+        threads["loop"] = threading.get_ident()
+        result = await scan_results_arrow_async(scan_location)
+        get_fields = result.get_fields
+
+        def spy(*args: Any) -> dict[str, Any]:
+            threads["lookup"] = threading.get_ident()
+            return get_fields(*args)
+
+        monkeypatch.setattr(result, "get_fields", spy)
+        return result
+
+    monkeypatch.setattr(_api_v2_scans, "scan_results_arrow_async", results)
+
+    _get(TestClient(v2_api_app()), reference_row.url())
+
+    # The parquet read blocks, and the endpoint awaits (design/fastapi-async.md).
+    assert threads["lookup"] != threads["loop"]

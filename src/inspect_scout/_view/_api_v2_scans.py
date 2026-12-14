@@ -406,7 +406,9 @@ def create_scans_router(
             else requested
         )
         try:
-            row = result.get_fields(scanner, "uuid", uuid, fetch)
+            row = await anyio.to_thread.run_sync(
+                result.get_fields, scanner, "uuid", uuid, fetch
+            )
         except (KeyError, ValueError) as err:
             raise HTTPException(
                 status_code=HTTP_404_NOT_FOUND,

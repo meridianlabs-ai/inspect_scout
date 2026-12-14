@@ -168,7 +168,10 @@ async def load_filtered_transcript(
             ``epoch``, e.g. to check the sample is the one expected.
             Requesting it reads at least as far as the ``uuid`` field.
         on_attachments: When given, attachment references are left in place
-            and the attachments they name are passed here instead.
+            and the attachments read are passed here instead: those the
+            references name, or the sample's whole table where it is kept
+            (a log with message or call pools, for example, and the json5
+            fallback).
         on_early_exit: Test-only callback invoked immediately before the
             early-exit break
 

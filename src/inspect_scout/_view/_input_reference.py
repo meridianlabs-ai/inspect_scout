@@ -33,7 +33,8 @@ return a location it has checked, never the row's URI as given.
 Only `.eval` locations can be read; any other is reported as `unavailable`.
 Raise `InputReferenceUnavailable` for row-level refusals; it is shown to the
 user with a 200. Any other exception propagates to the server's error handling
-(an `HTTPException` gives its own status, anything else a 500), deliberately,
+(an `HTTPException` gives its own status, an exception the app registers a
+handler for gets that handler's response, anything else a 500), deliberately,
 so an outage does not read as a refusal.
 """
 
@@ -55,7 +56,8 @@ class ResolvedInput(NamedTuple):
     """A resolved row's `input` and `input_data`.
 
     Messages, events and ids match copy mode; top-level info carries identity
-    fields only.
+    fields and, unless the row's recorded `metadata` flag is false, the
+    sample body's metadata, target and scores.
     """
 
     input: str

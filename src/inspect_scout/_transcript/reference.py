@@ -134,7 +134,9 @@ async def read_referenced_transcript(
         max_bytes: Largest sample to read, counted decompressed. The central
             directory and sample index are bounded regardless.
         attachments: When given, attachment references are left in place
-            and the attachments they name are added to it.
+            and the attachments read are added to it: those the references
+            name, or the sample's whole table where the parser keeps it
+            (a log with message or call pools, for example).
 
     Raises:
         InputReferenceUnavailable: With reason `not_found`, `too_large` or

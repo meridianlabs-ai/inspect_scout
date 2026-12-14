@@ -43,8 +43,9 @@ def v2_api_app(
             and map the location itself (see `InputReferenceLocator`).
         input_reference_max_bytes: Largest sample, and largest resolved
             input, to serve. Only `.eval` locations are read. Without it
-            nothing bounds a read, so set it on any server that resolves
-            references for other users.
+            nothing bounds the sample that is read (a log's zip directory,
+            sample index and header are bounded regardless), so set it on
+            any server that resolves references for other users.
         input_reference_concurrency: Most references resolved at once.
     """
     view_config = view_config or ViewConfig()

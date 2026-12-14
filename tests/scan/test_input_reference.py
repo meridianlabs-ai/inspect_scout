@@ -357,8 +357,19 @@ def test_loader_error_row_refers_to_the_transcript_the_loader_was_given(
     """A loader is given the scan's shared read, so its error row resolves to it.
 
     Here another scanner adds events to the read; the loader declared none.
+    The read returns the log's stored timeline with them, which nobody asked for.
     """
     from inspect_scout import resolve_input_reference
+
+    examples = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    source = sorted(examples.glob("*.eval"))[0]
+    log = read_eval_log(str(source))
+    assert log.samples
+    log.samples = log.samples[:1]
+    log.samples[0].timelines = [timeline_build(log.samples[0].events)]
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    write_eval_log(log, str(logs_dir / source.name))
 
     given: list[Transcript] = []
 
@@ -385,12 +396,10 @@ def test_loader_error_row_refers_to_the_transcript_the_loader_was_given(
 
         return scan_fn
 
-    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
     status = scan(
         scanners=[raises(), events()],
         transcripts=transcripts_from(logs_dir),
-        scans=str(tmp_path),
-        limit=1,
+        scans=str(tmp_path / "scans"),
         max_processes=1,
         record_input="reference",
         display="none",
@@ -413,9 +422,10 @@ def test_loader_error_row_refers_to_the_transcript_the_loader_was_given(
     )
     resolved = resolve_input_reference(dict(zip(columns, values, strict=True)))
     (loader_input,) = given
-    assert loader_input.events
+    assert loader_input.events and loader_input.timelines
     assert len(resolved.events) == len(loader_input.events)
     assert len(resolved.messages) == len(loader_input.messages)
+    assert resolved.timelines == loader_input.timelines
 
 
 def test_content_filters_round_trip_through_json() -> None:
@@ -559,6 +569,39 @@ def test_resolve_reads_the_rows_source_among_several_with_the_id(
         assert str(retry) in str(refused.value)
 
 
+def test_resolve_reads_the_sample_at_its_own_logs_id(tmp_path: Path) -> None:
+    """Two logs can hold one sample uuid under different sample ids."""
+    from inspect_scout import resolve_input_reference
+
+    examples = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    source = sorted(examples.glob("*.eval"))[0]
+    log = read_eval_log(str(source))
+    assert log.samples
+    sample, other = log.samples[:2]
+    texts = [message.text for message in sample.messages]
+    assert texts != [message.text for message in other.messages]
+    log.samples = [sample]
+    write_eval_log(log, str(tmp_path / source.name))
+    # The second log holds each of the two samples under the other one's id.
+    log.samples = [
+        other.model_copy(update={"id": sample.id}),
+        sample.model_copy(update={"id": other.id}),
+    ]
+    second = tmp_path / source.name.replace("T08-", "T09-")  # listed after the first
+    write_eval_log(log, str(second))
+
+    resolved = resolve_input_reference(
+        {
+            "input_storage": "reference",
+            "transcript_source_uri": str(second),
+            "transcript_id": sample.uuid,
+            "input_content": TranscriptContent(messages="all").to_json(),
+        },
+        transcripts=str(tmp_path),
+    )
+    assert [message.text for message in resolved.messages] == texts
+
+
 @pytest.mark.asyncio
 async def test_resolve_closes_the_source_index() -> None:
     """The index is closed on return, not left for the garbage collector.
@@ -658,6 +701,13 @@ async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
     assert resolved.messages and resolved.events
 
 
+def _nested(depth: int) -> list[Any]:
+    value: list[Any] = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("input_content", "refused"),
@@ -675,8 +725,13 @@ async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
         ('{"messages": "assistant user", "metadata": false}', True),
         ('{"events": "all", "timeline": false}', True),
         ('{"timeline": [["model"]]}', True),
+        # A key that is not a filter: this one leaves `metadata` unset, which
+        # reads the full metadata.
+        ('{"messages": ["user"], "metdata": false}', True),
         # Nested past what the JSON decoder recurses into
         pytest.param("[" * 100_000 + "]" * 100_000, True, id="nested-too-deep"),
+        # Already decoded, and nested past what repr() recurses into
+        pytest.param({"messages": _nested(100_000)}, True, id="decoded-nested"),
     ],
 )
 async def test_resolve_reads_only_null_input_content_as_full_content(

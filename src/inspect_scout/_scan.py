@@ -1231,9 +1231,17 @@ def _stream_error_report(
         report_input = _reference_for_record(union, job)
         if union_content is not None:
             # A loader is given the whole shared read, which is what copy
-            # mode records, not the scanner's own filters.
+            # mode records, not the scanner's own filters. That read holds a
+            # log's stored timelines whenever it loads all events.
+            content = union_content
+            if (
+                isinstance(union, Transcript)
+                and union.timelines
+                and content.timeline is None
+            ):
+                content = replace(content, timeline="all")
             report_input = report_input.model_copy(
-                update={"content_json": union_content.to_json()}
+                update={"content_json": content.to_json()}
             )
     elif isinstance(union, Transcript):
         report_input = union

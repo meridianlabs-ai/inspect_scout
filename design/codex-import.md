@@ -542,7 +542,7 @@ Decisions made after the proposal:
       message in the model's next input, and the call's tool event keeps
       its first output.
 
-    Imported this way, the token totals of all 386 local transcripts equal
+    Imported this way, the token totals of all 388 local transcripts equal
     codex's own `thread_token_usage`, including a thread with three
     compactions.
 
@@ -650,7 +650,7 @@ Three inferences change what such a scanner reads unless it sets
 The events hold the explicit agent span and the compaction event in every
 case. Changing the inference is a change to inspect_ai's timeline.
 
-On the development machine none of the 374 reviews is that short. Read
-this way, 385 of the 386 transcripts give every stored message but the
+On the development machine none of the 376 reviews is that short. Read
+this way, 387 of the 388 transcripts give every stored message but the
 system messages, which a scanner leaves out. The other lacks three tool
 outputs, one before each of its compactions.

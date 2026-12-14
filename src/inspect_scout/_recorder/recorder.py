@@ -1,14 +1,14 @@
 import abc
 from collections.abc import AsyncIterator, Iterator
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Mapping, Sequence
 
 import duckdb
 import pandas as pd
 import pyarrow as pa
-from pydantic import JsonValue
+from pydantic import Field, JsonValue
 
 if TYPE_CHECKING:
     from pyarrow import Scalar
@@ -58,6 +58,15 @@ class Status:
 
     errors: list[Error]
     """Errors during last scan attempt."""
+
+    interrupted: Annotated[bool, Field(exclude=True)] = field(
+        default=False, kw_only=True
+    )
+    """Did the scan stop early on an exception or cancellation. Includes a scan that
+    could not start scanning (e.g. no transcripts to scan) and a failure after all
+    results were saved; the saved scan is then incomplete too, and a resume completes
+    it. Only set on the status a scan call returns; not saved with the scan or in API
+    responses."""
 
 
 @dataclass
@@ -150,8 +159,12 @@ class ScanResultsDF(Status):
         summary: Summary,
         errors: list[Error],
         scanners: Mapping[str, pd.DataFrame],
+        *,
+        interrupted: bool = False,
     ) -> None:
-        super().__init__(complete, spec, location, summary, errors)
+        super().__init__(
+            complete, spec, location, summary, errors, interrupted=interrupted
+        )
         self.scanners = scanners
 
 

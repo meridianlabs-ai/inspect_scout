@@ -203,6 +203,96 @@ class TestAny:
         assert r.answer == "Yes"
 
 
+class TestAll:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("values", "expected"),
+        [
+            pytest.param([True, True], True, id="every_yes"),
+            pytest.param([True, False, True], False, id="one_no"),
+            pytest.param([False, False], False, id="every_no"),
+            pytest.param([True, None, 1.0], True, id="non_boolean_left_out"),
+            pytest.param([None, 1.0], False, id="no_boolean_answer"),
+            pytest.param([], False, id="empty"),
+        ],
+    )
+    async def test_all(self, values: list[JsonValue], expected: bool) -> None:
+        r = await ResultReducer.all([Result(value=v) for v in values])
+        assert r.value is expected
+        assert r.answer == ("Yes" if expected else "No")
+
+    @pytest.mark.asyncio
+    async def test_converted_yes_keeps_its_value(self) -> None:
+        positive = Result(value=0.0, parsed=True, answer="Yes")
+        result = await ResultReducer.all([positive, positive])
+        assert result.value == 0.0
+        assert result.parsed is True
+        assert result.answer == "Yes"
+
+    @pytest.mark.asyncio
+    async def test_converted_no_decides(self) -> None:
+        positive = Result(value=0.0, parsed=True, answer="Yes")
+        negative = Result(value=3.0, parsed=False, answer="No")
+        result = await ResultReducer.all([positive, negative, positive])
+        assert result.value == 3.0
+        assert result.parsed is False
+        assert result.answer == "No"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fallback_first", [False, True])
+    async def test_parsed_no_replaces_parse_failure(self, fallback_first: bool) -> None:
+        negative = Result(value=3.0, parsed=False, answer="No")
+        fallback = Result(value=False)
+        results = [fallback, negative] if fallback_first else [negative, fallback]
+        result = await ResultReducer.all(results)
+        assert result.value == 3.0
+        assert result.parsed is False
+        assert result.answer == "No"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("inner_fallback_first", [False, True])
+    @pytest.mark.parametrize("outer_fallback_first", [False, True])
+    async def test_nested_reduction_keeps_converted_no(
+        self, inner_fallback_first: bool, outer_fallback_first: bool
+    ) -> None:
+        negative = Result(value=3.0, parsed=False, answer="No")
+        inner_results = [Result(value=False), negative]
+        if not inner_fallback_first:
+            inner_results.reverse()
+        inner = await ResultReducer.all(inner_results)
+        outer_results = [Result(value=False), inner]
+        if not outer_fallback_first:
+            outer_results.reverse()
+        result = await ResultReducer.all(outer_results)
+        assert result.value == 3.0
+        assert result.parsed is False
+        assert result.answer == "No"
+
+    @pytest.mark.asyncio
+    async def test_first_converted_no_is_kept(self) -> None:
+        first = Result(value=3.0, parsed=False, answer="No")
+        second = Result(value=7.0, parsed=False, answer="No")
+        result = await ResultReducer.all([first, second])
+        assert result.value == 3.0
+        assert result.parsed is False
+
+    @pytest.mark.asyncio
+    async def test_first_converted_yes_is_kept(self) -> None:
+        first = Result(value=0.0, parsed=True, answer="Yes")
+        second = Result(value=5.0, parsed=True, answer="Yes")
+        result = await ResultReducer.all([Result(value=True), first, second])
+        assert result.value == 0.0
+        assert result.parsed is True
+
+    @pytest.mark.asyncio
+    async def test_parse_failure_counts_as_no(self) -> None:
+        positive = Result(value=0.0, parsed=True, answer="Yes")
+        result = await ResultReducer.all([positive, Result(value=False)])
+        assert result.value is False
+        assert result.parsed is None
+        assert result.answer == "No"
+
+
 # ---------------------------------------------------------------------------
 # Multi-value reducer
 # ---------------------------------------------------------------------------

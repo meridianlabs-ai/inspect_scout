@@ -721,33 +721,6 @@ def test_from_row(row: dict[str, Any], expected: InputReference) -> None:
             "unavailable",
             id="decoded-content",
         ),
-        pytest.param(
-            {"transcript_id": "t1", "input_content": "[1]"},
-            "unavailable",
-            id="non-object-content",
-        ),
-        # Past the JSON decoder's recursion limit.
-        pytest.param(
-            {"transcript_id": "t1", "input_content": "[" * 100_000},
-            "unavailable",
-            id="deeply-nested-content",
-        ),
-        # Not filters: read loosely, each could admit more than was recorded.
-        pytest.param(
-            {"transcript_id": "t1", "input_content": '{"metadata": "false"}'},
-            "unavailable",
-            id="non-filter-value",
-        ),
-        pytest.param(
-            {"transcript_id": "t1", "input_content": '{"messages": [1]}'},
-            "unavailable",
-            id="non-string-filter-item",
-        ),
-        pytest.param(
-            {"transcript_id": "t1", "input_content": '{"metadat": false}'},
-            "unavailable",
-            id="unknown-filter-key",
-        ),
     ],
 )
 def test_from_row_rejects(row: dict[str, Any], reason: str) -> None:

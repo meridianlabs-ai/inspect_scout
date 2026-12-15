@@ -13,6 +13,7 @@ from inspect_ai._cli.util import (
 from inspect_ai._util.config import parse_cli_args, resolve_args
 from inspect_ai._util.constants import DEFAULT_CACHE_DAYS
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.generate_config_args import parse_extra_headers
 from inspect_ai._util.logger import warn_once
 from inspect_ai.model import (
     BatchConfig,
@@ -378,6 +379,13 @@ seed_option = click.option(
     envvar="SCOUT_SCAN_SEED",
 )
 
+extra_headers_option = click.option(
+    "--extra-headers",
+    type=str,
+    help='Extra headers to send with requests, as a JSON or YAML mapping (e.g. \'{"X-Trace-Id": "abc"}\'). Not supported by all providers.',
+    envvar="SCOUT_SCAN_EXTRA_HEADERS",
+)
+
 reasoning_effort_option = click.option(
     "--reasoning-effort",
     type=click.Choice(["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
@@ -452,6 +460,7 @@ SCAN_OPTIONS: list[Callable[..., Any]] = [
     top_p_option,
     top_k_option,
     seed_option,
+    extra_headers_option,
     reasoning_effort_option,
     reasoning_tokens_option,
     reasoning_summary_option,
@@ -511,6 +520,7 @@ def scan_command(
     top_p: float | None,
     top_k: int | None,
     seed: int | None,
+    extra_headers: str | None,
     reasoning_effort: Literal[
         "none", "minimal", "low", "medium", "high", "xhigh", "max"
     ]
@@ -682,6 +692,12 @@ def scan_command(
         top_p=resolve_scan_option(ctx, "top_p", top_p, scanjob_model_config.top_p),
         top_k=resolve_scan_option(ctx, "top_k", top_k, scanjob_model_config.top_k),
         seed=resolve_scan_option(ctx, "seed", seed, scanjob_model_config.seed),
+        extra_headers=resolve_scan_option(
+            ctx,
+            "extra_headers",
+            extra_headers_from_option(ctx, extra_headers),
+            scanjob_model_config.extra_headers,
+        ),
         reasoning_effort=resolve_scan_option(
             ctx,
             "reasoning_effort",
@@ -889,6 +905,23 @@ def _parse_validation(
         return single_validation
     else:
         return None
+
+
+# the values are credentials, and the errors of the parsers quote their input
+_NOT_SHOWN = "The value is not shown because it can hold credentials."
+
+
+def extra_headers_from_option(
+    ctx: click.Context, extra_headers: str | None
+) -> dict[str, str] | None:
+    try:
+        return parse_extra_headers(extra_headers) if extra_headers else None
+    except Exception:
+        raise click.UsageError(
+            "Could not read --extra-headers: pass a JSON or YAML mapping of header "
+            f'names to text values, e.g. \'{{"X-Api-Key": "value"}}\'. {_NOT_SHOWN}',
+            ctx,
+        ) from None
 
 
 T = TypeVar("T")

@@ -129,6 +129,21 @@ async def test_no_content_filters_reads_full_content() -> None:
     assert len(transcript.events) == 17
 
 
+@pytest.mark.asyncio
+async def test_epoch_stored_as_text_names_the_sample() -> None:
+    # Compaction stores the column as text when its first buffer file has no epoch.
+    ref = InputReference.from_row(
+        {
+            "transcript_id": SAMPLE_UUID,
+            "transcript_task_id": str(SAMPLE.id),
+            "transcript_task_repeat": str(SAMPLE.epoch),
+            "input_content": None,
+        }
+    )
+    transcript = await read_referenced_transcript(str(EVAL_LOG), ref)
+    assert transcript.transcript_id == SAMPLE_UUID
+
+
 @pytest.mark.parametrize(
     ("make_location", "transcript_id"),
     [

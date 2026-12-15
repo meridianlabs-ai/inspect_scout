@@ -287,7 +287,8 @@ async def _is_referenced_sample(
     epoch: Any,
 ) -> bool:
     # The body must be the member's own sample, and that sample the row's.
-    if str(body.id) != str(sample_id) or body.epoch != epoch:
+    # As text: a results file can hold either column as a string.
+    if str(body.id) != str(sample_id) or str(body.epoch) != str(epoch):
         return False
     if body.uuid:
         return bool(body.uuid == transcript_id)

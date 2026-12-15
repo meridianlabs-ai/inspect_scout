@@ -34,9 +34,13 @@ from inspect_ai.model import (
     ModelOutput,
 )
 from inspect_ai.tool import ToolCall
+from inspect_scout._transcript.message_record import message_record_event
 from inspect_scout._transcript.types import Transcript
 
 _T0 = datetime(2025, 1, 1, 0, 0, 0)
+
+TRAILING_USER_TEXT = "trailing-user-turn"
+"""Content of the user turn `trailing_message_events` records after each tail."""
 
 # Monotonically increasing counter so every event/timestamp/uuid is distinct
 # and deterministic across calls.
@@ -125,6 +129,7 @@ def _tool_event(
     span_id: str | None,
     agent: str | None = None,
     events: list[Event] | None = None,
+    message_id: str | None = None,
 ) -> ToolEvent:
     """Build a ToolEvent whose arguments/result embed `payload`.
 
@@ -137,6 +142,8 @@ def _tool_event(
             `inspect_ai.event._timeline._event_to_node`).
         events: Nested events for a tool-spawned agent (`ToolEvent.events`).
             Only meaningful together with `agent`.
+        message_id: Id of the tool message that held the result, which is
+            what lets `span_messages` rebuild a result after the last call.
     """
     ts = _next_ts()
     return ToolEvent(
@@ -150,6 +157,7 @@ def _tool_event(
         result=f"result-{payload}",
         agent=agent,
         events=events if events is not None else [],
+        message_id=message_id,
     )
 
 
@@ -493,6 +501,109 @@ def agentic_events(*, big_payload: str = "x" * 200) -> list[Event]:
     events.append(_span_end(span_id="main"))
     events.append(_span_end(span_id="solvers"))
 
+    return events
+
+
+def trailing_message_events(*, big_payload: str = "x" * 200) -> list[Event]:
+    """Build an agent run whose conversations end in a tool result and a user turn.
+
+    Structure:
+
+    - Top-level ``solvers`` span containing ``type="agent"`` span "main":
+      - ModelEvent, a ``summary`` CompactionEvent, then a ModelEvent that
+        calls a tool, so every ``compaction`` mode slices differently.
+      - A tool-spawned sub-agent ``ToolEvent`` ("subagent-tool",
+        ``agent="subagent"``) whose nested events are a ModelEvent calling a
+        tool, that call's ``ToolEvent`` (result ``big_payload``,
+        ``message_id`` set), and a message record of a user turn
+        (`TRAILING_USER_TEXT`).
+      - The main call's ``ToolEvent``, result ``big_payload``, ``message_id``
+        set, after the last ModelEvent of "main", then a message record of a
+        user turn (`TRAILING_USER_TEXT`).
+
+    Each conversation's tail (tool result, then recorded user turn) follows
+    its last ModelEvent, so ``span_messages`` rebuilds it from those events
+    alone; nothing else in the run carries ``big_payload`` or
+    `TRAILING_USER_TEXT`.
+    """
+    events: list[Event] = []
+    events.append(
+        _span_begin(
+            span_id="solvers", name="solvers", span_type="solvers", parent_id=None
+        )
+    )
+    events.append(
+        _span_begin(span_id="main", name="main", span_type="agent", parent_id="solvers")
+    )
+    events.append(
+        _model_event(
+            label="trail-main-1",
+            system_prompt="MAIN",
+            output_text="main-output-1",
+            span_id="main",
+        )
+    )
+    events.append(
+        _compaction_event(label="trail-compact", type="summary", span_id="main")
+    )
+    events.append(
+        _model_event(
+            label="trail-main-2",
+            system_prompt="MAIN",
+            output_text="main-output-2",
+            tool_call=ToolCall(id="call-trail-main", function="bash", arguments={}),
+            span_id="main",
+        )
+    )
+    subagent_events: list[Event] = [
+        _model_event(
+            label="trail-subagent-1",
+            system_prompt="MAIN",
+            output_text="subagent-output-1",
+            tool_call=ToolCall(id="call-trail-subagent", function="bash", arguments={}),
+            span_id="main",
+        ),
+        _tool_event(
+            label="trail-subagent",
+            function="bash",
+            payload=big_payload,
+            span_id="main",
+            message_id="msg-trail-subagent",
+        ),
+        message_record_event(
+            ChatMessageUser(content=TRAILING_USER_TEXT, id="msg-user-subagent"),
+            timestamp=_next_ts(),
+            span_id="main",
+        ),
+    ]
+    events.append(
+        _tool_event(
+            label="subagent-tool",
+            function="handoff",
+            payload="subagent",
+            span_id="main",
+            agent="subagent",
+            events=subagent_events,
+        )
+    )
+    events.append(
+        _tool_event(
+            label="trail-main",
+            function="bash",
+            payload=big_payload,
+            span_id="main",
+            message_id="msg-trail-main",
+        )
+    )
+    events.append(
+        message_record_event(
+            ChatMessageUser(content=TRAILING_USER_TEXT, id="msg-user-main"),
+            timestamp=_next_ts(),
+            span_id="main",
+        )
+    )
+    events.append(_span_end(span_id="main"))
+    events.append(_span_end(span_id="solvers"))
     return events
 
 

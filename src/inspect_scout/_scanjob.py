@@ -32,7 +32,8 @@ from inspect_ai._util.registry import (
     registry_tag,
     registry_unqualified_name,
 )
-from inspect_ai.model import GenerateConfig, Model, ModelRoles, get_model
+from inspect_ai.model import GenerateConfig, Model, ModelConfig, ModelRoles, get_model
+from inspect_ai.model._model_config import model_config_to_model
 from inspect_ai.model._util import resolve_model_roles
 from jsonschema import Draft7Validator
 from typing_extensions import Unpack
@@ -183,6 +184,16 @@ class ScanJob:
         # keep Worklist objects (model_dump made them dicts)
         if config.worklist is not None:
             kwargs["worklist"] = config.worklist
+
+        # realize model roles (model_dump made ModelConfig roles dicts and
+        # redacted their credentials)
+        if config.model_roles is not None:
+            kwargs["model_roles"] = {
+                role: model_config_to_model(model)
+                if isinstance(model, ModelConfig)
+                else model
+                for role, model in config.model_roles.items()
+            }
 
         # realize validation
         if config.validation is not None:

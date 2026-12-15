@@ -175,10 +175,11 @@ def test_python_project_model_roles(
     assert _role_values(project_dir / "scans") == [expected]
 
 
-def test_reused_job_reads_project_roles_again(project_dir: Path) -> None:
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "scan"])
+def test_reused_job_reads_project_roles_again(project_dir: Path, dry_run: bool) -> None:
     job = ScanJob(scanners=[role_model()])
 
-    def run(project: str, scans: str, dry_run: bool = False) -> None:
+    def run(project: str, scans: str, **kwargs: Any) -> None:
         (project_dir / "scout.yaml").write_text("model: mockllm/default\n" + project)
         scan(
             job,
@@ -187,14 +188,22 @@ def test_reused_job_reads_project_roles_again(project_dir: Path) -> None:
             limit=1,
             max_processes=1,
             display="none",
-            dry_run=dry_run,
+            **kwargs,
         )
 
-    run("model_roles:\n  grader: mockllm/first\n", "dry", dry_run=True)
+    run("model_roles:\n  grader: mockllm/first\n", "first", dry_run=dry_run)
     run("model_roles:\n  grader: mockllm/second\n", "second")
+    run(
+        PROJECT_ROLE,
+        "override",
+        model_roles={"grader": "mockllm/override"},
+        dry_run=dry_run,
+    )
+    run(PROJECT_ROLE, "project")
     run("", "none")
 
     assert _role_values(project_dir / "second") == ["mockllm/second"]
+    assert _role_values(project_dir / "project") == ["mockllm/project"]
     assert _role_values(project_dir / "none") == ["mockllm/default"]
 
 

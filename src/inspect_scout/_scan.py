@@ -381,14 +381,14 @@ async def scan_async(
     if str(resolved_model) != "none/none":
         scanjob._model = resolved_model
     scanjob._model_args = resolved_model_args
+    job_model_roles = scanjob._model_roles
     scanjob._model_roles = resolved_model_roles
 
     try:
         scan = await create_scan(scanjob)
     finally:
-        # keep project roles local to this scan, so a reused job reads them again
-        if roles_from_project:
-            scanjob._model_roles = None
+        # keep this call's roles (override or project) off a job that may be reused
+        scanjob._model_roles = job_model_roles
     if dry_run:
         return await _scan_dry_run(scan)
 

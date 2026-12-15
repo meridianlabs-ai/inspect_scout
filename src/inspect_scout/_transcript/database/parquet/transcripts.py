@@ -567,6 +567,8 @@ class ParquetTranscriptsDB(TranscriptsDB):
                 filename=transcript_filename,
             )
             object.__setattr__(info, "metadata", lazy_metadata)
+            if isinstance(transcript_score, (dict, list)):
+                object.__setattr__(info, "_score_json", row_dict["score"])
             yield info
 
     @override

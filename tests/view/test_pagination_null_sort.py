@@ -6,10 +6,13 @@ value on both.
 """
 
 import base64
+import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import pytest_asyncio
 from fastapi.testclient import TestClient
@@ -159,6 +162,36 @@ async def test_transcripts_paging_keeps_null_sort_values(
     assert len(expected) == 8
     _assert_nulls_lowest(expected, {"t001", "t004", "t006"}, sort)
     assert _walk(client, url, "transcript_id", body, direction, limit) == expected
+
+
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+def test_transcripts_paging_by_structured_score(
+    tmp_path: Path, direction: PageDir
+) -> None:
+    # Equivalent JSON can sort differently in an externally written Parquet file.
+    scores = ['{"k":"é"}', '{"k":"é"}', '{"k": "\\u00e9"}', "[1,2]"]
+    pq.write_table(
+        pa.table({"transcript_id": ["a", "b", "c", "d"], "score": scores}),
+        tmp_path / "data.parquet",
+    )
+    client = TestClient(v2_api_app())
+    url = f"/transcripts/{_b64(str(tmp_path))}"
+    body = {"order_by": [{"column": "score", "direction": "ASC"}]}
+
+    assert _walk(client, url, "transcript_id", body, direction, 1) == [
+        "d",
+        "c",
+        "a",
+        "b",
+    ]
+    page = client.post(
+        url,
+        json=body
+        | {"pagination": {"limit": 4, "cursor": None, "direction": direction}},
+    ).json()
+    assert [item["score"] for item in page["items"]] == [
+        json.loads(s) for s in sorted(scores)
+    ]
 
 
 @pytest.mark.parametrize("limit", [1, 3])

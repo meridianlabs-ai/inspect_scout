@@ -249,12 +249,16 @@ def _build_transcripts_cursor(
     compares as strings) and cache the parsed value into the response row.
     """
     fields = type(transcript).model_fields
-    return {
+    cursor = {
         ob.column: getattr(transcript, ob.column)
         if ob.column in fields
         else dict.get(transcript.metadata, ob.column)
         for ob in order_columns
     }
+    # Re-encoding structured scores can change the text the database sorted.
+    if "score" in cursor:
+        cursor["score"] = getattr(transcript, "_score_json", cursor["score"])
+    return cursor
 
 
 def project_filter_conditions() -> list[ConditionType]:

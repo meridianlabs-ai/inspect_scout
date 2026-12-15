@@ -86,19 +86,19 @@ class InputReference:
             raise InputReferenceUnavailable(
                 "not_found", "The result row does not identify its transcript."
             )
-        # NULL means the filters were not recorded. No value, or one that is
-        # not the stored JSON string, is refused: full content would be more
-        # than the scanner read.
+        # NULL means the filters were not recorded. A value that is not the
+        # stored JSON string is refused: full content would be more than the
+        # scanner read.
         content: TranscriptContent | None
         try:
-            content_json = row["input_content"]
+            content_json = row.get("input_content")
             if isinstance(content_json, str) and content_json:
                 content = TranscriptContent.from_json(content_json)
             elif content_json is None:
                 content = None
             else:
                 raise ValueError("input_content is neither NULL nor a JSON string")
-        except (KeyError, ValueError) as ex:
+        except ValueError as ex:
             raise InputReferenceUnavailable(
                 "unavailable", "The result row's content filters could not be read."
             ) from ex

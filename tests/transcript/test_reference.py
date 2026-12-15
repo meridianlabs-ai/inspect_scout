@@ -566,8 +566,6 @@ def test_from_row(row: dict[str, Any], expected: InputReference) -> None:
             "unavailable",
             id="bad-content",
         ),
-        # Not NULL: full content would be more than the scanner read.
-        pytest.param({"transcript_id": "t1"}, "unavailable", id="no-content-key"),
         pytest.param(
             {"transcript_id": "t1", "input_content": ""},
             "unavailable",

@@ -131,7 +131,7 @@ from ._transcript.types import (
     TranscriptInfo,
     TranscriptTooLargeToRecordError,
 )
-from ._transcript.util import union_transcript_contents
+from ._transcript.util import filter_timelines, union_transcript_contents
 from ._util.constants import DEFAULT_MAX_TRANSCRIPTS
 from ._util.deprecation import raise_results_error, show_results_warning
 from ._util.log import init_log
@@ -1231,15 +1231,17 @@ def _stream_error_report(
         report_input = _reference_for_record(union, job)
         if union_content is not None:
             # A loader is given the whole shared read, which is what copy
-            # mode records, not the scanner's own filters. That read holds a
-            # log's stored timelines whenever it loads all events.
+            # mode records, not the scanner's own filters. That read can hold
+            # more than its filters name: every event when only a timeline is
+            # asked for, and a log's stored timelines whole.
             content = union_content
-            if (
-                isinstance(union, Transcript)
-                and union.timelines
-                and content.timeline is None
-            ):
-                content = replace(content, timeline="all")
+            if isinstance(union, Transcript):
+                if union.events and content.events is None:
+                    content = replace(content, events="all")
+                if filter_timelines(union.timelines, content.timeline) != (
+                    union.timelines
+                ):
+                    content = replace(content, timeline="all")
             report_input = report_input.model_copy(
                 update={"content_json": content.to_json()}
             )

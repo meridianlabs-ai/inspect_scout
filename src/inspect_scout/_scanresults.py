@@ -32,14 +32,14 @@ from ._validation.validate import is_positive_value
 logger = getLogger(__name__)
 
 
-def _cell(row: Mapping[str, Any], column: str) -> Any:
+def _cell(row: "Mapping[str, Any] | pd.Series[Any]", column: str) -> Any:
     """A row's value, reading the NA or NaN a DataFrame row holds for NULL as None."""
     value = row.get(column)
     return None if pd.api.types.is_scalar(value) and pd.isna(value) else value
 
 
 def resolve_input_reference(
-    row: Mapping[str, Any], transcripts: str | None = None
+    row: "Mapping[str, Any] | pd.Series[Any]", transcripts: str | None = None
 ) -> Transcript:
     """Resolve a reference result row back into the transcript the scanner saw.
 
@@ -55,7 +55,8 @@ def resolve_input_reference(
     row resolves to the source transcript, not the item the loader yielded.
 
     Args:
-        row: A result row (any mapping of column name to value).
+        row: A result row: a mapping of column name to value, or a row of a
+            data frame.
         transcripts: Transcripts location to resolve from instead of the
             row's `transcript_source_uri`. Pass the scan's transcripts
             database location when the scan read a transcript database:
@@ -88,7 +89,7 @@ def resolve_input_reference(
 
 
 async def resolve_input_reference_async(
-    row: Mapping[str, Any], transcripts: str | None = None
+    row: "Mapping[str, Any] | pd.Series[Any]", transcripts: str | None = None
 ) -> Transcript:
     """Resolve a reference result row back into the transcript the scanner saw.
 
@@ -104,7 +105,8 @@ async def resolve_input_reference_async(
     row resolves to the source transcript, not the item the loader yielded.
 
     Args:
-        row: A result row (any mapping of column name to value).
+        row: A result row: a mapping of column name to value, or a row of a
+            data frame.
         transcripts: Transcripts location to resolve from instead of the
             row's `transcript_source_uri`. Pass the scan's transcripts
             database location when the scan read a transcript database:

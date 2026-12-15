@@ -6,6 +6,7 @@ runs nothing from the repository, and uploads the packed tarball only after
 checking its name and version.
 """
 
+import io
 import json
 import os
 import pathlib
@@ -172,34 +173,51 @@ def run_package_check(
     prerelease: str = "",
     name: str = PACKAGE_NAME,
     tarballs: int = 1,
+    manifest: dict[str, Any] | None = None,
+    members: tuple[str, ...] = (),
 ) -> PackageCheck:
-    """Run the publish job's "Check the package" script on packed tarballs."""
+    """Run the publish job's "Check the package" script on packed tarballs.
+
+    ``members`` names extra files, or directories when ending in ``/``.
+    """
     package = tmp_path / "package"
     package.mkdir()
     (package / "package.json").write_text(
-        json.dumps({"name": name, "version": version})
+        json.dumps({"name": name, "version": version, **(manifest or {})})
     )
     (tmp_path / "npm-package").mkdir()
     for i in range(tarballs):
         with tarfile.open(tmp_path / "npm-package" / f"pkg{i}.tgz", "w:gz") as tar:
             tar.add(package, arcname="package")
+            for member in members:
+                info = tarfile.TarInfo(member)
+                if member.endswith("/"):
+                    info.type = tarfile.DIRTYPE
+                    tar.addfile(info)
+                else:
+                    info.size = 2
+                    tar.addfile(info, io.BytesIO(b"{}"))
     output = tmp_path / "github_output"
     output.touch()
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
 
     script = next(s for s in job_steps("publish") if s.get("id") == "package")["run"]
     result = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        ["bash", "-e", "-c", script],
         cwd=tmp_path,
         env={
             **os.environ,
             "TAG": tag,
             "PRERELEASE": prerelease,
             "GITHUB_OUTPUT": str(output),
+            "TMPDIR": str(scratch),
         },
         capture_output=True,
         text=True,
         check=False,
     )
+    assert not any(scratch.iterdir()), "the check left temporary files behind"
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
     return PackageCheck(result.returncode, result.stdout, outputs)
 
@@ -212,7 +230,13 @@ def test_package_check_hands_npm_an_absolute_tarball_path(
     tmp_path: pathlib.Path,
 ) -> None:
     # npm reads a relative `dir/file.tgz` as a GitHub `user/repo` shorthand.
-    check = run_package_check(tmp_path, "0.6.2", "0.6.2")
+    check = run_package_check(
+        tmp_path,
+        "0.6.2",
+        "0.6.2",
+        manifest={"description": "Inspect Scout viewer"},
+        members=("package/lib/", "package/lib/a.js"),
+    )
     assert check.returncode == 0, check.stdout
     assert pathlib.Path(check.outputs["tarball"]).is_absolute()
     assert check.outputs["name"] == PACKAGE_NAME
@@ -252,3 +276,49 @@ def test_package_check_rejects_anything_but_one_viewer_tarball(
     assert check.returncode != 0
     assert f"::error::{error}" in check.stdout
     assert check.outputs == {}
+
+
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.parametrize(
+    "manifest,members,error",
+    [
+        ({}, ("packages/a.js",), "Tarball member outside package/: packages/a.js"),
+        ({}, ("/package/x.js",), "Tarball member outside package/: /package/x.js"),
+        ({}, ("package/../x.js",), "Tarball member with a .. component"),
+        (
+            {},
+            ("package/a.js", "package/a.js"),
+            "Duplicate tarball member: package/a.js",
+        ),
+        ({}, ("package/lib/package.json",), "Unexpected package.json in tarball"),
+        ({}, ("package/lib/package.json/",), "Unexpected package.json in tarball"),
+        ({}, ("",), "Tarball member outside package/: "),
+        ({"publishConfig": None}, (), "package.json must not set publishConfig or tag"),
+        ({"tag": None}, (), "package.json must not set publishConfig or tag"),
+    ],
+)
+def test_package_check_rejects_other_manifests_and_publish_settings(
+    tmp_path: pathlib.Path,
+    manifest: dict[str, Any],
+    members: tuple[str, ...],
+    error: str,
+) -> None:
+    check = run_package_check(
+        tmp_path, "0.6.2", "0.6.2", manifest=manifest, members=members
+    )
+    assert check.returncode != 0
+    assert f"::error::{error}" in check.stdout
+    assert check.outputs == {}
+
+
+@pytest.mark.parametrize("prerelease,tag", [(False, []), (True, ["--tag", "beta"])])
+def test_publish_sets_the_registry_and_tags_only_prereleases(
+    prerelease: bool, tag: list[str]
+) -> None:
+    publish = next(s for s in job_steps("publish") if s.get("name") == "Publish to NPM")
+    expression = "${{ inputs.prerelease && '--tag beta' || '' }}"
+    rendered = publish["run"].replace(expression, "--tag beta" if prerelease else "")
+    assert "\n" not in rendered.strip()
+    expected = "npm publish $TARBALL --ignore-scripts --access public"
+    expected += " --registry https://registry.npmjs.org/"
+    assert shlex.split(rendered) == expected.split() + tag

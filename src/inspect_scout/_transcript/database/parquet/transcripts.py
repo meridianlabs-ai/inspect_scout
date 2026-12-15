@@ -2256,7 +2256,8 @@ class ParquetTranscriptsDB(TranscriptsDB):
             return full_path
         # Normalize as discovery does (~, file:, relative paths) so the path
         # matches the read-only allowlist; this keeps "..", unlike abspath.
-        return str(filesystem(full_path).fs._strip_protocol(full_path))
+        # The location picks the filesystem: a file name may contain "::".
+        return str(filesystem(location).fs._strip_protocol(full_path))
 
     def _to_relative_filename(self, absolute_path: str) -> str:
         """Convert absolute path to filename relative to database location.

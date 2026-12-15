@@ -1155,6 +1155,35 @@ async def test_file_uri_discovery(
         await db_uri.disconnect()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arrow", [False, True])
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_session_id_with_double_colon(
+    test_location: Path, arrow: bool, read_only: bool
+) -> None:
+    """A session id containing "::" is part of the file name, not a protocol."""
+    db = ParquetTranscriptsDB(str(test_location))
+    await db.connect()
+    await db.insert(
+        create_record_batch_reader(["t1"])
+        if arrow
+        else [create_sample_transcript(id="t1")],
+        session_id="batch::draft::v2",
+    )
+    await db.disconnect()
+
+    reopened = ParquetTranscriptsDB(str(test_location), read_only=read_only)
+    await reopened.connect()
+    try:
+        [info] = [item async for item in reopened.select(Query())]
+        await reopened.read(info, TranscriptContent(messages="all", events="all"))
+        content = await reopened.read_messages_events(info)
+        async with content.data as data:
+            assert b"".join([chunk async for chunk in data])
+    finally:
+        await reopened.disconnect()
+
+
 # RecordBatchReader Tests
 def create_record_batch_reader(
     transcript_ids: list[str],

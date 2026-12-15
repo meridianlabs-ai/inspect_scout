@@ -117,18 +117,19 @@ Whether a row is a copy or a reference is visible in the `input_storage` column,
 
 A NULL `input_content` on a reference row means the filters weren't available when the row was recorded, and resolving the reference falls back to full content (`messages="all", events="all", timeline="all"`).
 
-Even a `record_input="copy"` scan can produce reference rows: when a transcript's serialized input is too large to store inline, Scout degrades that row to a reference rather than failing the scan. It does the same, with the failure as the row's error, when the transcript can't be read back for the record, unless the scan runs with `fail_on_error=True`, which raises the failure. Filter by `input_storage == "reference"` to find these rows regardless of the scan's `record_input` setting.
+Even a `record_input="copy"` scan can produce reference rows: when a transcript's serialized input is too large to store inline, Scout degrades that row to a reference rather than failing the scan. It does the same when the transcript can't be read back for the record, with the failure as the row's error if the scanner raised none, unless the scan runs with `fail_on_error=True`, which raises the failure. Filter by `input_storage == "reference"` to find these rows regardless of the scan's `record_input` setting.
 
 Use `resolve_input_reference()` to turn a reference row back into the `Transcript` the scanner saw. It re-reads the source named by `transcript_source_uri`, selects the sample by `transcript_id`, and applies the recorded `input_content` filters. It accepts any mapping of column name to value — for example a row of a data frame returned by `scan_results_df()`, or one from a record batch returned by `scan_results_arrow()`:
 
 ``` python
 from inspect_scout import resolve_input_reference
 
-if row.get("input_storage") == "reference":
-    transcript = resolve_input_reference(row)
+transcript = resolve_input_reference(row)
 ```
 
 In async code, use `resolve_input_reference_async()` from `inspect_scout.aio`.
+
+A row that is not a reference raises a `ValueError`. A remote log is first copied whole to a local temporary directory, as a scan copies it, and the copy is removed when the process exits; set `SCOUT_DISABLE_REMOTE_FILE_CACHE=1` to read the log in place.
 
 The row must include the `input_content` column, whether or not its value is NULL: a row without it (for example from a query that selects only some columns) raises a `ValueError` rather than resolving to full content. So does a value that is neither NULL nor the JSON string as stored (for example one already decoded into a mapping).
 

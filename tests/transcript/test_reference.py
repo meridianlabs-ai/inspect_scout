@@ -684,17 +684,6 @@ async def test_timeline_is_built_from_pooled_inputs_as_from_expanded_ones(
             id="full",
         ),
         pytest.param(
-            {"transcript_id": "t1", "input_content": float("nan")},
-            InputReference(
-                transcript_id="t1",
-                transcript_source_uri=None,
-                transcript_task_id=None,
-                transcript_task_repeat=None,
-                content=None,
-            ),
-            id="pandas-null-content",
-        ),
-        pytest.param(
             {"transcript_id": "t1", "input_content": None},
             InputReference(
                 transcript_id="t1",

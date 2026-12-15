@@ -371,10 +371,17 @@ top_k_option = click.option(
     envvar="SCOUT_SCAN_TOP_K",
 )
 
+seed_option = click.option(
+    "--seed",
+    type=int,
+    help="Random seed. OpenAI, Google, Groq, Mistral, HuggingFace, and vLLM only.",
+    envvar="SCOUT_SCAN_SEED",
+)
+
 reasoning_effort_option = click.option(
     "--reasoning-effort",
-    type=click.Choice(["minimal", "low", "medium", "high"]),
-    help="Constrains effort on reasoning for reasoning models (defaults to `medium`). Open AI o-series and gpt-5 models only.",
+    type=click.Choice(["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
+    help="Constrains effort on reasoning. Defaults vary by provider and model and not all models support all values (please consult provider documentation for details).",
     envvar="SCOUT_SCAN_REASONING_EFFORT",
 )
 
@@ -444,6 +451,7 @@ SCAN_OPTIONS: list[Callable[..., Any]] = [
     temperature_option,
     top_p_option,
     top_k_option,
+    seed_option,
     reasoning_effort_option,
     reasoning_tokens_option,
     reasoning_summary_option,
@@ -502,7 +510,11 @@ def scan_command(
     temperature: float | None,
     top_p: float | None,
     top_k: int | None,
-    reasoning_effort: Literal["minimal", "low", "medium", "high"] | None,
+    seed: int | None,
+    reasoning_effort: Literal[
+        "none", "minimal", "low", "medium", "high", "xhigh", "max"
+    ]
+    | None,
     reasoning_tokens: int | None,
     reasoning_summary: Literal["concise", "detailed", "auto"] | None,
     reasoning_history: Literal["none", "all", "last", "auto"] | None,
@@ -669,6 +681,7 @@ def scan_command(
         ),
         top_p=resolve_scan_option(ctx, "top_p", top_p, scanjob_model_config.top_p),
         top_k=resolve_scan_option(ctx, "top_k", top_k, scanjob_model_config.top_k),
+        seed=resolve_scan_option(ctx, "seed", seed, scanjob_model_config.seed),
         reasoning_effort=resolve_scan_option(
             ctx,
             "reasoning_effort",

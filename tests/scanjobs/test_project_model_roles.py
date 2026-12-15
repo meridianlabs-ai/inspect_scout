@@ -5,7 +5,11 @@ from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+from inspect_ai.model import get_model
+from inspect_scout import Result, Scanner, Transcript, scan, scanner, transcripts_from
 from inspect_scout._cli.main import scout
+from inspect_scout._project import ProjectConfig
+from inspect_scout._scanjob import ScanJob, merge_project_into_scanjob
 from inspect_scout._scanresults import scan_results_df
 
 LOGS_DIR = Path(__file__).resolve().parent.parent / "recorder" / "logs"
@@ -24,6 +28,32 @@ def role_model() -> Scanner[Transcript]:
 """
 
 PROJECT_ROLE = "model_roles:\n  grader: mockllm/project\n"
+UNAVAILABLE_ROLE = "model_roles:\n  grader: uninstalled/grader\n"
+
+
+@scanner(messages="all")
+def role_model() -> Scanner[Transcript]:
+    async def scan(transcript: Transcript) -> Result:
+        return Result(value=str(get_model(role="grader")))
+
+    return scan
+
+
+@pytest.fixture
+def project_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("")
+    for name in list(os.environ):
+        if name.startswith("SCOUT_"):
+            monkeypatch.delenv(name)
+    (tmp_path / "scanner.py").write_text(ROLE_SCANNER)
+    return tmp_path
+
+
+def _role_values(scans: Path) -> list[str]:
+    (scan_dir,) = scans.iterdir()
+    values = scan_results_df(str(scan_dir)).scanners["role_model"]["value"]
+    return list(values)
 
 
 @pytest.mark.parametrize(
@@ -38,14 +68,14 @@ PROJECT_ROLE = "model_roles:\n  grader: mockllm/project\n"
             id="project-model-config",
         ),
         pytest.param(
-            PROJECT_ROLE,
+            UNAVAILABLE_ROLE,
             "model_roles:\n  grader: mockllm/job\n",
             [],
             "mockllm/job",
             id="job-wins",
         ),
         pytest.param(
-            PROJECT_ROLE,
+            UNAVAILABLE_ROLE,
             "",
             ["--model-role", "grader=mockllm/cli"],
             "mockllm/cli",
@@ -53,22 +83,11 @@ PROJECT_ROLE = "model_roles:\n  grader: mockllm/project\n"
         ),
     ],
 )
-def test_project_model_roles(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    project: str,
-    job: str,
-    args: list[str],
-    expected: str,
+def test_cli_project_model_roles(
+    project_dir: Path, project: str, job: str, args: list[str], expected: str
 ) -> None:
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / ".env").write_text("")
-    for name in list(os.environ):
-        if name.startswith("SCOUT_"):
-            monkeypatch.delenv(name)
-    (tmp_path / "scout.yaml").write_text("model: mockllm/default\n" + project)
-    (tmp_path / "scanner.py").write_text(ROLE_SCANNER)
-    (tmp_path / "job.yaml").write_text(
+    (project_dir / "scout.yaml").write_text("model: mockllm/default\n" + project)
+    (project_dir / "job.yaml").write_text(
         "scanners:\n  - name: role_model\n    file: scanner.py\n" + job
     )
 
@@ -80,7 +99,7 @@ def test_project_model_roles(
             "-T",
             str(LOGS_DIR),
             "--scans",
-            str(tmp_path / "scans"),
+            str(project_dir / "scans"),
             "--limit",
             "1",
             "--max-processes",
@@ -93,6 +112,29 @@ def test_project_model_roles(
     )
 
     assert result.exit_code == 0, result.output
-    (scan_dir,) = (tmp_path / "scans").iterdir()
-    values = scan_results_df(str(scan_dir)).scanners["role_model"]["value"].tolist()
-    assert values == [expected]
+    assert _role_values(project_dir / "scans") == [expected]
+
+
+def test_python_role_override_skips_project_role(project_dir: Path) -> None:
+    (project_dir / "scout.yaml").write_text(
+        "model: mockllm/default\n" + UNAVAILABLE_ROLE
+    )
+
+    scan(
+        [role_model()],
+        transcripts=transcripts_from(LOGS_DIR),
+        scans=str(project_dir / "scans"),
+        model_roles={"grader": "mockllm/override"},
+        limit=1,
+        max_processes=1,
+        display="none",
+    )
+
+    assert _role_values(project_dir / "scans") == ["mockllm/override"]
+
+
+def test_merge_loads_no_role_provider() -> None:
+    merge_project_into_scanjob(
+        ProjectConfig(model_roles={"grader": "uninstalled/grader"}),
+        ScanJob(scanners=[role_model()]),
+    )

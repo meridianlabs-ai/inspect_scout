@@ -8,7 +8,7 @@ from inspect_ai.model import ChatMessageUser
 from inspect_scout._query import Query
 from inspect_scout._query.order_by import OrderBy
 from inspect_scout._transcript.database.parquet import ParquetTranscriptsDB
-from inspect_scout._transcript.types import Transcript
+from inspect_scout._transcript.types import Transcript, TranscriptContent
 
 
 def _minimal_transcript_table(transcript_id: str) -> pa.Table:
@@ -98,5 +98,38 @@ async def test_metacharacter_database_path_and_index_round_trip(
             )
             == 1
         )
+    finally:
+        await read_db.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_read_only_relative_location_reads_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    db = ParquetTranscriptsDB("transcripts")
+    await db.connect()
+    await db.insert(
+        [
+            Transcript(
+                transcript_id="relative",
+                source_type="test",
+                source_id="source",
+                source_uri="test://source",
+                messages=[ChatMessageUser(content="hello")],
+                events=[],
+            )
+        ]
+    )
+    await db.disconnect()
+
+    read_db = ParquetTranscriptsDB("./transcripts", read_only=True)
+    await read_db.connect()
+    try:
+        [info] = [item async for item in read_db.select()]
+        transcript = await read_db.read(
+            info, TranscriptContent(messages="all"), max_bytes=1_000_000
+        )
+        assert transcript.messages[0].text == "hello"
     finally:
         await read_db.disconnect()

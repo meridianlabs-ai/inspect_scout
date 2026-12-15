@@ -253,7 +253,7 @@ class ScanResultsDB(Status):
                 # Read the data from the in-memory connection into a DataFrame
                 df = self.conn.execute(
                     f"SELECT * FROM {quote_identifier(table_name)}"
-                ).fetchdf()
+                ).arrow()
 
                 registered_name = generated_identifier("export")
                 file_conn.register(registered_name, df)

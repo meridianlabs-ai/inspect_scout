@@ -131,6 +131,12 @@ async def test_resolves_the_same_messages_and_events_as_copy_mode(
         assert data["messages"] and data["calls"]
 
 
+def test_concurrency_below_one_is_refused() -> None:
+    # A limiter with no slots would leave every reference request waiting.
+    with pytest.raises(ValueError, match="concurrency"):
+        InputReferenceResolver(source_uri_locator, concurrency=0)
+
+
 @pytest.mark.asyncio
 async def test_pooled_inputs_are_not_expanded(tmp_path: Path) -> None:
     # One model event whose input is 2,000 ranges, each over a pool of 2,000

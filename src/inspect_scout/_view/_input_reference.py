@@ -88,6 +88,8 @@ class InputReferenceResolver:
         max_bytes: int | None = None,
         concurrency: int = 2,
     ) -> None:
+        if concurrency < 1:
+            raise ValueError("concurrency must be at least 1")
         self._locator = locator
         self._max_bytes = max_bytes
         self._limiter = anyio.CapacityLimiter(concurrency)

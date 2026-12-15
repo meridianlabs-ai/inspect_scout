@@ -351,14 +351,21 @@ def test_reference_mode_records_custom_loader_output_inline() -> None:
         assert len(json.loads(input_cell)["messages"]) == 1
 
 
+@pytest.mark.parametrize(
+    ("loader_filters", "sibling", "stored"),
+    [
+        # Another scanner adds events to the read, which returns the log's
+        # stored timeline with them.
+        pytest.param({"messages": "all"}, True, True, id="unrequested-timeline"),
+        # A timeline filter loads every event, and a stored timeline whole.
+        pytest.param({"timeline": ["model"]}, False, True, id="stored-timeline"),
+        pytest.param({"timeline": ["model"]}, False, False, id="built-timeline"),
+    ],
+)
 def test_loader_error_row_refers_to_the_transcript_the_loader_was_given(
-    tmp_path: Path,
+    tmp_path: Path, loader_filters: dict[str, Any], sibling: bool, stored: bool
 ) -> None:
-    """A loader is given the scan's shared read, so its error row resolves to it.
-
-    Here another scanner adds events to the read; the loader declared none.
-    The read returns the log's stored timeline with them, which nobody asked for.
-    """
+    """A loader is given the scan's shared read, which can hold more than its filters name."""
     from inspect_scout import resolve_input_reference
 
     examples = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
@@ -366,14 +373,15 @@ def test_loader_error_row_refers_to_the_transcript_the_loader_was_given(
     log = read_eval_log(str(source))
     assert log.samples
     log.samples = log.samples[:1]
-    log.samples[0].timelines = [timeline_build(log.samples[0].events)]
+    if stored:
+        log.samples[0].timelines = [timeline_build(log.samples[0].events)]
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
     write_eval_log(log, str(logs_dir / source.name))
 
     given: list[Transcript] = []
 
-    @loader(name="raising_loader", messages="all")
+    @loader(name="raising_loader", **loader_filters)
     def raising_loader() -> Loader[Transcript]:
         async def load(transcript: Transcript) -> AsyncIterator[Transcript]:
             given.append(transcript)
@@ -397,7 +405,7 @@ def test_loader_error_row_refers_to_the_transcript_the_loader_was_given(
         return scan_fn
 
     status = scan(
-        scanners=[raises(), events()],
+        scanners=[raises(), events()] if sibling else [raises()],
         transcripts=transcripts_from(logs_dir),
         scans=str(tmp_path / "scans"),
         max_processes=1,

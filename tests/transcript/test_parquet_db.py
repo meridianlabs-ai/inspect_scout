@@ -1115,8 +1115,12 @@ async def test_indexed_database_isolation(test_location: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_file_uri_discovery(test_location: Path) -> None:
-    """Test that parquet files are discovered when location is a file: URI."""
+@pytest.mark.parametrize("form", ["file:///", "file:/", "~/"])
+async def test_file_uri_discovery(
+    test_location: Path, monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    """Parquet files are discovered and read when the location is a URI or ~ path."""
+    monkeypatch.setenv("HOME", str(test_location.parent))
     # Create and populate database using regular path
     db = ParquetTranscriptsDB(str(test_location))
     await db.connect()
@@ -1126,9 +1130,12 @@ async def test_file_uri_discovery(test_location: Path) -> None:
     await db.insert(transcripts)
     await db.disconnect()
 
-    # Now create a new database using file: URI
-    file_uri = test_location.as_uri()  # Converts to file:///path/to/dir
-    db_uri = ParquetTranscriptsDB(file_uri, read_only=True)
+    location = {
+        "file:///": test_location.as_uri(),
+        "file:/": f"file:{test_location}",
+        "~/": f"~/{test_location.name}",
+    }[form]
+    db_uri = ParquetTranscriptsDB(location, read_only=True)
     await db_uri.connect()
 
     try:
@@ -1141,6 +1148,9 @@ async def test_file_uri_discovery(test_location: Path) -> None:
             TranscriptContent(messages="all", events="all"),
         )
         assert transcript.messages
+        content = await db_uri.read_messages_events(info)
+        async with content.data as data:
+            assert b"".join([chunk async for chunk in data])
     finally:
         await db_uri.disconnect()
 

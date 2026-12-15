@@ -103,11 +103,14 @@ async def test_metacharacter_database_path_and_index_round_trip(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read_location", ["./real/transcripts", "link/../transcripts"])
 async def test_read_only_relative_location_reads_content(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_location: str
 ) -> None:
+    (tmp_path / "real" / "sub").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "real" / "sub")
     monkeypatch.chdir(tmp_path)
-    db = ParquetTranscriptsDB("transcripts")
+    db = ParquetTranscriptsDB("real/transcripts")
     await db.connect()
     await db.insert(
         [
@@ -123,7 +126,7 @@ async def test_read_only_relative_location_reads_content(
     )
     await db.disconnect()
 
-    read_db = ParquetTranscriptsDB("./transcripts", read_only=True)
+    read_db = ParquetTranscriptsDB(read_location, read_only=True)
     await read_db.connect()
     try:
         [info] = [item async for item in read_db.select()]

@@ -21,6 +21,7 @@ from ..types import (
 )
 from ..util import filter_transcript, merge_metadata
 from .hydrate import hydrate_nested_tool_events
+from .pool import prune_pools
 from .reducer import (
     ATTACHMENT_PREFIX,
     ATTACHMENT_PREFIX_LEN,
@@ -147,6 +148,7 @@ async def load_filtered_transcript(
     metadata: bool = True,
     on_identity: Callable[[SampleIdentity], None] | None = None,
     on_attachments: Callable[[dict[str, str]], None] | None = None,
+    on_pools: Callable[[EventsData], None] | None = None,
     on_early_exit: Callable[[], None] | None = None,
 ) -> Transcript:
     """Transform and filter JSON sample data into a Transcript.
@@ -172,6 +174,14 @@ async def load_filtered_transcript(
             references name, or the sample's whole table where it is kept
             (a log with message or call pools, for example, and the json5
             fallback).
+        on_pools: When given, model inputs and calls that the sample stores
+            as ranges of its message and call pools (``input_refs``,
+            ``call_refs``) stay ranges, and the pools are passed here instead
+            of being expanded into each event: expanded, they grow with the
+            square of the sample. The pools hold only the entries the loaded
+            events reference (see ``prune_pools``), and are not passed when
+            that is none. The json5 fallback filters events afterwards, so
+            there every event of the sample counts as loaded.
         on_early_exit: Test-only callback invoked immediately before the
             early-exit break
 
@@ -198,8 +208,8 @@ async def load_filtered_transcript(
             )
         if on_attachments is not None:
             on_attachments(attachment_refs)
-            return _resolve_attachments(transcript, {})
-        return _resolve_attachments(transcript, attachment_refs)
+            return _resolve_attachments(transcript, {}, on_pools)
+        return _resolve_attachments(transcript, attachment_refs, on_pools)
     except ijson.JSONError:
         return await _load_with_json5_fallback(
             sample_bytes,
@@ -209,6 +219,7 @@ async def load_filtered_transcript(
             metadata=metadata,
             on_identity=on_identity,
             on_attachments=on_attachments,
+            on_pools=on_pools,
         )
 
 
@@ -221,6 +232,7 @@ async def _load_with_json5_fallback(
     metadata: bool = True,
     on_identity: Callable[[SampleIdentity], None] | None = None,
     on_attachments: Callable[[dict[str, str]], None] | None = None,
+    on_pools: Callable[[EventsData], None] | None = None,
 ) -> Transcript:
     """Fallback parser using json5 for JSON5 features (NaN, Inf, etc.)."""
     if hasattr(sample_bytes, "__aiter__"):
@@ -275,6 +287,7 @@ async def _load_with_json5_fallback(
                 call_pool=call_pool,
             ),
             attachments,
+            on_pools,
         ),
         TranscriptContent(messages, events, timeline="all" if keep_timelines else None),
     )
@@ -588,7 +601,9 @@ async def _parse_and_filter(
 
 
 def _resolve_attachments(
-    transcript: RawTranscript, attachments: dict[str, str]
+    transcript: RawTranscript,
+    attachments: dict[str, str],
+    on_pools: Callable[[EventsData], None] | None = None,
 ) -> Transcript:
     """
     Phase 2: Replace attachment references with actual values.
@@ -596,6 +611,8 @@ def _resolve_attachments(
     Args:
         transcript: Transcript with attachment references
         attachments: Dict mapping attachment IDs to their values
+        on_pools: Passed the message and call pools in place of expanding
+            the events' refs into them (see `load_filtered_transcript`)
 
     Returns:
         Transcript with resolved attachment references
@@ -665,24 +682,31 @@ def _resolve_attachments(
     # raw dicts first would validate (and attachment-walk) one copy per ref,
     # which is quadratic in conversation length. Pools are skipped when no
     # retained event references them (e.g. an events filter without "model").
+    # With `on_pools` the refs stay in the events: the pools, pruned to what
+    # they select and validated the same way, go to the caller.
     if (transcript.message_pool or transcript.call_pool) and any(
         event_has_pool_refs(event) for event in transcript.events
     ):
-        validated.events = expand_events(
-            validated.events,
-            EventsData(
-                messages=validate_chat_messages(
-                    [
-                        _resolve_dict_attachments(message, resolve_string)
-                        for message in transcript.message_pool
-                    ]
-                ),
-                calls=[
-                    _resolve_dict_attachments(call, resolve_string)
-                    for call in transcript.call_pool
-                ],
+        message_pool, call_pool = transcript.message_pool, transcript.call_pool
+        if on_pools is not None:
+            pruned = prune_pools(validated.events, message_pool, call_pool)
+            validated.events = pruned.events
+            message_pool, call_pool = pruned.message_pool, pruned.call_pool
+        pools = EventsData(
+            messages=validate_chat_messages(
+                [
+                    _resolve_dict_attachments(message, resolve_string)
+                    for message in message_pool
+                ]
             ),
+            calls=[
+                _resolve_dict_attachments(call, resolve_string) for call in call_pool
+            ],
         )
+        if on_pools is None:
+            validated.events = expand_events(validated.events, pools)
+        elif pools["messages"] or pools["calls"]:
+            on_pools(pools)
 
     # Resolve timelines with event UUID context (events must be validated first)
     if transcript.timelines:

@@ -28,6 +28,7 @@ def main() -> None:
     from inspect_ai.log import EventsData
     from inspect_scout._llm_scanner.params import LlmScannerParams
     from inspect_scout._scanner.types import ScannerInput, ScannerInputNames
+    from inspect_scout._transcript.reference import InputReferenceReason
     from inspect_scout._transcript.types import Transcript
     from inspect_scout._validation.types import ValidationCase
     from inspect_scout._view._api_v2 import v2_api_app
@@ -45,12 +46,19 @@ def main() -> None:
     class RawEncoding(RootModel[_RawEncoding]):
         pass
 
+    class InputReferenceError(BaseModel):
+        """Why a reference row's input is not shown."""
+
+        reason: InputReferenceReason
+        message: str
+
     class ScannerInputResponse(BaseModel):
         """Schema-only type for scanner input column values."""
 
         input_type: ScannerInputNames
         input: ScannerInput | None = None
         input_data: EventsData | None = None
+        input_error: InputReferenceError | None = None
 
     # Create the real app, then add stub endpoints for scout-specific types.
     app = v2_api_app()

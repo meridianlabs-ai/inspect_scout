@@ -160,7 +160,17 @@ async def read_referenced_transcript(
     except InputReferenceUnavailable:
         raise
     except FileNotFoundError as ex:
-        raise _not_found() from ex
+        # fsspec reports every failed first lookup of an HTTP(S) location as a
+        # missing file, with the response or connection error as its cause.
+        cause = ex.__cause__
+        if (
+            not location.startswith(("http://", "https://"))
+            or cause is None
+            or getattr(cause, "status", None) in (404, 410)
+        ):
+            raise _not_found() from ex
+        logger.exception("Unable to read referenced transcript %s", ref.transcript_id)
+        raise _unreadable() from ex
     except ObjectChangedError as ex:
         logger.warning("Log %s changed while it was being read", location)
         raise InputReferenceUnavailable(
@@ -168,9 +178,7 @@ async def read_referenced_transcript(
         ) from ex
     except Exception as ex:
         logger.exception("Unable to read referenced transcript %s", ref.transcript_id)
-        raise InputReferenceUnavailable(
-            "unavailable", "The referenced transcript could not be read."
-        ) from ex
+        raise _unreadable() from ex
 
 
 def input_too_large(max_bytes: int) -> InputReferenceUnavailable:
@@ -393,4 +401,10 @@ def _lookup_too_large(what: str) -> InputReferenceUnavailable:
 def _not_found() -> InputReferenceUnavailable:
     return InputReferenceUnavailable(
         "not_found", "The referenced transcript was not found in its source."
+    )
+
+
+def _unreadable() -> InputReferenceUnavailable:
+    return InputReferenceUnavailable(
+        "unavailable", "The referenced transcript could not be read."
     )

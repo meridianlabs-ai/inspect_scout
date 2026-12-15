@@ -225,14 +225,18 @@ async def test_reads_off_the_server_loop(monkeypatch: pytest.MonkeyPatch) -> Non
 
 @pytest.fixture
 def redirecting_url() -> Iterator[tuple[str, list[str]]]:
-    """A loopback URL that redirects to `/target.eval`, and the paths requested."""
+    """A loopback URL that redirects to `/target.eval`, and the paths requested.
+
+    Its sibling `/forbidden.eval` answers 403, and every other path 404.
+    """
     requested: list[str] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             requested.append(self.path)
             redirect = self.path == "/source.eval"
-            self.send_response(302 if redirect else 404)
+            status = 403 if self.path == "/forbidden.eval" else 404
+            self.send_response(302 if redirect else status)
             if redirect:
                 self.send_header("Location", "/target.eval")
             self.send_header("Content-Length", "0")
@@ -266,9 +270,7 @@ async def test_hosts_redirect_policy_applies_to_the_read(
             await InputReferenceResolver(source_uri_locator).resolve(_request(), row)
 
     assert set(requested) == {"/source.eval"}
-    # fsspec reports a failed HTTP lookup, here the refused redirect, as a
-    # missing file.
-    assert ex.value.reason == "not_found"
+    assert ex.value.reason == "unavailable"
 
 
 @pytest.mark.asyncio
@@ -283,6 +285,20 @@ async def test_redirect_is_followed_without_the_hosts_policy(
 
     assert ex.value.reason == "not_found"
     assert "/target.eval" in requested
+
+
+@pytest.mark.asyncio
+async def test_http_failure_other_than_a_missing_file_is_unavailable(
+    redirecting_url: tuple[str, list[str]],
+) -> None:
+    url, _ = redirecting_url
+    row = ROW | {"transcript_source_uri": url.replace("source", "forbidden")}
+
+    with pytest.raises(InputReferenceUnavailable) as ex:
+        await InputReferenceResolver(source_uri_locator).resolve(_request(), row)
+
+    # fsspec reports the 403 as a missing file, as it does a 404.
+    assert ex.value.reason == "unavailable"
 
 
 @pytest.mark.asyncio

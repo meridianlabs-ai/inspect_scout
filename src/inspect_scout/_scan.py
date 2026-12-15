@@ -54,7 +54,7 @@ from typing_extensions import Unpack
 
 from inspect_scout._concurrency._mp_common import set_log_level
 from inspect_scout._project import read_project
-from inspect_scout._scanjob import merge_project_into_scanjob
+from inspect_scout._scanjob import merge_project_into_scanjob, project_model_roles
 from inspect_scout._scanner.metrics import metrics_accumulators
 from inspect_scout._transcript.local_files_cache import (
     cleanup_task_files_cache,
@@ -372,7 +372,7 @@ async def scan_async(
         model_config=scanjob._generate_config,
         model_base_url=model_base_url or scanjob._model_base_url,
         model_args=model_args or scanjob._model_args,
-        model_roles=model_roles or scanjob._model_roles,
+        model_roles=model_roles or scanjob._model_roles or project_model_roles(scanjob),
     )
     # only set the scanjob model if we have one
     if str(resolved_model) != "none/none":

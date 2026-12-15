@@ -121,6 +121,7 @@ class ScanJob:
         self._model_args = model_args
         self._generate_config = generate_config
         self._model_roles = resolve_model_roles(model_roles)
+        self._project_model_roles: dict[str, ModelConfig | str] | None = None
         self._max_transcripts = max_transcripts
         self._max_processes = max_processes
         self._limit = limit
@@ -584,15 +585,24 @@ def _merge_model(proj: "ProjectConfig", scanjob: ScanJob) -> None:
 
 
 def _merge_model_roles(proj: "ProjectConfig", scanjob: ScanJob) -> None:
-    if scanjob._model_roles is None and proj.model_roles is not None:
-        scanjob._model_roles = resolve_model_roles(
-            {
-                role: model_config_to_model(model)
-                if isinstance(model, ModelConfig)
-                else model
-                for role, model in proj.model_roles.items()
-            }
-        )
+    # kept unresolved so a caller's role override never loads project providers
+    if scanjob._model_roles is None:
+        scanjob._project_model_roles = proj.model_roles
+
+
+def project_model_roles(scanjob: ScanJob) -> ModelRoles | None:
+    """Realize the project model roles merged into a scan job, if any."""
+    roles = scanjob._project_model_roles
+    return (
+        {
+            role: model_config_to_model(model)
+            if isinstance(model, ModelConfig)
+            else model
+            for role, model in roles.items()
+        }
+        if roles is not None
+        else None
+    )
 
 
 def _apply_simple_fallbacks(proj: "ProjectConfig", scanjob: ScanJob) -> None:

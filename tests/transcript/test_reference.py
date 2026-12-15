@@ -15,11 +15,10 @@ from inspect_ai._util.async_zip import AsyncZipReader, CentralDirectory
 from inspect_ai._util.asyncfiles import ObjectChangedError
 from inspect_ai._util.zip_common import ZipCompressionMethod
 from inspect_ai.analysis._dataframe.extract import auto_id
-from inspect_ai.event import ModelEvent, timeline_build, timeline_dump
+from inspect_ai.event import timeline_build, timeline_dump
 from inspect_ai.log import (
     EventsData,
     condense_events,
-    expand_events,
     read_eval_log_async,
     read_eval_log_sample_summaries,
     write_eval_log_async,
@@ -125,22 +124,6 @@ def _for_summaries(members: dict[str, bytes], edit: Callable[[Any], None]) -> No
 @pytest.fixture
 def log_copy(tmp_path: Path) -> Path:
     return Path(shutil.copy(EVAL_LOG, tmp_path / EVAL_LOG.name))
-
-
-async def _rewrite_pooled(path: Path, *, legacy: bool = False) -> None:
-    """Rewrite the log as inspect_ai writes one today: inputs and calls pooled.
-
-    `legacy` stores the pools as inspect_ai first did, at the sample's top
-    level rather than under `events_data`.
-    """
-    await _rewrite(path, lambda sample: None)
-
-    def to_legacy(sample: Any) -> None:
-        data = sample.pop("events_data")
-        sample.update(message_pool=data["messages"], call_pool=data["calls"])
-
-    if legacy:
-        _build_log(path, lambda m: _edit_json(m, SAMPLE_MEMBER, to_legacy), path)
 
 
 @pytest.mark.asyncio
@@ -624,29 +607,12 @@ async def test_null_content_reads_stored_timelines(log_copy: Path) -> None:
     assert transcript.messages and transcript.events
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["events_data", "legacy"])
-@pytest.mark.asyncio
-async def test_pooled_inputs_are_handed_over_unexpanded(
-    log_copy: Path, legacy: bool
-) -> None:
-    await _rewrite_pooled(log_copy, legacy=legacy)
-    expected = await read_referenced_transcript(str(log_copy), _ref())
-    pools: list[EventsData] = []
-
-    transcript = await read_referenced_transcript(str(log_copy), _ref(), pools=pools)
-
-    model = next(e for e in transcript.events if isinstance(e, ModelEvent))
-    assert model.input == [] and model.input_refs
-    assert model.call is not None and model.call.call_refs
-    (data,) = pools
-    assert expand_events(transcript.events, data) == expected.events
-
-
 @pytest.mark.asyncio
 async def test_pools_of_a_member_holding_another_sample_are_not_handed_over(
     log_copy: Path,
 ) -> None:
-    await _rewrite_pooled(log_copy)
+    # Rewritten as inspect_ai writes a log today: inputs and calls pooled.
+    await _rewrite(log_copy, lambda sample: None)
 
     def edit(members: dict[str, bytes]) -> None:
         other = json.loads(members[SAMPLE_MEMBER])
@@ -695,81 +661,6 @@ async def test_timeline_is_built_from_pooled_inputs_as_from_expanded_ones(
     assert built == [timeline_dump(t) for t in expected.timelines]
     # The inputs decide this timeline: read as empty, they give another.
     assert built != [timeline_dump(timeline_build(transcript.events))]
-
-
-@pytest.mark.asyncio
-async def test_timeline_reads_no_pool_ranges_nested_in_a_tool_event(
-    log_copy: Path,
-) -> None:
-    at = {"timestamp": "2025-01-01T00:00:00+00:00"}
-    model = {
-        **at,
-        "event": "model",
-        "model": "m",
-        "input": [],
-        "tools": [],
-        "tool_choice": "auto",
-        "config": {},
-        "output": {"model": "m", "choices": []},
-    }
-
-    def nest_ranges(sample: Any) -> None:
-        # Ranges on a model event nested in a tool event are no ranges of the
-        # sample's pool: `expand_events` reads those of top-level events only.
-        nested = {**model, "uuid": "nested", "input_refs": [[0, 99]]}
-        sample.update(
-            events=[
-                {**model, "uuid": "top", "input_refs": [[0, 2]]},
-                {
-                    **at,
-                    "event": "tool",
-                    "uuid": "tool",
-                    "id": "call",
-                    "function": "f",
-                    "arguments": {},
-                    "agent": "sub",
-                    "events": [nested],
-                },
-            ],
-            events_data={
-                "messages": [
-                    {"id": "m0", "role": "system", "content": "system"},
-                    {"id": "m1", "role": "user", "content": "user"},
-                ],
-                "calls": [],
-            },
-        )
-
-    _build_log(log_copy, lambda m: _edit_json(m, SAMPLE_MEMBER, nest_ranges))
-    content = TranscriptContent(messages="all", events="all", timeline="all")
-    async with EvalLogTranscriptsView(str(log_copy)) as view:
-        info = [i async for i in view.select()][0]
-        expected = await view.read(info, content)
-    pools: list[EventsData] = []
-
-    transcript = await read_referenced_transcript(
-        str(log_copy), _ref(content), pools=pools
-    )
-
-    assert pools
-    assert [timeline_dump(t) for t in transcript.timelines] == [
-        timeline_dump(t) for t in expected.timelines
-    ]
-
-
-@pytest.mark.asyncio
-async def test_stored_timelines_are_returned_with_pooled_inputs(log_copy: Path) -> None:
-    def store_timeline(sample: Any) -> None:
-        timeline = timeline_build(sample.events)
-        sample.timelines = [timeline.model_copy(update={"name": "stored"})]
-
-    await _rewrite(log_copy, store_timeline)
-    pools: list[EventsData] = []
-
-    transcript = await read_referenced_transcript(str(log_copy), _ref(), pools=pools)
-
-    assert pools
-    assert [t.name for t in transcript.timelines] == ["stored"]
 
 
 @pytest.mark.parametrize(

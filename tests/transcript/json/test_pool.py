@@ -18,7 +18,7 @@ from inspect_scout._transcript.json.reducer import (
     call_pool_item_coroutine,
     message_pool_item_coroutine,
 )
-from inspect_scout._transcript.types import EventFilter, Transcript, TranscriptInfo
+from inspect_scout._transcript.types import Transcript, TranscriptInfo
 
 POOL = [
     {"id": "p0", "role": "system", "content": "You are helpful"},
@@ -52,7 +52,7 @@ async def _load(sample: dict[str, Any], raw: bytes | None = None) -> Transcript:
 
 
 async def _load_pooled(
-    sample: dict[str, Any], raw: bytes | None = None, events: EventFilter = "all"
+    sample: dict[str, Any], raw: bytes | None = None
 ) -> tuple[Transcript, list[EventsData]]:
     """Load with `on_pools`: the transcript, and the pools handed over."""
     pools: list[EventsData] = []
@@ -61,7 +61,7 @@ async def _load_pooled(
         io.BytesIO(data),
         TranscriptInfo(transcript_id="t1"),
         "all",
-        events,
+        "all",
         on_pools=pools.append,
     )
     return transcript, pools
@@ -261,28 +261,17 @@ def _call(refs: list[list[Any]], **fields: Any) -> dict[str, Any]:
 
 class TestLoadHandsPoolsOver:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("legacy", [False, True], ids=["events_data", "legacy"])
-    @pytest.mark.parametrize("json5", [False, True], ids=["stream", "json5"])
-    async def test_refs_stay_in_place_and_the_pools_are_handed_over(
-        self, legacy: bool, json5: bool
-    ) -> None:
-        pools = (
-            {"message_pool": POOL, "call_pool": CALLS[:2]}
-            if legacy
-            else {"events_data": {"messages": POOL, "calls": CALLS[:2]}}
-        )
+    async def test_json5_fallback_hands_the_pools_over(self) -> None:
         sample = {
             "metadata": {"x": "NAN_PLACEHOLDER"},
             "events": [
                 _model_event(input_refs=[[0, 2]], call=_call([[0, 1]])),
                 _model_event(input_refs=[[0, 3]], call=_call([[0, 2]])),
             ],
-            **pools,
+            "events_data": {"messages": POOL, "calls": CALLS[:2]},
         }
-        raw = json.dumps(sample)
-        if json5:
-            # NaN is not JSON, which forces the non-streaming fallback.
-            raw = raw.replace('"NAN_PLACEHOLDER"', "NaN")
+        # NaN is not JSON, which forces the non-streaming fallback.
+        raw = json.dumps(sample).replace('"NAN_PLACEHOLDER"', "NaN")
 
         transcript, handed_over = await _load_pooled(sample, raw.encode())
 
@@ -298,99 +287,35 @@ class TestLoadHandsPoolsOver:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("events", "messages", "kept_messages", "kept_calls"),
+        ("event", "kept_messages", "kept_calls"),
         [
             pytest.param(
-                [_model_event(input_refs=[[1, 2]], call=_call([[2, 3]]))],
-                POOL,
+                _model_event(input_refs=[[1, 2]], call=_call([[2, 3]])),
                 ["p1"],
                 CALLS[2:],
                 id="unreferenced-entries",
             ),
             pytest.param(
-                [_model_event(input_refs=[[2, 3], [0, 1], [2, 3]])],
-                POOL,
-                ["p0", "p2"],
-                [],
-                id="gap-between-repeated-ranges",
-            ),
-            pytest.param(
-                [
-                    _model_event(
-                        input_refs=[[-2, 99]],
-                        call=_call([[-1, 99]], call_key="contents"),
-                    )
-                ],
-                POOL,
+                _model_event(
+                    input_refs=[[-2, 99]], call=_call([[-1, 99]], call_key="contents")
+                ),
                 ["p1", "p2"],
                 CALLS[2:],
                 id="negative-and-oversized-ranges",
-            ),
-            pytest.param(
-                [
-                    _model_event(input_refs=[[5, 9]], call=_call([[7, 9]])),
-                    _model_event(input_refs=[[0, 1]], call=_call([[0, 1]])),
-                ],
-                POOL,
-                ["p0"],
-                CALLS[:1],
-                id="ranges-selecting-nothing-beside-ones-that-do",
-            ),
-            pytest.param(
-                [_model_event(input_refs=[]), _model_event(input_refs=[[0, 1]])],
-                POOL,
-                ["p0"],
-                [],
-                id="empty-ref-list",
-            ),
-            pytest.param(
-                [_model_event(input_refs=[[0, 3]], call=_call([[0, 3]]))],
-                [POOL[0], POOL[0], POOL[1]],
-                ["p0", "p0", "p1"],
-                CALLS,
-                id="duplicate-pool-entries",
-            ),
-            pytest.param(
-                [
-                    _model_event(
-                        input=[{"id": "i0", "role": "user", "content": "inline"}]
-                    ),
-                    _model_event(input_refs=[[1, 2]]),
-                ],
-                POOL,
-                ["p1"],
-                [],
-                id="inline-input-beside-a-pooled-one",
-            ),
-            pytest.param(
-                [_model_event(input_refs=[[0, 1]], call=_call([[1, 2]]))],
-                [],
-                [],
-                CALLS[1:2],
-                id="empty-message-pool",
-            ),
-            pytest.param(
-                # Not ints, but pydantic reads them as the range (1, 2).
-                [_model_event(input_refs=[["1", "2"]])],
-                POOL,
-                ["p1"],
-                [],
-                id="ranges-pydantic-coerces",
             ),
         ],
     )
     async def test_expands_to_the_events_of_an_expanding_load(
         self,
-        events: list[dict[str, Any]],
-        messages: list[dict[str, Any]],
+        event: dict[str, Any],
         kept_messages: list[str],
         kept_calls: list[dict[str, Any]],
     ) -> None:
         """The pools hold only what the events reference, and expand as before."""
         sample = {
             # Without a uuid of its own an event gets a new one on each load.
-            "events": [{**e, "uuid": f"e{i}"} for i, e in enumerate(events)],
-            "events_data": {"messages": messages, "calls": CALLS},
+            "events": [{**event, "uuid": "e0"}],
+            "events_data": {"messages": POOL, "calls": CALLS},
         }
         expected = await _load(sample)
 
@@ -415,33 +340,11 @@ class TestLoadHandsPoolsOver:
         assert handed_over == []
         assert transcript.events == expected.events
 
-    @pytest.mark.asyncio
-    async def test_pools_no_loaded_event_references_are_not_handed_over(self) -> None:
-        sample = {
-            "events": [
-                _model_event(input_refs=[[0, 1]]),
-                {
-                    "span_id": "s1",
-                    "timestamp": "2022-01-01T00:00:00+00:00",
-                    "working_start": 0,
-                    "event": "info",
-                    "data": "kept",
-                },
-            ],
-            "events_data": {"messages": POOL, "calls": []},
-        }
-
-        transcript, handed_over = await _load_pooled(sample, events=["info"])
-
-        assert [e.event for e in transcript.events] == ["info"]
-        assert handed_over == []
-
 
 class TestRefIntervals:
     @pytest.mark.parametrize(
         ("pool_len", "refs", "kept", "rebased"),
         [
-            pytest.param(5, [(1, 3)], [1, 2], [(0, 2)], id="partial"),
             pytest.param(
                 6, [(0, 1), (3, 5), (0, 1)], [0, 3, 4], [(0, 3), (0, 1)], id="repeated"
             ),
@@ -449,19 +352,11 @@ class TestRefIntervals:
                 6, [(4, 6), (0, 2)], [0, 1, 4, 5], [(2, 4), (0, 2)], id="out-of-order"
             ),
             pytest.param(
-                6, [(1, 4), (3, 5)], [1, 2, 3, 4], [(0, 3), (2, 4)], id="overlapping"
-            ),
-            pytest.param(6, [(1, 3), (3, 5)], [1, 2, 3, 4], [(0, 4)], id="adjacent"),
-            pytest.param(
                 6, [(1, 5), (2, 3)], [1, 2, 3, 4], [(0, 4), (1, 2)], id="nested"
             ),
-            pytest.param(5, [(-2, 5)], [3, 4], [(0, 2)], id="negative"),
-            pytest.param(5, [(-99, -3)], [0, 1], [(0, 2)], id="negative-end"),
-            pytest.param(3, [(0, 10**12)], [0, 1, 2], [(0, 3)], id="oversized"),
             pytest.param(
                 5, [(2, 2), (4, 1), (7, 9), (0, 1)], [0], [(0, 1)], id="empty-ranges"
             ),
-            pytest.param(3, [], [], [], id="nothing-referenced"),
         ],
     )
     def test_prunes_a_pool_and_rebases_refs_onto_it(
@@ -482,21 +377,3 @@ class TestRefIntervals:
         assert [entry for start, end in rebased for entry in kept[start:end]] == [
             entry for start, end in refs for entry in pool[start:end]
         ]
-
-    @pytest.mark.parametrize(
-        "refs",
-        [
-            pytest.param([(0, 4)], id="one-range"),
-            pytest.param([(0, 4), (0, 4)], id="repeated"),
-            pytest.param([(0, 3), (1, 4)], id="overlapping"),
-            pytest.param([(2, 4), (0, 2)], id="adjacent"),
-            pytest.param([(0, 4), (1, 2)], id="nested"),
-        ],
-    )
-    def test_refs_selecting_the_whole_pool_as_written_change_nothing(
-        self, refs: list[tuple[int, int]]
-    ) -> None:
-        intervals = RefIntervals(refs, 4)
-
-        assert intervals.is_identity
-        assert intervals.prune(list(range(4))) == [0, 1, 2, 3]

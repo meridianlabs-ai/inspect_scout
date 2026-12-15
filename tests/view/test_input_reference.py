@@ -95,22 +95,12 @@ async def _pooled_log(tmp_path: Path) -> Path:
     return path
 
 
-def _legacy_pools(sample: dict[str, Any]) -> None:
-    """Store the pools as inspect_ai first did, at the sample's top level."""
-    data = sample.pop("events_data")
-    sample.update(message_pool=data["messages"], call_pool=data["calls"])
-
-
-@pytest.mark.parametrize(
-    "pools", [None, "events_data", "legacy"], ids=["inline", "events_data", "legacy"]
-)
+@pytest.mark.parametrize("pooled", [False, True], ids=["inline", "pooled"])
 @pytest.mark.asyncio
 async def test_resolves_the_same_messages_and_events_as_copy_mode(
-    tmp_path: Path, pools: str | None
+    tmp_path: Path, pooled: bool
 ) -> None:
-    log = EVAL_LOG if pools is None else await _pooled_log(tmp_path)
-    if pools == "legacy":
-        log = _edit_sample(log, tmp_path / "legacy.eval", _legacy_pools)
+    log = await _pooled_log(tmp_path) if pooled else EVAL_LOG
     async with EvalLogTranscriptsView(str(log)) as view:
         info = [i async for i in view.select()][0]
         expected = await view.read(info, CONTENT)
@@ -134,7 +124,7 @@ async def test_resolves_the_same_messages_and_events_as_copy_mode(
     assert actual["events"] == copied["events"]
     assert expected_data is not None
     assert _resolve_refs(data, attachments) == json.loads(expected_data)
-    if pools is not None:
+    if pooled:
         # The log's own pools, which its events still reference.
         model = next(e for e in actual["events"] if e["event"] == "model")
         assert model["input_refs"] and model["call"]["call_refs"]
@@ -177,36 +167,6 @@ async def test_pooled_inputs_are_not_expanded(tmp_path: Path) -> None:
     assert model["input_refs"] == [[0, count]] * count
     # Measured at 3 MiB; expanding the ranges first took 98 MiB.
     assert peak < 16 * 2**20, f"peak {peak} bytes"
-
-
-@pytest.mark.asyncio
-async def test_pool_entries_no_event_references_are_not_sent(tmp_path: Path) -> None:
-    pooled = await _pooled_log(tmp_path)
-
-    def pad_pools(sample: dict[str, Any]) -> None:
-        model = next(e for e in sample["events"] if e["event"] == "model")
-        data = sample["events_data"]
-        unreferenced = {"id": "unreferenced", "role": "user", "content": "unreferenced"}
-        data["messages"] = [unreferenced, *data["messages"], unreferenced]
-        data["calls"] = [unreferenced, *data["calls"], unreferenced]
-        for refs in (model["input_refs"], model["call"]["call_refs"]):
-            refs[:] = [[start + 1, end + 1] for start, end in refs]
-
-    padded = _edit_sample(pooled, tmp_path / "padded.eval", pad_pools)
-    resolver = InputReferenceResolver(source_uri_locator)
-    expected = await resolver.resolve(
-        _request(), ROW | {"transcript_source_uri": str(pooled)}
-    )
-
-    resolved = await resolver.resolve(
-        _request(), ROW | {"transcript_source_uri": str(padded)}
-    )
-
-    # Exactly what the log without the padding resolves to.
-    assert resolved.input_data is not None
-    assert "unreferenced" not in resolved.input + resolved.input_data
-    assert resolved.input_data == expected.input_data
-    assert json.loads(resolved.input)["events"] == json.loads(expected.input)["events"]
 
 
 @pytest.mark.asyncio

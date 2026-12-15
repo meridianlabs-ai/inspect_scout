@@ -367,12 +367,15 @@ async def scan_async(
         scanjob._generate_config.max_connections = scanjob._max_transcripts
 
     # initialize runtime context
+    roles_from_project = model_roles is None and scanjob._model_roles is None
     resolved_model, resolved_model_args, resolved_model_roles = init_scan_model_context(
         model=model or scanjob._model,
         model_config=scanjob._generate_config,
         model_base_url=model_base_url or scanjob._model_base_url,
         model_args=model_args or scanjob._model_args,
-        model_roles=model_roles or scanjob._model_roles or project_model_roles(scanjob),
+        model_roles=project_model_roles(scanjob)
+        if roles_from_project
+        else model_roles or scanjob._model_roles,
     )
     # only set the scanjob model if we have one
     if str(resolved_model) != "none/none":
@@ -380,7 +383,12 @@ async def scan_async(
     scanjob._model_args = resolved_model_args
     scanjob._model_roles = resolved_model_roles
 
-    scan = await create_scan(scanjob)
+    try:
+        scan = await create_scan(scanjob)
+    finally:
+        # keep project roles local to this scan, so a reused job reads them again
+        if roles_from_project:
+            scanjob._model_roles = None
     if dry_run:
         return await _scan_dry_run(scan)
 

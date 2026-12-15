@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
@@ -141,22 +142,60 @@ def test_cli_project_model_roles(
     assert _role_values(project_dir / "scans") == [expected]
 
 
-def test_python_role_override_skips_project_role(project_dir: Path) -> None:
-    (project_dir / "scout.yaml").write_text(
-        "model: mockllm/default\n" + UNAVAILABLE_ROLE
-    )
+@pytest.mark.parametrize(
+    ("project", "kwargs", "expected"),
+    [
+        pytest.param(
+            UNAVAILABLE_ROLE,
+            {"model_roles": {"grader": "mockllm/override"}},
+            "mockllm/override",
+            id="override",
+        ),
+        pytest.param(
+            UNAVAILABLE_ROLE, {"model_roles": {}}, "mockllm/default", id="empty"
+        ),
+        pytest.param(PROJECT_ROLE, {}, "mockllm/project", id="omitted"),
+    ],
+)
+def test_python_project_model_roles(
+    project_dir: Path, project: str, kwargs: dict[str, Any], expected: str
+) -> None:
+    (project_dir / "scout.yaml").write_text("model: mockllm/default\n" + project)
 
     scan(
         [role_model()],
         transcripts=transcripts_from(LOGS_DIR),
         scans=str(project_dir / "scans"),
-        model_roles={"grader": "mockllm/override"},
         limit=1,
         max_processes=1,
         display="none",
+        **kwargs,
     )
 
-    assert _role_values(project_dir / "scans") == ["mockllm/override"]
+    assert _role_values(project_dir / "scans") == [expected]
+
+
+def test_reused_job_reads_project_roles_again(project_dir: Path) -> None:
+    job = ScanJob(scanners=[role_model()])
+
+    def run(project: str, scans: str, dry_run: bool = False) -> None:
+        (project_dir / "scout.yaml").write_text("model: mockllm/default\n" + project)
+        scan(
+            job,
+            transcripts=transcripts_from(LOGS_DIR),
+            scans=str(project_dir / scans),
+            limit=1,
+            max_processes=1,
+            display="none",
+            dry_run=dry_run,
+        )
+
+    run("model_roles:\n  grader: mockllm/first\n", "dry", dry_run=True)
+    run("model_roles:\n  grader: mockllm/second\n", "second")
+    run("", "none")
+
+    assert _role_values(project_dir / "second") == ["mockllm/second"]
+    assert _role_values(project_dir / "none") == ["mockllm/default"]
 
 
 def test_merge_loads_no_role_provider() -> None:

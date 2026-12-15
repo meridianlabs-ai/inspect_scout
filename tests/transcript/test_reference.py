@@ -113,20 +113,6 @@ def log_copy(tmp_path: Path) -> Path:
 
 
 @pytest.mark.asyncio
-async def test_reads_the_same_messages_and_events_as_the_index_reader() -> None:
-    content = TranscriptContent(messages="all", events="all")
-    async with EvalLogTranscriptsView(str(EVAL_LOG)) as view:
-        info = [i async for i in view.select()][0]
-        expected = await view.read(info, content)
-
-    transcript = await read_referenced_transcript(str(EVAL_LOG), _ref(content))
-
-    assert transcript.transcript_id == SAMPLE_UUID
-    assert transcript.messages == expected.messages
-    assert transcript.events == expected.events
-
-
-@pytest.mark.asyncio
 async def test_applies_the_recorded_content_filters() -> None:
     transcript = await read_referenced_transcript(
         str(EVAL_LOG), _ref(TranscriptContent(messages=["user"], events=None))

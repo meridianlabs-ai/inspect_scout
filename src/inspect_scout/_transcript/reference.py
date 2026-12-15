@@ -19,26 +19,19 @@ from inspect_ai._util.asyncfiles import AsyncFilesystem, ObjectChangedError
 from inspect_ai._util.constants import DESERIALIZING
 from inspect_ai._util.zip_common import ZipCompressionMethod, ZipEntry
 from inspect_ai.analysis._dataframe.extract import auto_id
-from inspect_ai.event import Event, ModelEvent, ToolEvent
-
-# An inspect_ai internal: the builder behind `timeline_build`, which can also
-# read model inputs left as ranges of a message pool.
-from inspect_ai.event._timeline import _timeline_build
 from inspect_ai.log import EvalSpec, EventsData
 
 from .eval_log import EVAL_LOG_SOURCE_TYPE
 from .json.load_filtered import SampleIdentity, load_filtered_transcript
 from .types import Transcript, TranscriptContent, TranscriptInfo
-from .util import filter_timelines, filter_transcript
+from .util import filter_transcript
 
 logger = getLogger(__name__)
 
-SUMMARIES_MAX_BYTES = 64 * 1024 * 1024
-"""Largest sample index read to find a referenced sample, counted decompressed.
+HEADER_MAX_BYTES = 64 * 1024 * 1024
+"""Largest log header read to identify a sample without a uuid, counted decompressed.
 
-The index (`summaries.json`) is parsed whole, so it is bounded whatever
-`max_bytes` is. The same bound applies to the log header read for a sample
-without a uuid.
+The header is parsed whole, so it is bounded whatever `max_bytes` is.
 """
 
 CENTRAL_DIRECTORY_MAX_BYTES = 8 * 1024 * 1024
@@ -128,28 +121,26 @@ async def read_referenced_transcript(
 ) -> Transcript:
     """Read the transcript `ref` points at from the `.eval` log at `location`.
 
-    The sample is read from the member the row names, or found by uuid in the
-    log's sample index when that member is missing, over `max_bytes` or holds
-    another sample. Nothing is cached across calls, so a log rewritten in
+    The sample is read from the member the row names by sample id and epoch;
+    a row without them, or whose member is missing or holds another sample,
+    is `not_found`. Nothing is cached across calls, so a log rewritten in
     place is read fresh.
 
     Args:
         location: An `.eval` log.
         ref: The reference to resolve.
         max_bytes: Largest sample to read, counted decompressed. The central
-            directory and sample index are bounded regardless.
+            directory and log header are bounded regardless.
         attachments: When given, attachment references are left in place
             and the attachments read are added to it: those the references
             name, or the sample's whole table where the parser keeps it
             (a log with message or call pools, for example).
         pools: When given, model inputs and calls the log stores as ranges
             of its message and call pools are left as ranges (``input_refs``,
-            ``call_refs``) and the pools are appended to it, pruned to the
-            entries the loaded events reference; nothing is appended when
-            they reference none. A timeline is resolved against every
-            event, before the row's events filter applies, so a caller
-            passing the pools on must check that a returned event still
-            references them.
+            ``call_refs``) and the pools are appended to it as stored. When
+            `ref` asks for a timeline every event is loaded before its
+            events filter applies, so a caller passing the pools on must
+            check that a returned event still references them.
 
     Raises:
         InputReferenceUnavailable: With reason `not_found`, `too_large` or
@@ -209,94 +200,12 @@ async def _read_eval_sample(
         # is rewritten in place.
         cd = await _central_directory(fs, location)
         zip_reader = AsyncZipReader(fs, location, central_directory=cd)
-        # The row names the sample's member, so read it directly. Only a
-        # member that is missing, holds another sample (one moved, or re-run),
-        # or is over the cap needs the sample index, which is read whole.
-        transcript = None
-        missed = _not_found()
-        if (
-            ref.transcript_task_id is not None
-            and ref.transcript_task_repeat is not None
-        ):
-            try:
-                transcript = await _read_sample(
-                    zip_reader,
-                    cd,
-                    ref,
-                    content,
-                    max_bytes,
-                    attachments,
-                    pools,
-                    ref.transcript_task_id,
-                    ref.transcript_task_repeat,
-                )
-            except InputReferenceUnavailable as ex:
-                missed = ex
-        if transcript is None:
-            # A log still being written has no index yet, but only appends,
-            # so its sample can only be in the member the row names.
-            index = cd.entry("summaries.json")
-            if index is None:
-                raise missed
-            summary = await _find_summary(zip_reader, cd, index, ref.transcript_id)
-            transcript = await _read_sample(
-                zip_reader,
-                cd,
-                ref,
-                content,
-                max_bytes,
-                attachments,
-                pools,
-                summary.get("id"),
-                summary.get("epoch"),
-            )
+        transcript = await _read_sample(
+            zip_reader, cd, ref, content, max_bytes, attachments, pools
+        )
     # Copy mode passes the transcript through the scanner's loader, whose
     # `filter_transcript` also filters timelines stored in the log.
-    return filter_transcript(_with_timeline(transcript, content, pools), content)
-
-
-def _with_timeline(
-    transcript: Transcript, content: TranscriptContent, pools: list[EventsData] | None
-) -> Transcript:
-    """`transcript` with a timeline built from its events if its log stores none.
-
-    As `EvalLogTranscriptsView.read` builds one for copy mode, except that
-    model inputs still stored as ranges of `pools` are read from the message
-    pool where they are, not expanded.
-    """
-    if content.timeline is None or transcript.timelines or not transcript.events:
-        return transcript
-    events = transcript.events
-    # `expand_events` leaves ranges into an empty pool as they are, so the
-    # builder is given no pool to read them from either.
-    message_pool = (pools[0]["messages"] if pools else None) or None
-    if message_pool:
-        events = [_without_nested_refs(event) for event in events]
-    timeline = _timeline_build(events, message_pool=message_pool)
-    return transcript.model_copy(
-        update={"timelines": filter_timelines([timeline], content.timeline)}
-    )
-
-
-def _without_nested_refs(event: Event) -> Event:
-    """`event` without the pool ranges of model events nested in a tool event.
-
-    `expand_events` expands top-level events only, so copy mode's timeline is
-    built from a nested model event's `input` as stored, whatever ranges the
-    event carries. The builder would read those ranges from the pool.
-    """
-    if not isinstance(event, ToolEvent) or not event.events:
-        return event
-    return event.model_copy(
-        update={
-            "events": [
-                nested.model_copy(update={"input_refs": None})
-                if isinstance(nested, ModelEvent)
-                else _without_nested_refs(nested)
-                for nested in event.events
-            ]
-        }
-    )
+    return filter_transcript(transcript, content)
 
 
 async def _read_sample(
@@ -307,14 +216,15 @@ async def _read_sample(
     max_bytes: int | None,
     attachments: dict[str, str] | None,
     pools: list[EventsData] | None,
-    sample_id: Any,
-    epoch: Any,
 ) -> Transcript:
     """The transcript of the sample `ref` names, read from its member.
 
-    Its body must be that sample, whichever way the member was found: a
-    summary can be stale or disagree with its member.
+    Its body must be that sample: a member can hold another one after a
+    rewrite.
     """
+    sample_id, epoch = ref.transcript_task_id, ref.transcript_task_repeat
+    if sample_id is None or epoch is None:
+        raise _not_found()
     entry = cd.entry(f"samples/{sample_id}_epoch_{epoch}.json")
     if entry is None:
         raise _not_found()
@@ -334,7 +244,7 @@ async def _read_sample(
         load_filtered_transcript,
         t=info,
         messages=content.messages,
-        # Timelines resolve against all events, as in `EvalLogTranscriptsView.read`.
+        # The loader returns stored timelines only when it loads every event.
         events="all" if content.timeline is not None else content.events,
         metadata=content.metadata is not False,
         on_identity=identity.append,
@@ -403,44 +313,6 @@ async def _central_directory(fs: AsyncFilesystem, location: str) -> CentralDirec
     return await _parse_central_directory(view, location, pin_version=True)
 
 
-async def _find_summary(
-    zip_reader: AsyncZipReader,
-    cd: CentralDirectory,
-    index: ZipEntry,
-    transcript_id: str,
-) -> dict[str, Any]:
-    # Like inspect's reader, a later summary supersedes an earlier one for the
-    # same sample (a re-run of a requeued sample).
-    # Keyed as the member name is, so ids 1 and "1" are one sample.
-    latest: dict[tuple[str, Any], dict[str, Any]] = {}
-    data = await _read_member(
-        zip_reader,
-        index,
-        SUMMARIES_MAX_BYTES,
-        lambda: _lookup_too_large("sample index"),
-    )
-    for summary in _json_list(data):
-        latest[(str(summary.get("id")), summary.get("epoch"))] = summary
-    summaries = list(latest.values())
-    match = next((s for s in summaries if s.get("uuid") == transcript_id), None)
-    if match is None and any(not s.get("uuid") for s in summaries):
-        # Scout identifies a sample without a uuid by an id derived from the
-        # eval's id, as inspect's sample dataframes do.
-        eval_id = await _eval_id(zip_reader, cd)
-        match = next(
-            (
-                s
-                for s in summaries
-                if not s.get("uuid")
-                and auto_id(eval_id, f"{s.get('id')}_{s.get('epoch')}") == transcript_id
-            ),
-            None,
-        )
-    if match is None:
-        raise _not_found()
-    return match
-
-
 async def _eval_id(zip_reader: AsyncZipReader, cd: CentralDirectory) -> str:
     # As inspect reads a log: the finished header, else the journal's start.
     entry = cd.entry("header.json") or cd.entry("_journal/start.json")
@@ -448,7 +320,7 @@ async def _eval_id(zip_reader: AsyncZipReader, cd: CentralDirectory) -> str:
         raise _not_found()
     header = json.loads(
         await _read_member(
-            zip_reader, entry, SUMMARIES_MAX_BYTES, lambda: _lookup_too_large("header")
+            zip_reader, entry, HEADER_MAX_BYTES, lambda: _lookup_too_large("header")
         )
     )
     # Validated as inspect reads a log, which derives a stable eval_id when
@@ -456,13 +328,6 @@ async def _eval_id(zip_reader: AsyncZipReader, cd: CentralDirectory) -> str:
     return EvalSpec.model_validate(
         header["eval"], context={DESERIALIZING: True}
     ).eval_id
-
-
-def _json_list(data: bytes) -> list[dict[str, Any]]:
-    value = json.loads(data)
-    if not isinstance(value, list):
-        raise ValueError("expected a JSON list of sample summaries")
-    return [item for item in value if isinstance(item, dict)]
 
 
 async def _read_member(

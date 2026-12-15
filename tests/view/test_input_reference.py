@@ -187,7 +187,7 @@ async def test_pools_are_not_sent_when_the_filter_keeps_no_model_event(
     tmp_path: Path,
 ) -> None:
     log = await _pooled_log(tmp_path)
-    # The timeline is built from every event, the model events included.
+    # A row asking for a timeline has every event loaded, model events included.
     content = TranscriptContent(messages=None, events=["score"], timeline="all")
     row = ROW | {"transcript_source_uri": str(log), "input_content": content.to_json()}
 
@@ -195,7 +195,6 @@ async def test_pools_are_not_sent_when_the_filter_keeps_no_model_event(
 
     transcript = json.loads(resolved.input)
     assert {e["event"] for e in transcript["events"]} == {"score"}
-    assert transcript["timelines"]
     assert resolved.input_data is not None
     data = json.loads(resolved.input_data)
     assert data["messages"] == [] and data["calls"] == []

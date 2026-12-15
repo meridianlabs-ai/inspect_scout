@@ -8,9 +8,8 @@ from typing import Any
 
 import pytest
 from inspect_ai.event import ModelEvent
-from inspect_ai.log import EventsData, expand_events
+from inspect_ai.log import EventsData
 from inspect_scout._transcript.json.load_filtered import load_filtered_transcript
-from inspect_scout._transcript.json.pool import RefIntervals
 from inspect_scout._transcript.json.reducer import (
     CALL_POOL_ITEM_PREFIX,
     MESSAGE_POOL_ITEM_PREFIX,
@@ -284,96 +283,3 @@ class TestLoadHandsPoolsOver:
         (data,) = handed_over
         assert [m.id for m in data["messages"]] == ["p0", "p1", "p2"]
         assert data["calls"] == CALLS[:2]
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("event", "kept_messages", "kept_calls"),
-        [
-            pytest.param(
-                _model_event(input_refs=[[1, 2]], call=_call([[2, 3]])),
-                ["p1"],
-                CALLS[2:],
-                id="unreferenced-entries",
-            ),
-            pytest.param(
-                _model_event(
-                    input_refs=[[-2, 99]], call=_call([[-1, 99]], call_key="contents")
-                ),
-                ["p1", "p2"],
-                CALLS[2:],
-                id="negative-and-oversized-ranges",
-            ),
-        ],
-    )
-    async def test_expands_to_the_events_of_an_expanding_load(
-        self,
-        event: dict[str, Any],
-        kept_messages: list[str],
-        kept_calls: list[dict[str, Any]],
-    ) -> None:
-        """The pools hold only what the events reference, and expand as before."""
-        sample = {
-            # Without a uuid of its own an event gets a new one on each load.
-            "events": [{**event, "uuid": "e0"}],
-            "events_data": {"messages": POOL, "calls": CALLS},
-        }
-        expected = await _load(sample)
-
-        transcript, handed_over = await _load_pooled(sample)
-
-        (data,) = handed_over
-        assert [m.id for m in data["messages"]] == kept_messages
-        assert data["calls"] == kept_calls
-        assert expand_events(transcript.events, data) == expected.events
-
-    @pytest.mark.asyncio
-    async def test_ranges_selecting_nothing_hand_no_pools_over(self) -> None:
-        event = _model_event(input_refs=[[5, 9], [2, 1]], call=_call([[7, 9]]))
-        sample = {
-            "events": [{**event, "uuid": "e0"}],
-            "events_data": {"messages": POOL, "calls": CALLS},
-        }
-        expected = await _load(sample)
-
-        transcript, handed_over = await _load_pooled(sample)
-
-        assert handed_over == []
-        assert transcript.events == expected.events
-
-
-class TestRefIntervals:
-    @pytest.mark.parametrize(
-        ("pool_len", "refs", "kept", "rebased"),
-        [
-            pytest.param(
-                6, [(0, 1), (3, 5), (0, 1)], [0, 3, 4], [(0, 3), (0, 1)], id="repeated"
-            ),
-            pytest.param(
-                6, [(4, 6), (0, 2)], [0, 1, 4, 5], [(2, 4), (0, 2)], id="out-of-order"
-            ),
-            pytest.param(
-                6, [(1, 5), (2, 3)], [1, 2, 3, 4], [(0, 4), (1, 2)], id="nested"
-            ),
-            pytest.param(
-                5, [(2, 2), (4, 1), (7, 9), (0, 1)], [0], [(0, 1)], id="empty-ranges"
-            ),
-        ],
-    )
-    def test_prunes_a_pool_and_rebases_refs_onto_it(
-        self,
-        pool_len: int,
-        refs: list[tuple[int, int]],
-        kept: list[int],
-        rebased: list[tuple[int, int]],
-    ) -> None:
-        pool = list(range(pool_len))
-
-        intervals = RefIntervals(refs, pool_len)
-
-        assert not intervals.is_identity
-        assert intervals.prune(pool) == kept
-        assert intervals.rebase(refs) == rebased
-        # The rebased refs select from the pruned pool what the refs selected.
-        assert [entry for start, end in rebased for entry in kept[start:end]] == [
-            entry for start, end in refs for entry in pool[start:end]
-        ]

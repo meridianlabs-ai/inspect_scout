@@ -9,10 +9,10 @@ from typing import Any, Awaitable, Callable, Mapping, NamedTuple
 import anyio
 from inspect_ai._util._async import _anyio_run_released
 from inspect_ai._util.file import http_redirects_refused, refuse_http_redirects
+from inspect_ai.event import Event, ModelEvent
 from inspect_ai.log import EventsData, condense_events
 from starlette.requests import Request
 
-from .._transcript.json.pool import has_pool_refs
 from .._transcript.json.reducer import ATTACHMENT_REF_JSON_BYTES
 from .._transcript.reference import (
     InputReference,
@@ -78,7 +78,11 @@ class InputReferenceResolver:
         locator: Where to read a reference from (see `InputReferenceLocator`).
         max_bytes: Largest sample, and largest resolved input, to serve
             (see `v2_api_app`).
-        concurrency: Most references resolved at once.
+        concurrency: Most references resolved at once. A read is never
+            interrupted. A request cancelled through an AnyIO cancel scope
+            keeps its slot until its read ends; one whose task is cancelled
+            directly (`asyncio.timeout`, `Task.cancel`) frees the slot while
+            the read runs on, so more reads than this can then be running.
     """
 
     def __init__(
@@ -147,13 +151,13 @@ class InputReferenceResolver:
         # model inputs is sent as it stores them, events and pools, as
         # `pooled_passthrough` records one: expanding them to condense them
         # again takes memory quadratic in the sample, which `max_bytes` does
-        # not bound. The pools cover every event the read loaded, so they are
-        # sent only while an event the filters kept references them. Inputs
-        # stored inline are condensed (`_serialize_input`).
+        # not bound. The pools are the sample's whole pools, so they are sent
+        # only while an event the filters kept references them. Inputs stored
+        # inline are condensed (`_serialize_input`).
         # Attachments stay referenced and travel once in `input_data`, as
         # copy mode records a streamed transcript: written out per reference,
         # an attachment used many times could dwarf the sample.
-        if pools and any(has_pool_refs(event) for event in transcript.events):
+        if pools and any(_has_pool_refs(event) for event in transcript.events):
             condensed, events_data = transcript, pools[0]
         else:
             condensed_events, events_data = condense_events(transcript.events)
@@ -175,3 +179,11 @@ class InputReferenceResolver:
         ):
             raise input_too_large(self._max_bytes)
         return ResolvedInput(input_bytes.decode("utf-8"), data_bytes.decode("utf-8"))
+
+
+def _has_pool_refs(event: Event) -> bool:
+    # What `expand_events` would expand against non-empty pools.
+    return isinstance(event, ModelEvent) and (
+        event.input_refs is not None
+        or (event.call is not None and bool(event.call.call_refs))
+    )

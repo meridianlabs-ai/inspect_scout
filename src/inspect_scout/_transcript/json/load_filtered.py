@@ -21,7 +21,6 @@ from ..types import (
 )
 from ..util import filter_transcript, merge_metadata
 from .hydrate import hydrate_nested_tool_events
-from .pool import prune_pools
 from .reducer import (
     ATTACHMENT_PREFIX,
     ATTACHMENT_PREFIX_LEN,
@@ -176,11 +175,10 @@ async def load_filtered_transcript(
             fallback).
         on_pools: When given, model inputs and calls that the sample stores
             as ranges of its message and call pools (``input_refs``,
-            ``call_refs``) stay ranges, and the pools are passed here,
-            pruned to the entries the loaded events reference; it is not
-            called when they reference none. The json5 fallback filters
-            events afterwards, so there every event of the sample counts
-            as loaded.
+            ``call_refs``) stay ranges, and the pools are passed here as
+            stored; it is not called when no loaded event has such a range.
+            The json5 fallback filters events afterwards, so there every
+            event of the sample counts as loaded.
         on_early_exit: Test-only callback invoked immediately before the
             early-exit break
 
@@ -686,25 +684,21 @@ def _resolve_attachments(
     if (transcript.message_pool or transcript.call_pool) and any(
         event_has_pool_refs(event) for event in transcript.events
     ):
-        message_pool, call_pool = transcript.message_pool, transcript.call_pool
-        if on_pools is not None:
-            pruned = prune_pools(validated.events, message_pool, call_pool)
-            validated.events = pruned.events
-            message_pool, call_pool = pruned.message_pool, pruned.call_pool
         pools = EventsData(
             messages=validate_chat_messages(
                 [
                     _resolve_dict_attachments(message, resolve_string)
-                    for message in message_pool
+                    for message in transcript.message_pool
                 ]
             ),
             calls=[
-                _resolve_dict_attachments(call, resolve_string) for call in call_pool
+                _resolve_dict_attachments(call, resolve_string)
+                for call in transcript.call_pool
             ],
         )
         if on_pools is None:
             validated.events = expand_events(validated.events, pools)
-        elif pools["messages"] or pools["calls"]:
+        else:
             on_pools(pools)
 
     # Resolve timelines with event UUID context (events must be validated first)

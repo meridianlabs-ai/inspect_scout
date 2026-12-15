@@ -15,10 +15,9 @@ from inspect_ai._util.async_zip import AsyncZipReader, CentralDirectory
 from inspect_ai._util.asyncfiles import ObjectChangedError
 from inspect_ai._util.zip_common import ZipCompressionMethod
 from inspect_ai.analysis._dataframe.extract import auto_id
-from inspect_ai.event import timeline_build, timeline_dump
+from inspect_ai.event import timeline_build
 from inspect_ai.log import (
     EventsData,
-    condense_events,
     read_eval_log_async,
     read_eval_log_sample_summaries,
     write_eval_log_async,
@@ -34,9 +33,6 @@ from inspect_scout._transcript.reference import (
 )
 from inspect_scout._transcript.types import TranscriptContent
 from inspect_scout._transcript.util import filter_transcript
-from pydantic_core import to_jsonable_python
-
-from tests.transcript.fixtures_agentic import agentic_events
 
 EVAL_LOG = (
     Path(__file__).parent.parent
@@ -51,17 +47,13 @@ SAMPLE_MEMBER = f"samples/{SAMPLE.id}_epoch_{SAMPLE.epoch}.json"
 
 
 def _ref(
-    content: TranscriptContent | None = None,
-    transcript_id: str = SAMPLE_UUID,
-    *,
-    direct: bool = True,
+    content: TranscriptContent | None = None, transcript_id: str = SAMPLE_UUID
 ) -> InputReference:
-    """A reference to the fixture's sample; `direct=False` names no member."""
     return InputReference(
         transcript_id=transcript_id,
         transcript_source_uri=str(EVAL_LOG),
-        transcript_task_id=str(SAMPLE.id) if direct else None,
-        transcript_task_repeat=SAMPLE.epoch if direct else None,
+        transcript_task_id=str(SAMPLE.id),
+        transcript_task_repeat=SAMPLE.epoch,
         content=content,
     )
 
@@ -73,13 +65,11 @@ async def _rewrite(path: Path, edit: Any) -> None:
     await write_eval_log_async(log, str(path))
 
 
-def _drop_member(path: Path, member: str, rename: dict[str, str] | None = None) -> None:
+def _drop_member(path: Path, member: str) -> None:
     with zipfile.ZipFile(EVAL_LOG) as src, zipfile.ZipFile(path, "w") as dst:
         for item in src.infolist():
             if item.filename != member:
-                data = src.read(item)
-                item.filename = (rename or {}).get(item.filename, item.filename)
-                dst.writestr(item, data)
+                dst.writestr(item, src.read(item))
 
 
 def _understate(monkeypatch: pytest.MonkeyPatch, prefixes: tuple[str, ...]) -> None:
@@ -117,10 +107,6 @@ def _edit_json(
     members[name] = json.dumps(value).encode()
 
 
-def _for_summaries(members: dict[str, bytes], edit: Callable[[Any], None]) -> None:
-    _edit_json(members, "summaries.json", lambda summaries: edit(summaries[0]))
-
-
 @pytest.fixture
 def log_copy(tmp_path: Path) -> Path:
     return Path(shutil.copy(EVAL_LOG, tmp_path / EVAL_LOG.name))
@@ -155,19 +141,6 @@ async def test_no_content_filters_reads_full_content() -> None:
     transcript = await read_referenced_transcript(str(EVAL_LOG), _ref())
     assert len(transcript.messages) == 2
     assert len(transcript.events) == 17
-
-
-@pytest.mark.asyncio
-async def test_sample_moved_within_the_log_resolves_by_uuid(log_copy: Path) -> None:
-    def move(sample: Any) -> None:
-        sample.id = "moved"
-
-    await _rewrite(log_copy, move)
-
-    transcript = await read_referenced_transcript(str(log_copy), _ref())
-
-    assert transcript.task_id == "moved"
-    assert transcript.messages
 
 
 @pytest.mark.parametrize(
@@ -272,26 +245,9 @@ def test_decompression_output_is_bounded_per_chunk(
 
 
 @pytest.mark.asyncio
-async def test_oversized_sample_index_is_too_large(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(reference, "SUMMARIES_MAX_BYTES", 100)
-    # What is decompressed counts, not what the directory declares.
-    _understate(monkeypatch, ("summaries.json",))
-
-    with pytest.raises(InputReferenceUnavailable) as ex:
-        await read_referenced_transcript(str(EVAL_LOG), _ref(direct=False))
-    assert ex.value.reason == "too_large"
-    assert ex.value.message == (
-        "This log's sample index is too large to look up referenced inputs."
-    )
-
-
-@pytest.mark.asyncio
-async def test_summary_without_its_sample_member_is_not_found(
+async def test_missing_sample_member_is_not_found(
     log_copy: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # A log still being written can list a sample before its member exists.
     _drop_member(log_copy, SAMPLE_MEMBER)
 
     with pytest.raises(InputReferenceUnavailable) as ex:
@@ -335,48 +291,14 @@ async def test_log_rewritten_in_place_is_read_fresh(log_copy: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_member_named_by_the_row_is_read_without_the_index(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def refuse(*args: Any) -> Any:
-        raise AssertionError("the sample index was read")
-
-    monkeypatch.setattr(reference, "_find_summary", refuse)
-
-    transcript = await read_referenced_transcript(str(EVAL_LOG), _ref())
-
-    assert transcript.transcript_id == SAMPLE_UUID
-    assert transcript.messages
-
-
-@pytest.mark.parametrize("direct", [True, False], ids=["direct", "index"])
-@pytest.mark.asyncio
-async def test_member_disagreeing_with_its_summary_is_not_returned(
-    log_copy: Path, direct: bool
-) -> None:
-    # The summary claims a uuid that the member's own body doesn't carry.
-    _build_log(log_copy, lambda m: _for_summaries(m, lambda s: s.update(uuid="wanted")))
-
-    with pytest.raises(InputReferenceUnavailable) as ex:
-        await read_referenced_transcript(
-            str(log_copy), _ref(transcript_id="wanted", direct=direct)
-        )
-    assert ex.value.reason == "not_found"
-
-
-@pytest.mark.asyncio
 async def test_body_of_another_sample_without_uuid_is_not_returned(
     log_copy: Path,
 ) -> None:
-    def edit(members: dict[str, bytes]) -> None:
-        def other_sample(sample: Any) -> None:
-            sample["id"] = 2
-            sample.pop("uuid", None)
+    def other_sample(sample: Any) -> None:
+        sample["id"] = 2
+        sample.pop("uuid", None)
 
-        _edit_json(members, SAMPLE_MEMBER, other_sample)
-        _for_summaries(members, lambda s: s.pop("uuid", None))
-
-    _build_log(log_copy, edit)
+    _build_log(log_copy, lambda m: _edit_json(m, SAMPLE_MEMBER, other_sample))
     log = await read_eval_log_async(str(log_copy), header_only=True)
     transcript_id = auto_id(log.eval.eval_id, f"{SAMPLE.id}_{SAMPLE.epoch}")
 
@@ -387,27 +309,6 @@ async def test_body_of_another_sample_without_uuid_is_not_returned(
     assert ex.value.reason == "not_found"
 
 
-@pytest.mark.asyncio
-async def test_direct_member_over_the_cap_falls_back_to_the_index(
-    monkeypatch: pytest.MonkeyPatch, log_copy: Path
-) -> None:
-    # The row's coordinates name a larger, different sample whose directory
-    # entry understates its size; the index finds the referenced one.
-    def edit(members: dict[str, bytes]) -> None:
-        other = json.loads(members[SAMPLE_MEMBER])
-        other.update(id=2, uuid="other", metadata={"pad": "x" * 20_000})
-        members["samples/2_epoch_1.json"] = json.dumps(other).encode()
-
-    _build_log(log_copy, edit)
-    _understate(monkeypatch, ("samples/2_",))
-
-    transcript = await read_referenced_transcript(
-        str(log_copy), replace(_ref(), transcript_task_id="2"), max_bytes=20_000
-    )
-
-    assert transcript.task_id == str(SAMPLE.id)
-
-
 @pytest.mark.parametrize("start_eval_id", ["", "stale"], ids=["missing", "stale-start"])
 @pytest.mark.asyncio
 async def test_eval_id_is_read_as_inspect_reads_it(
@@ -415,7 +316,7 @@ async def test_eval_id_is_read_as_inspect_reads_it(
 ) -> None:
     def edit(members: dict[str, bytes]) -> None:
         _edit_json(members, SAMPLE_MEMBER, lambda s: s.pop("uuid", None))
-        _for_summaries(members, lambda s: s.pop("uuid", None))
+        _edit_json(members, "summaries.json", lambda s: s[0].pop("uuid", None))
         _edit_json(
             members,
             "_journal/start.json",
@@ -481,13 +382,12 @@ async def test_oversized_header_is_too_large(
     monkeypatch: pytest.MonkeyPatch, log_copy: Path
 ) -> None:
     # A sample without a uuid is identified through the eval's id, read from
-    # the header. Without a sample index the header is the only bounded read.
-    def edit(members: dict[str, bytes]) -> None:
-        _edit_json(members, SAMPLE_MEMBER, lambda sample: sample.update(uuid=None))
-        del members["summaries.json"]
-
-    _build_log(log_copy, edit)
-    monkeypatch.setattr(reference, "SUMMARIES_MAX_BYTES", 100)
+    # the header.
+    _build_log(
+        log_copy,
+        lambda m: _edit_json(m, SAMPLE_MEMBER, lambda sample: sample.update(uuid=None)),
+    )
+    monkeypatch.setattr(reference, "HEADER_MAX_BYTES", 100)
 
     with pytest.raises(InputReferenceUnavailable) as ex:
         await read_referenced_transcript(str(log_copy), _ref())
@@ -495,21 +395,6 @@ async def test_oversized_header_is_too_large(
     assert ex.value.message == (
         "This log's header is too large to look up referenced inputs."
     )
-
-
-@pytest.mark.asyncio
-async def test_log_being_written_reads_the_member_the_row_names(
-    log_copy: Path,
-) -> None:
-    # Such a log has no sample index yet.
-    _drop_member(log_copy, "summaries.json")
-
-    transcript = await read_referenced_transcript(str(log_copy), _ref())
-    assert transcript.transcript_id == SAMPLE_UUID
-
-    with pytest.raises(InputReferenceUnavailable) as ex:
-        await read_referenced_transcript(str(log_copy), _ref(), max_bytes=100)
-    assert ex.value.reason == "too_large"
 
 
 @pytest.mark.asyncio
@@ -539,11 +424,8 @@ def test_zstd_window_is_capped() -> None:
         list(reference._decompressed(data, ZipCompressionMethod.ZSTD))
 
 
-@pytest.mark.parametrize("direct", [True, False], ids=["direct", "index"])
 @pytest.mark.asyncio
-async def test_sample_without_uuid_resolves_by_scouts_id(
-    log_copy: Path, direct: bool
-) -> None:
+async def test_sample_without_uuid_resolves_by_scouts_id(log_copy: Path) -> None:
     def drop_uuid(sample: Any) -> None:
         sample.uuid = None
 
@@ -556,7 +438,7 @@ async def test_sample_without_uuid_resolves_by_scouts_id(
     )
 
     transcript = await read_referenced_transcript(
-        str(log_copy), _ref(transcript_id=info.transcript_id, direct=direct)
+        str(log_copy), _ref(transcript_id=info.transcript_id)
     )
 
     assert transcript.messages
@@ -569,6 +451,10 @@ async def test_sample_without_uuid_resolves_by_scouts_id(
         pytest.param(
             TranscriptContent(messages="all", events="all", timeline=["model"]),
             id="model-timeline",
+        ),
+        pytest.param(
+            TranscriptContent(messages=None, events=["model"], timeline="all"),
+            id="narrower-events",
         ),
     ],
 )
@@ -623,44 +509,14 @@ async def test_pools_of_a_member_holding_another_sample_are_not_handed_over(
     _build_log(log_copy, edit, log_copy)
     pools: list[EventsData] = []
 
-    # The row's coordinates name the other sample; the index finds its own.
-    transcript = await read_referenced_transcript(
-        str(log_copy), replace(_ref(), transcript_task_id="2"), pools=pools
-    )
-
-    assert transcript.task_id == str(SAMPLE.id)
-    (data,) = pools
-    assert "another sample's input" not in [m.text for m in data["messages"]]
-
-
-@pytest.mark.asyncio
-async def test_timeline_is_built_from_pooled_inputs_as_from_expanded_ones(
-    log_copy: Path,
-) -> None:
-    def pooled_agent_run(sample: Any) -> None:
-        events, data = condense_events(agentic_events())
-        sample.update(
-            events=to_jsonable_python(events, exclude_none=True),
-            events_data=to_jsonable_python(data, exclude_none=True),
+    # The row's coordinates name the other sample.
+    with pytest.raises(InputReferenceUnavailable) as ex:
+        await read_referenced_transcript(
+            str(log_copy), replace(_ref(), transcript_task_id="2"), pools=pools
         )
 
-    _build_log(log_copy, lambda m: _edit_json(m, SAMPLE_MEMBER, pooled_agent_run))
-    content = TranscriptContent(messages="all", events="all", timeline="all")
-    async with EvalLogTranscriptsView(str(log_copy)) as view:
-        info = [i async for i in view.select()][0]
-        # Copy mode expands the inputs and builds the timeline from those.
-        expected = await view.read(info, content)
-    pools: list[EventsData] = []
-
-    transcript = await read_referenced_transcript(
-        str(log_copy), _ref(content), pools=pools
-    )
-
-    assert pools
-    built = [timeline_dump(t) for t in transcript.timelines]
-    assert built == [timeline_dump(t) for t in expected.timelines]
-    # The inputs decide this timeline: read as empty, they give another.
-    assert built != [timeline_dump(timeline_build(transcript.events))]
+    assert ex.value.reason == "not_found"
+    assert pools == []
 
 
 @pytest.mark.parametrize(

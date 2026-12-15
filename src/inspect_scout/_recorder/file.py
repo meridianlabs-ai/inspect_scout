@@ -696,8 +696,8 @@ class FileRecorder(ScanRecorder):
 
         status = await FileRecorder.status(scan_location)
 
-        # Create in-memory DuckDB connection
-        conn = duckdb.connect(":memory:")
+        # Large Arrow buffers let to_file() export string columns over 2 GiB.
+        conn = duckdb.connect(":memory:", config={"arrow_large_buffer_size": True})
 
         scanner_tables: dict[str, str] = {}
         allowed_paths: list[str] = []

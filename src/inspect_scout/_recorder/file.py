@@ -696,8 +696,8 @@ class FileRecorder(ScanRecorder):
 
         status = await FileRecorder.status(scan_location)
 
-        # Create in-memory DuckDB connection
-        conn = duckdb.connect(":memory:")
+        # Large Arrow buffers let to_file() export string columns over 2 GiB.
+        conn = duckdb.connect(":memory:", config={"arrow_large_buffer_size": True})
 
         scanner_tables: dict[str, str] = {}
         allowed_paths: list[str] = []
@@ -1388,7 +1388,7 @@ def _create_expanded_view_sql(
             # Use CASE to handle NULL references, scalar subquery to filter
             expanded_col_selects.append(
                 "CAST(CASE WHEN json_extract(CAST(elem AS JSON), '$.references') IS NULL THEN '[]'::JSON "
-                "ELSE (SELECT COALESCE(list(ref), []) FROM UNNEST(CAST(json_extract(CAST(elem AS JSON), '$.references') AS JSON[])) AS t(ref) "
+                "ELSE (SELECT COALESCE(to_json(list(ref)), '[]'::JSON) FROM UNNEST(CAST(json_extract(CAST(elem AS JSON), '$.references') AS JSON[])) AS t(ref) "
                 "WHERE json_extract_string(CAST(ref AS JSON), '$.type') = 'message') END AS JSON) AS message_references"
             )
         elif col == "event_references":
@@ -1396,7 +1396,7 @@ def _create_expanded_view_sql(
             # Use CASE to handle NULL references, scalar subquery to filter
             expanded_col_selects.append(
                 "CAST(CASE WHEN json_extract(CAST(elem AS JSON), '$.references') IS NULL THEN '[]'::JSON "
-                "ELSE (SELECT COALESCE(list(ref), []) FROM UNNEST(CAST(json_extract(CAST(elem AS JSON), '$.references') AS JSON[])) AS t(ref) "
+                "ELSE (SELECT COALESCE(to_json(list(ref)), '[]'::JSON) FROM UNNEST(CAST(json_extract(CAST(elem AS JSON), '$.references') AS JSON[])) AS t(ref) "
                 "WHERE json_extract_string(CAST(ref AS JSON), '$.type') = 'event') END AS JSON) AS event_references"
             )
 

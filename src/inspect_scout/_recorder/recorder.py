@@ -250,13 +250,12 @@ class ScanResultsDB(Status):
         try:
             # Materialize each logical scanner relation into the file database
             for scanner_name, table_name in self.scanner_tables.items():
-                # Read the data from the in-memory connection into a DataFrame
-                df = self.conn.execute(
+                reader = self.conn.execute(
                     f"SELECT * FROM {quote_identifier(table_name)}"
-                ).fetchdf()
+                ).arrow()
 
                 registered_name = generated_identifier("export")
-                file_conn.register(registered_name, df)
+                file_conn.register(registered_name, reader)
                 try:
                     file_conn.execute(
                         f"CREATE TABLE {quote_identifier(scanner_name)} AS "

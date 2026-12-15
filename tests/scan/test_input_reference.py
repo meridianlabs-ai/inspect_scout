@@ -436,10 +436,17 @@ def test_loader_error_row_refers_to_the_transcript_the_loader_was_given(
     assert resolved.timelines == loader_input.timelines
 
 
-def test_content_filters_round_trip_through_json() -> None:
-    content = TranscriptContent(
-        messages="all", events=["model"], timeline=True, metadata=False
-    )
+@pytest.mark.parametrize(
+    "content",
+    [
+        TranscriptContent(
+            messages="all", events=["model"], timeline=True, metadata=False
+        ),
+        # A `content=` override can hold a bare string, which a scan filters by.
+        TranscriptContent(events="model"),
+    ],
+)
+def test_content_filters_round_trip_through_json(content: TranscriptContent) -> None:
     assert set(json.loads(content.to_json())) == {
         f.name for f in dataclasses.fields(TranscriptContent)
     }
@@ -728,9 +735,8 @@ def _nested(depth: int) -> list[Any]:
         ("[1]", True),  # JSON, but not an object of filters
         ("null", True),
         # An object with a value that is not a filter: any `metadata` but
-        # false reads the full metadata, and a string matches by substring.
+        # false reads the full metadata.
         ('{"messages": ["user"], "metadata": "false"}', True),
-        ('{"messages": "assistant user", "metadata": false}', True),
         ('{"events": "all", "timeline": false}', True),
         ('{"timeline": [["model"]]}', True),
         # A key that is not a filter: this one leaves `metadata` unset, which

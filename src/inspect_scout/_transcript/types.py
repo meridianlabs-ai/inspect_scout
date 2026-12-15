@@ -169,8 +169,10 @@ class TranscriptContent:
             if name == "metadata":
                 valid = isinstance(value, bool)
             else:
+                # A string other than "all" is a filter given as a bare string,
+                # which a `content=` override can hold: the scan filtered by it.
                 valid = (
-                    value == "all"
+                    isinstance(value, str)
                     or (
                         isinstance(value, list)
                         and all(isinstance(item, str) for item in value)

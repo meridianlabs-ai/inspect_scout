@@ -130,19 +130,8 @@ def prune_pools(
 
     The refs counted are the ones `expand_events` expands: those of top-level
     model events (it does not walk `ToolEvent.events`), into a pool that has
-    entries. Expanding the result gives the events that expanding `events`
-    against the unpruned pools gives.
-
-    Args:
-        events: Validated events, their pool refs unexpanded.
-        message_pool: The pool `ModelEvent.input_refs` index into.
-        call_pool: The pool `ModelCall.call_refs` index into.
-
-    Returns:
-        The pools without the entries no ref selects, and the events with
-        their refs rewritten onto them. Events whose refs already select a
-        whole pool as written, as in every log inspect_ai writes, are
-        returned as they are.
+    entries. Expanding the returned events against the returned pools gives
+    what expanding `events` against the unpruned pools gives.
     """
     model_events = [event for event in events if isinstance(event, ModelEvent)]
     if message_pool:
@@ -170,32 +159,26 @@ def prune_pools(
 
 
 def _rebase_input_refs(event: Event, intervals: RefIntervals) -> Event:
-    """`event` with its `input_refs` rewritten onto the pruned message pool.
-
-    Refs that select nothing are expanded here, to the empty input
-    `expand_events` makes of them: it skips every ref once the pool is empty,
-    as the pruned one may be.
-    """
     if not isinstance(event, ModelEvent) or event.input_refs is None:
         return event
     refs = intervals.rebase(event.input_refs)
+    # Refs that select nothing are expanded here, to the empty input
+    # `expand_events` makes of them: it skips every ref once the pool is
+    # empty, as the pruned one may be.
     return event.model_copy(
         update={"input_refs": refs} if refs else {"input": [], "input_refs": None}
     )
 
 
 def _rebase_call_refs(event: Event, intervals: RefIntervals) -> Event:
-    """`event` with its `call_refs` rewritten onto the pruned call pool.
-
-    Refs that select nothing are expanded here, as for inputs: `expand_events`
-    skips an empty `call_refs` whatever the pool holds.
-    """
     if not isinstance(event, ModelEvent) or event.call is None:
         return event
     call = event.call
     if not call.call_refs:
         return event
     refs = intervals.rebase(call.call_refs)
+    # Refs that select nothing are expanded here, as for inputs:
+    # `expand_events` skips an empty `call_refs` whatever the pool holds.
     update: dict[str, Any] = (
         {"call_refs": refs}
         if refs

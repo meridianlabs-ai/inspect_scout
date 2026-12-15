@@ -176,12 +176,11 @@ async def load_filtered_transcript(
             fallback).
         on_pools: When given, model inputs and calls that the sample stores
             as ranges of its message and call pools (``input_refs``,
-            ``call_refs``) stay ranges, and the pools are passed here instead
-            of being expanded into each event: expanded, they grow with the
-            square of the sample. The pools hold only the entries the loaded
-            events reference (see ``prune_pools``), and are not passed when
-            that is none. The json5 fallback filters events afterwards, so
-            there every event of the sample counts as loaded.
+            ``call_refs``) stay ranges, and the pools are passed here,
+            pruned to the entries the loaded events reference; it is not
+            called when they reference none. The json5 fallback filters
+            events afterwards, so there every event of the sample counts
+            as loaded.
         on_early_exit: Test-only callback invoked immediately before the
             early-exit break
 
@@ -682,8 +681,8 @@ def _resolve_attachments(
     # raw dicts first would validate (and attachment-walk) one copy per ref,
     # which is quadratic in conversation length. Pools are skipped when no
     # retained event references them (e.g. an events filter without "model").
-    # With `on_pools` the refs stay in the events: the pools, pruned to what
-    # they select and validated the same way, go to the caller.
+    # With `on_pools` they are not expanded at all: even sharing entries,
+    # the expanded inputs grow with the square of the sample.
     if (transcript.message_pool or transcript.call_pool) and any(
         event_has_pool_refs(event) for event in transcript.events
     ):

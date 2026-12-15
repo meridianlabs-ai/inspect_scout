@@ -146,9 +146,8 @@ async def read_referenced_transcript(
         pools: When given, model inputs and calls the log stores as ranges
             of its message and call pools are left as ranges (``input_refs``,
             ``call_refs``) and the pools are appended to it, pruned to the
-            entries the loaded events reference; expanded, they grow with
-            the square of the sample. Nothing is appended when they
-            reference no pool entry. A timeline is resolved against every
+            entries the loaded events reference; nothing is appended when
+            they reference none. A timeline is resolved against every
             event, before the row's events filter applies, so a caller
             passing the pools on must check that a returned event still
             references them.

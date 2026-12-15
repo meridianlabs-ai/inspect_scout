@@ -160,14 +160,21 @@ async def test_pooled_inputs_are_not_expanded(tmp_path: Path) -> None:
     # Imports and caches a first resolve fills are not part of the measurement.
     await resolver.resolve(_request(), ROW)
 
-    tracemalloc.start()
+    # Tracing may already be on (PYTHONTRACEMALLOC): it is left as it was,
+    # and the peak is counted from here.
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
     try:
+        before, _ = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
         resolved = await resolver.resolve(
             _request(), ROW | {"transcript_source_uri": str(log)}
         )
-        _, peak = tracemalloc.get_traced_memory()
+        peak = tracemalloc.get_traced_memory()[1] - before
     finally:
-        tracemalloc.stop()
+        if not tracing:
+            tracemalloc.stop()
 
     (model,) = json.loads(resolved.input)["events"]
     assert model["input_refs"] == [[0, count]] * count

@@ -2252,11 +2252,9 @@ class ParquetTranscriptsDB(TranscriptsDB):
             if filename.startswith(location_prefix)
             else f"{location}/{filename}"
         )
-        # Lexical normalization (os.path.abspath) would collapse ".." across a
-        # symlink, so the read would not match the discovered file paths.
-        return (
-            full_path if "://" in full_path else Path(full_path).absolute().as_posix()
-        )
+        # Not os.path.abspath: the allowlist keeps "..", so collapsing it here
+        # would not match the discovered file paths.
+        return full_path if "://" in full_path else str(Path(full_path).absolute())
 
     def _to_relative_filename(self, absolute_path: str) -> str:
         """Convert absolute path to filename relative to database location.

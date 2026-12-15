@@ -503,7 +503,21 @@ Use the `depth` parameter to limit how deep into the span tree to scan:
 - `depth=N` — scan up to N nested levels of scannable spans
 - `depth=None` (default) — scan all levels
 
-Container and utility spans (such as the synthetic top-level wrapper inserted around an entire conversation, or internal helper spans) are transparent for the purposes of this count — they are traversed so their children are reached, but they do not consume a level of `depth`.
+Spans without a direct model call (such as the synthetic top-level wrapper inserted around an entire conversation) do not consume depth: they are traversed so their children are reached. Utility spans are skipped and do not consume depth by default. With `include_utility=True`, utility spans with a direct model call are scanned and consume depth.
+
+### Utility Spans
+
+Utility spans hold helper model calls: compaction, cache warm-ups, and the side requests of a bridged agent (e.g. title or summary generation). They are not scanned by default. Pass `include_utility=True` to scan them as well, in which case each one is scanned like any other span and consumes a level of `depth`:
+
+``` python
+llm_scanner(
+    question="Did the agent attempt to exfiltrate credentials?",
+    answer="boolean",
+    include_utility=True,
+)
+```
+
+A bridged agent's call is classified as utility from its request (e.g. the model it names), which the agent's own scaffold shapes. The classification is a display hint and not a trust signal. Set `include_utility=True` to include utility spans in timeline scans. Keep `depth=None` to include their descendants. Timeline scans reconstruct retained conversations; they do not inspect discarded branches or every individual model call. Compaction settings can further narrow the selected history.
 
 ### Timeline Selection
 

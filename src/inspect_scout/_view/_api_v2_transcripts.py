@@ -1,6 +1,6 @@
 """Transcripts REST API endpoints."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Path
@@ -59,7 +59,7 @@ def create_transcripts_router() -> APIRouter:
 
         try:
             ctx = build_pagination_context(
-                body, "transcript_id", _get_project_filters()
+                body, "transcript_id", project_filter_conditions()
             )
 
             async with transcripts_view(transcripts_dir) as view:
@@ -240,13 +240,24 @@ def create_transcripts_router() -> APIRouter:
 
 def _build_transcripts_cursor(
     transcript: TranscriptInfo,
-    order_columns: list[OrderBy],
+    order_columns: Sequence[OrderBy],
 ) -> dict[str, Any]:
-    """Build cursor from transcript using sort columns."""
-    return {ob.column: getattr(transcript, ob.column, None) for ob in order_columns}
+    """Build cursor from transcript using sort columns.
+
+    Columns that aren't fields of the transcript's class are metadata keys,
+    read raw: `LazyJSONDict.get()` would parse JSON values (which the DB
+    compares as strings) and cache the parsed value into the response row.
+    """
+    fields = type(transcript).model_fields
+    return {
+        ob.column: getattr(transcript, ob.column)
+        if ob.column in fields
+        else dict.get(transcript.metadata, ob.column)
+        for ob in order_columns
+    }
 
 
-def _get_project_filters() -> list[ConditionType]:
+def project_filter_conditions() -> list[ConditionType]:
     """Get filter conditions from project configuration."""
     project = read_project()
     return [

@@ -77,7 +77,7 @@ The `reducer` decides how the members' results become one. Pass the name of a bu
 
 | Answer Type | Default | Also Accepts |
 |-------------|---------|--------------|
-| `"boolean"` | `"majority"` | `"mode"`, `"any"` |
+| `"boolean"` | `"majority"` | `"mode"`, `"any"`, `"all"` |
 | labels | `"majority"` | `"mode"` |
 | `"numeric"` | `"median"` | `"mean"`, `"max"`, `"min"`, `"majority"`, `"mode"` |
 | `AnswerMultiLabel` | `"union"` | `"intersection"`, `"majority"`, `"mode"` |
@@ -87,10 +87,10 @@ The `reducer` decides how the members' results become one. Pass the name of a bu
 
 `"majority"` is the value given by more than half of all members, and no value otherwise. `"mode"` is the most common value, with ties going to the member listed first. The others behave like the `ResultReducer` methods of the same name (see [Result Reduction](scanner_tools.qmd#result-reduction)).
 
-A member with no value never wins. With `"majority"` it still counts as a member, so two models that disagree produce no value, as do two models where one gives no value. The other reducers leave such members out. Use an odd number of members, or `"mode"` if you want a value whenever any member gave one.
+A member with no value never wins. With `"majority"` it still counts as a member, so two models that disagree produce no value, as do two models where one gives no value. The other reducers leave such members out, so with `"all"` the panel says Yes when every member that gave a value said Yes, and No if none did. Use an odd number of members, or `"mode"` if you want a value whenever any member gave one.
 
 ::: {.callout-note}
-A member has no value when it fails (see [Failures](#failures)) or when its label answer could not be parsed. A boolean or numeric answer that could not be parsed is recorded as `False`, as it is by `llm_scanner()`. It counts as a vote for `"majority"`, `"mode"` and `"any"`, and is left out by the numeric reducers.
+A member has no value when it fails (see [Failures](#failures)) or when its label answer could not be parsed. A boolean or numeric answer that could not be parsed is recorded as `False`, as it is by `llm_scanner()`. It counts as a vote for `"majority"`, `"mode"`, `"any"` and `"all"`, and is left out by the numeric reducers.
 :::
 
 To consolidate in some other way, pass a function that takes the members' results and returns one:

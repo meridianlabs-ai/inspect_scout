@@ -36,7 +36,7 @@ jobs:
         with:
           persist-credentials: false
       # Ruff only reads the source, so the project itself does not install.
-      - uses: meridianlabs-ai/actions/install-python-dependencies@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
+      - uses: meridianlabs-ai/actions/install-python-dependencies@ecd0304614b6f53087c247973a9f76422163b78c # main
         with:
           versions: locked
           python-version: "3.11"
@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: meridianlabs-ai/actions/install-python-dependencies@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
+      - uses: meridianlabs-ai/actions/install-python-dependencies@ecd0304614b6f53087c247973a9f76422163b78c # main
         with:
           versions: locked
           python-version: ${{ matrix.python-version }}
@@ -94,7 +94,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: meridianlabs-ai/actions/install-python-dependencies@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
+      - uses: meridianlabs-ai/actions/install-python-dependencies@ecd0304614b6f53087c247973a9f76422163b78c # main
         with:
           versions: locked
           python-version: ${{ matrix.python-version }}
@@ -117,7 +117,7 @@ jobs:
           persist-credentials: false
       # The project's locked dependencies, not the project itself: the step
       # after the build installs the wheel.
-      - uses: meridianlabs-ai/actions/install-python-dependencies@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
+      - uses: meridianlabs-ai/actions/install-python-dependencies@ecd0304614b6f53087c247973a9f76422163b78c # main
         with:
           versions: locked
           python-version: ${{ matrix.python-version }}
@@ -151,7 +151,7 @@ jobs:
           persist-credentials: false
           submodules: true
 
-      - uses: meridianlabs-ai/actions/install-python-dependencies@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
+      - uses: meridianlabs-ai/actions/install-python-dependencies@ecd0304614b6f53087c247973a9f76422163b78c # main
         with:
           versions: locked
           python-version: "3.11"
@@ -160,7 +160,7 @@ jobs:
         with:
           package_json_file: src/inspect_scout/_view/ts-mono/package.json
       - name: Install Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -255,7 +255,7 @@ jobs:
           package_json_file: src/inspect_scout/_view/ts-mono/package.json
 
       - name: Install Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -287,7 +287,7 @@ jobs:
           package_json_file: src/inspect_scout/_view/ts-mono/package.json
 
       - name: Install Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm

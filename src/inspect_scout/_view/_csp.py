@@ -14,7 +14,9 @@ inspect_ai's by accepting proxies that rewrite the Host header.
 
 import base64
 import hashlib
+import html
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +76,31 @@ def read_content_security_policy(
         raise ContentSecurityPolicyError(
             f"Invalid viewer Content-Security-Policy file {policy_file}: {ex}"
         ) from ex
+
+
+_HEAD_OPEN_TAG = re.compile(r"<head(?:\s[^>]*)?>", re.IGNORECASE)
+
+
+def insert_content_security_policy(index_html: str, policy: str) -> str:
+    """Insert the policy as a `<meta>` that is the first child of `<head>`.
+
+    For static hosts, which serve `index.html` without the view server's
+    header. It must come first so it governs the inline scripts that follow.
+    A `<meta>` policy ignores `frame-ancestors`, which `policy` leaves to the
+    host anyway. Adapted from `inspect_ai.log._bundle`.
+    """
+    head = _HEAD_OPEN_TAG.search(index_html)
+    if head is None:
+        raise ContentSecurityPolicyError(
+            "Unable to apply the viewer Content-Security-Policy: the viewer "
+            "index.html has no <head> element."
+        )
+    # Escape only what a double-quoted attribute needs: leaving the policy's
+    # many `'` literal keeps `<meta charset>` well inside the first 1024
+    # bytes, where browsers look for it.
+    content = html.escape(policy, quote=False).replace('"', "&quot;")
+    meta = f'<meta http-equiv="Content-Security-Policy" content="{content}" />'
+    return f"{index_html[: head.end()]}\n    {meta}{index_html[head.end() :]}"
 
 
 def _policy_string(data: Any, extra_script_sources: tuple[str, ...]) -> str:

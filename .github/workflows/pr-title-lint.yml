@@ -11,4 +11,4 @@ jobs:
     permissions:
       pull-requests: read # read the PR title
     # A commit on main rather than v1: v1's reusables call their own actions by tag.
-    uses: meridianlabs-ai/actions/.github/workflows/pr-title-lint.yml@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
+    uses: meridianlabs-ai/actions/.github/workflows/pr-title-lint.yml@ecd0304614b6f53087c247973a9f76422163b78c # main

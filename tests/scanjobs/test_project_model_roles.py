@@ -29,6 +29,7 @@ def role_model() -> Scanner[Transcript]:
 
 PROJECT_ROLE = "model_roles:\n  grader: mockllm/project\n"
 UNAVAILABLE_ROLE = "model_roles:\n  grader: uninstalled/grader\n"
+UNAVAILABLE_ENV_ROLE = {"SCOUT_SCAN_MODEL_ROLE": 'grader={"model":"uninstalled/env"}'}
 
 
 @scanner(messages="all")
@@ -57,13 +58,14 @@ def _role_values(scans: Path) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    ("project", "job", "args", "expected"),
+    ("project", "job", "args", "env", "expected"),
     [
-        pytest.param(PROJECT_ROLE, "", [], "mockllm/project", id="project"),
+        pytest.param(PROJECT_ROLE, "", [], {}, "mockllm/project", id="project"),
         pytest.param(
             "model_roles:\n  grader:\n    model: mockllm/project-config\n",
             "",
             [],
+            {},
             "mockllm/project-config",
             id="project-model-config",
         ),
@@ -71,6 +73,7 @@ def _role_values(scans: Path) -> list[str]:
             UNAVAILABLE_ROLE,
             "model_roles:\n  grader: mockllm/job\n",
             [],
+            UNAVAILABLE_ENV_ROLE,
             "mockllm/job",
             id="job-wins",
         ),
@@ -78,13 +81,35 @@ def _role_values(scans: Path) -> list[str]:
             UNAVAILABLE_ROLE,
             "",
             ["--model-role", "grader=mockllm/cli"],
+            UNAVAILABLE_ENV_ROLE,
             "mockllm/cli",
             id="cli-wins",
+        ),
+        pytest.param(
+            PROJECT_ROLE,
+            "",
+            [],
+            UNAVAILABLE_ENV_ROLE,
+            "mockllm/project",
+            id="project-beats-env",
+        ),
+        pytest.param(
+            "",
+            "",
+            [],
+            {"SCOUT_SCAN_MODEL_ROLE": "grader=mockllm/env"},
+            "mockllm/env",
+            id="env",
         ),
     ],
 )
 def test_cli_project_model_roles(
-    project_dir: Path, project: str, job: str, args: list[str], expected: str
+    project_dir: Path,
+    project: str,
+    job: str,
+    args: list[str],
+    env: dict[str, str],
+    expected: str,
 ) -> None:
     (project_dir / "scout.yaml").write_text("model: mockllm/default\n" + project)
     (project_dir / "job.yaml").write_text(
@@ -108,6 +133,7 @@ def test_cli_project_model_roles(
             "none",
             *args,
         ],
+        env=env,
         catch_exceptions=False,
     )
 

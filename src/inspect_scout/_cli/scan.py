@@ -620,14 +620,16 @@ def scan_command(
         parse_cli_config(m, model_config),
         scanjob.model_args,
     )
-    scan_model_roles = cast(
-        ModelRoles | None,
-        resolve_scan_option(
-            ctx,
-            "model_role",
-            parse_model_role_cli_args(model_role),
-            scanjob.model_roles,
-        ),
+    # choose before parsing (parsing can load a provider); None leaves the
+    # job's or project's roles to scan()
+    model_role_source = ctx.get_parameter_source("model_role")
+    if model_role_source == ParameterSource.ENVIRONMENT:
+        _scan_environment_variable_warning("model_role")
+    scan_model_roles: ModelRoles | None = (
+        parse_model_role_cli_args(model_role)
+        if model_role_source == ParameterSource.COMMANDLINE
+        or (scanjob.model_roles is None and scanjob._project_model_roles is None)
+        else None
     )
 
     # resolve cache

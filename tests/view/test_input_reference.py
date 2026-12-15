@@ -6,8 +6,9 @@ import gc
 import http.server
 import json
 import threading
+import tracemalloc
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,11 @@ from anyio.lowlevel import _run_vars
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.file import refuse_http_redirects
-from inspect_ai.log import read_eval_log_sample_summaries
+from inspect_ai.log import (
+    read_eval_log_async,
+    read_eval_log_sample_summaries,
+    write_eval_log_async,
+)
 from inspect_scout._scanner.result import _serialize_input
 from inspect_scout._transcript.eval_log import EvalLogTranscriptsView
 from inspect_scout._transcript.reference import (
@@ -67,16 +72,55 @@ def _resolve_refs(value: Any, attachments: dict[str, str]) -> Any:
     return value
 
 
+def _edit_sample(
+    source: Path, path: Path, edit: Callable[[dict[str, Any]], None]
+) -> Path:
+    """Write the log `source` to `path` with its sample changed by `edit`."""
+    with zipfile.ZipFile(source) as src:
+        members = {item.filename: src.read(item) for item in src.infolist()}
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as dst:
+        for name, data in members.items():
+            if name.startswith("samples/"):
+                sample = json.loads(data)
+                edit(sample)
+                data = json.dumps(sample).encode()
+            dst.writestr(name, data)
+    return path
+
+
+async def _pooled_log(tmp_path: Path) -> Path:
+    """The fixture as inspect_ai writes a log today: inputs and calls pooled."""
+    path = tmp_path / EVAL_LOG.name
+    await write_eval_log_async(await read_eval_log_async(str(EVAL_LOG)), str(path))
+    return path
+
+
+def _legacy_pools(sample: dict[str, Any]) -> None:
+    """Store the pools as inspect_ai first did, at the sample's top level."""
+    data = sample.pop("events_data")
+    sample.update(message_pool=data["messages"], call_pool=data["calls"])
+
+
+@pytest.mark.parametrize(
+    "pools", [None, "events_data", "legacy"], ids=["inline", "events_data", "legacy"]
+)
 @pytest.mark.asyncio
-async def test_resolves_the_same_messages_and_events_as_copy_mode() -> None:
-    async with EvalLogTranscriptsView(str(EVAL_LOG)) as view:
+async def test_resolves_the_same_messages_and_events_as_copy_mode(
+    tmp_path: Path, pools: str | None
+) -> None:
+    log = EVAL_LOG if pools is None else await _pooled_log(tmp_path)
+    if pools == "legacy":
+        log = _edit_sample(log, tmp_path / "legacy.eval", _legacy_pools)
+    async with EvalLogTranscriptsView(str(log)) as view:
         info = [i async for i in view.select()][0]
         expected = await view.read(info, CONTENT)
     expected_input, expected_data = _serialize_input(
         expected, "transcript", pool_dedup=True
     )
 
-    resolved = await InputReferenceResolver(source_uri_locator).resolve(_request(), ROW)
+    resolved = await InputReferenceResolver(source_uri_locator).resolve(
+        _request(), ROW | {"transcript_source_uri": str(log)}
+    )
 
     # Attachments stay referenced, resolved from `input_data` as the viewer does.
     assert resolved.input_data is not None
@@ -90,6 +134,98 @@ async def test_resolves_the_same_messages_and_events_as_copy_mode() -> None:
     assert actual["events"] == copied["events"]
     assert expected_data is not None
     assert _resolve_refs(data, attachments) == json.loads(expected_data)
+    if pools is not None:
+        # The log's own pools, which its events still reference.
+        model = next(e for e in actual["events"] if e["event"] == "model")
+        assert model["input_refs"] and model["call"]["call_refs"]
+        assert data["messages"] and data["calls"]
+
+
+@pytest.mark.asyncio
+async def test_pooled_inputs_are_not_expanded(tmp_path: Path) -> None:
+    # One model event whose input is 2,000 ranges, each over a pool of 2,000
+    # messages: about 100 KiB as stored, four million messages when expanded.
+    count = 2_000
+
+    def edit(sample: dict[str, Any]) -> None:
+        model = next(e for e in sample["events"] if e["event"] == "model")
+        model.pop("call", None)
+        model.update(input=[], input_refs=[[0, count]] * count)
+        sample["events"] = [model]
+        sample["events_data"] = {
+            "messages": [
+                {"id": f"m{i}", "role": "user", "content": "a"} for i in range(count)
+            ],
+            "calls": [],
+        }
+
+    log = _edit_sample(EVAL_LOG, tmp_path / EVAL_LOG.name, edit)
+    resolver = InputReferenceResolver(source_uri_locator, max_bytes=16 * 2**20)
+    # Imports and caches a first resolve fills are not part of the measurement.
+    await resolver.resolve(_request(), ROW)
+
+    tracemalloc.start()
+    try:
+        resolved = await resolver.resolve(
+            _request(), ROW | {"transcript_source_uri": str(log)}
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    (model,) = json.loads(resolved.input)["events"]
+    assert model["input_refs"] == [[0, count]] * count
+    # Measured at 3 MiB; expanding the ranges first took 98 MiB.
+    assert peak < 16 * 2**20, f"peak {peak} bytes"
+
+
+@pytest.mark.asyncio
+async def test_pool_entries_no_event_references_are_not_sent(tmp_path: Path) -> None:
+    pooled = await _pooled_log(tmp_path)
+
+    def pad_pools(sample: dict[str, Any]) -> None:
+        model = next(e for e in sample["events"] if e["event"] == "model")
+        data = sample["events_data"]
+        unreferenced = {"id": "unreferenced", "role": "user", "content": "unreferenced"}
+        data["messages"] = [unreferenced, *data["messages"], unreferenced]
+        data["calls"] = [unreferenced, *data["calls"], unreferenced]
+        for refs in (model["input_refs"], model["call"]["call_refs"]):
+            refs[:] = [[start + 1, end + 1] for start, end in refs]
+
+    padded = _edit_sample(pooled, tmp_path / "padded.eval", pad_pools)
+    resolver = InputReferenceResolver(source_uri_locator)
+    expected = await resolver.resolve(
+        _request(), ROW | {"transcript_source_uri": str(pooled)}
+    )
+
+    resolved = await resolver.resolve(
+        _request(), ROW | {"transcript_source_uri": str(padded)}
+    )
+
+    # Exactly what the log without the padding resolves to.
+    assert resolved.input_data is not None
+    assert "unreferenced" not in resolved.input + resolved.input_data
+    assert resolved.input_data == expected.input_data
+    assert json.loads(resolved.input)["events"] == json.loads(expected.input)["events"]
+
+
+@pytest.mark.asyncio
+async def test_pools_are_not_sent_when_the_filter_keeps_no_model_event(
+    tmp_path: Path,
+) -> None:
+    log = await _pooled_log(tmp_path)
+    # The timeline is built from every event, the model events included.
+    content = TranscriptContent(messages=None, events=["score"], timeline="all")
+    row = ROW | {"transcript_source_uri": str(log), "input_content": content.to_json()}
+
+    resolved = await InputReferenceResolver(source_uri_locator).resolve(_request(), row)
+
+    transcript = json.loads(resolved.input)
+    assert {e["event"] for e in transcript["events"]} == {"score"}
+    assert transcript["timelines"]
+    assert resolved.input_data is not None
+    data = json.loads(resolved.input_data)
+    assert data["messages"] == [] and data["calls"] == []
 
 
 @pytest.mark.asyncio

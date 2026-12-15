@@ -9,9 +9,10 @@ from typing import Any, Awaitable, Callable, Mapping, NamedTuple
 import anyio
 from inspect_ai._util._async import _anyio_run_released
 from inspect_ai._util.file import http_redirects_refused, refuse_http_redirects
-from inspect_ai.log import condense_events
+from inspect_ai.log import EventsData, condense_events
 from starlette.requests import Request
 
+from .._transcript.json.pool import has_pool_refs
 from .._transcript.json.reducer import ATTACHMENT_REF_JSON_BYTES
 from .._transcript.reference import (
     InputReference,
@@ -132,15 +133,29 @@ class InputReferenceResolver:
 
     async def _read_async(self, location: str, ref: InputReference) -> ResolvedInput:
         attachments: dict[str, str] = {}
+        pools: list[EventsData] = []
         transcript = await read_referenced_transcript(
-            location, ref, max_bytes=self._max_bytes, attachments=attachments
+            location,
+            ref,
+            max_bytes=self._max_bytes,
+            attachments=attachments,
+            pools=pools,
         )
-        # Condensed as copy mode records a transcript (`_serialize_input`).
+        # Serialized as copy mode records a transcript. A log that pools its
+        # model inputs is sent as it stores them, events and pools, as
+        # `pooled_passthrough` records one: expanding them to condense them
+        # again takes memory quadratic in the sample, which `max_bytes` does
+        # not bound. The pools cover every event the read loaded, so they are
+        # sent only while an event the filters kept references them. Inputs
+        # stored inline are condensed (`_serialize_input`).
         # Attachments stay referenced and travel once in `input_data`, as
         # copy mode records a streamed transcript: written out per reference,
         # an attachment used many times could dwarf the sample.
-        condensed_events, events_data = condense_events(transcript.events)
-        condensed = transcript.model_copy(update={"events": condensed_events})
+        if pools and any(has_pool_refs(event) for event in transcript.events):
+            condensed, events_data = transcript, pools[0]
+        else:
+            condensed_events, events_data = condense_events(transcript.events)
+            condensed = transcript.model_copy(update={"events": condensed_events})
         input_bytes = to_json_bytes_compact(condensed)
         data: dict[str, Any] = dict(events_data)
         # Only those the output references, as `pooled_passthrough` prunes them.

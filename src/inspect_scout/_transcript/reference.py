@@ -20,12 +20,17 @@ from inspect_ai._util.asyncfiles import AsyncFilesystem, ObjectChangedError
 from inspect_ai._util.constants import DESERIALIZING
 from inspect_ai._util.zip_common import ZipCompressionMethod, ZipEntry
 from inspect_ai.analysis._dataframe.extract import auto_id
-from inspect_ai.log import EvalSpec
+from inspect_ai.event import Event, ModelEvent, ToolEvent
 
-from .eval_log import EVAL_LOG_SOURCE_TYPE, _resolve_timelines_and_filter_events
+# An inspect_ai internal: the builder behind `timeline_build`, which can also
+# read model inputs left as ranges of a message pool.
+from inspect_ai.event._timeline import _timeline_build
+from inspect_ai.log import EvalSpec, EventsData
+
+from .eval_log import EVAL_LOG_SOURCE_TYPE
 from .json.load_filtered import SampleIdentity, load_filtered_transcript
 from .types import Transcript, TranscriptContent, TranscriptInfo
-from .util import filter_transcript
+from .util import filter_timelines, filter_transcript
 
 logger = getLogger(__name__)
 
@@ -120,6 +125,7 @@ async def read_referenced_transcript(
     *,
     max_bytes: int | None = None,
     attachments: dict[str, str] | None = None,
+    pools: list[EventsData] | None = None,
 ) -> Transcript:
     """Read the transcript `ref` points at from the `.eval` log at `location`.
 
@@ -137,6 +143,15 @@ async def read_referenced_transcript(
             and the attachments read are added to it: those the references
             name, or the sample's whole table where the parser keeps it
             (a log with message or call pools, for example).
+        pools: When given, model inputs and calls the log stores as ranges
+            of its message and call pools are left as ranges (``input_refs``,
+            ``call_refs``) and the pools are appended to it, pruned to the
+            entries the loaded events reference; expanded, they grow with
+            the square of the sample. Nothing is appended when they
+            reference no pool entry. A timeline is resolved against every
+            event, before the row's events filter applies, so a caller
+            passing the pools on must check that a returned event still
+            references them.
 
     Raises:
         InputReferenceUnavailable: With reason `not_found`, `too_large` or
@@ -150,7 +165,9 @@ async def read_referenced_transcript(
         messages="all", events="all", timeline="all"
     )
     try:
-        return await _read_eval_sample(location, ref, content, max_bytes, attachments)
+        return await _read_eval_sample(
+            location, ref, content, max_bytes, attachments, pools
+        )
     except InputReferenceUnavailable:
         raise
     except FileNotFoundError as ex:
@@ -186,6 +203,7 @@ async def _read_eval_sample(
     content: TranscriptContent,
     max_bytes: int | None,
     attachments: dict[str, str] | None,
+    pools: list[EventsData] | None,
 ) -> Transcript:
     async with AsyncFilesystem() as fs:
         # A plain AsyncZipReader: the caching subclass keeps central
@@ -210,6 +228,7 @@ async def _read_eval_sample(
                     content,
                     max_bytes,
                     attachments,
+                    pools,
                     ref.transcript_task_id,
                     ref.transcript_task_repeat,
                 )
@@ -229,13 +248,56 @@ async def _read_eval_sample(
                 content,
                 max_bytes,
                 attachments,
+                pools,
                 summary.get("id"),
                 summary.get("epoch"),
             )
     # Copy mode passes the transcript through the scanner's loader, whose
     # `filter_transcript` also filters timelines stored in the log.
-    return filter_transcript(
-        _resolve_timelines_and_filter_events(transcript, content), content
+    return filter_transcript(_with_timeline(transcript, content, pools), content)
+
+
+def _with_timeline(
+    transcript: Transcript, content: TranscriptContent, pools: list[EventsData] | None
+) -> Transcript:
+    """`transcript` with a timeline built from its events if its log stores none.
+
+    As `EvalLogTranscriptsView.read` builds one for copy mode, except that
+    model inputs still stored as ranges of `pools` are read from the message
+    pool where they are, not expanded.
+    """
+    if content.timeline is None or transcript.timelines or not transcript.events:
+        return transcript
+    events = transcript.events
+    # `expand_events` leaves ranges into an empty pool as they are, so the
+    # builder is given no pool to read them from either.
+    message_pool = (pools[0]["messages"] if pools else None) or None
+    if message_pool:
+        events = [_without_nested_refs(event) for event in events]
+    timeline = _timeline_build(events, message_pool=message_pool)
+    return transcript.model_copy(
+        update={"timelines": filter_timelines([timeline], content.timeline)}
+    )
+
+
+def _without_nested_refs(event: Event) -> Event:
+    """`event` without the pool ranges of model events nested in a tool event.
+
+    `expand_events` expands top-level events only, so copy mode's timeline is
+    built from a nested model event's `input` as stored, whatever ranges the
+    event carries. The builder would read those ranges from the pool.
+    """
+    if not isinstance(event, ToolEvent) or not event.events:
+        return event
+    return event.model_copy(
+        update={
+            "events": [
+                nested.model_copy(update={"input_refs": None})
+                if isinstance(nested, ModelEvent)
+                else _without_nested_refs(nested)
+                for nested in event.events
+            ]
+        }
     )
 
 
@@ -246,6 +308,7 @@ async def _read_sample(
     content: TranscriptContent,
     max_bytes: int | None,
     attachments: dict[str, str] | None,
+    pools: list[EventsData] | None,
     sample_id: Any,
     epoch: Any,
 ) -> Transcript:
@@ -268,6 +331,7 @@ async def _read_sample(
     )
     identity: list[SampleIdentity] = []
     found: dict[str, str] = {}
+    found_pools: list[EventsData] = []
     load = functools.partial(
         load_filtered_transcript,
         t=info,
@@ -277,6 +341,7 @@ async def _read_sample(
         metadata=content.metadata is not False,
         on_identity=identity.append,
         on_attachments=found.update if attachments is not None else None,
+        on_pools=found_pools.append if pools is not None else None,
     )
     if max_bytes is None:
         async with await zip_reader.open_member(entry) as member:
@@ -292,6 +357,8 @@ async def _read_sample(
         raise _not_found()
     if attachments is not None:
         attachments.update(found)
+    if pools is not None:
+        pools.extend(found_pools)
     return transcript
 
 

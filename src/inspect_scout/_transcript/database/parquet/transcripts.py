@@ -1923,9 +1923,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
         # it (so subsequent writes succeed) and short-circuit to an empty
         # result. Remote backends (S3/HF) don't get this treatment: we
         # don't pre-create remote dirs, and listing errors propagate.
-        # Nor does a read-only database, which has no writes: the listing
-        # below is empty for a location that does not exist.
-        if not (self._read_only or self._is_s3() or self._is_hf()):
+        if not (self._is_s3() or self._is_hf()):
             location_path = UPath(self._location)
             if not location_path.exists():
                 location_path.mkdir(parents=True, exist_ok=True)

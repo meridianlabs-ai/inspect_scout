@@ -1926,7 +1926,7 @@ requires-dist = [
     { name = "ijson", specifier = ">=3.2.0" },
     { name = "importlib-metadata" },
     { name = "inspect-ai", specifier = ">=0.3.295" },
-    { name = "inspect-swe", specifier = ">=0.2.56" },
+    { name = "inspect-swe", specifier = ">=0.3.6" },
     { name = "jinja2", specifier = ">=3.0.0" },
     { name = "jsonlines", specifier = ">=3.0.0" },
     { name = "jsonschema", specifier = ">3.1.1" },
@@ -1976,7 +1976,7 @@ provides-extras = ["dev", "doc"]
 
 [[package]]
 name = "inspect-swe"
-version = "0.3.5"
+version = "0.3.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "agent-client-protocol" },
@@ -1990,9 +1990,9 @@ dependencies = [
     { name = "sniffio" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1f/ac/3a3541c0b6e016c0af1c1c359151b779924525b295414957e2f5aa103547/inspect_swe-0.3.5.tar.gz", hash = "sha256:72f2ed4125be716bd1be056cc15592f7d285e1c783c94e7052b2a5ca0e4d00e4", size = 248544, upload-time = "2026-12-08T22:31:03.829Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/12/27/d36fa484dc540c9c46078215271d411b66351aab153ce21f4742f6d1d2a0/inspect_swe-0.3.6.tar.gz", hash = "sha256:63173bf082772d7af95ec7aa23820e502454e622d6fcbe5e676fa930d036e8dc", size = 279757, upload-time = "2026-12-15T23:05:01.162Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/61/f4/2fe45b26cdeeeb727f8a14f3a71faaa7c69c7bf00936f83c4ef4e1cf111c/inspect_swe-0.3.5-py3-none-any.whl", hash = "sha256:a7f68bc77f7bb41ef9e1d268681ab13cc4e9da7cf66c7226dc71b5a82134f801", size = 297612, upload-time = "2026-12-08T22:31:02.322Z" },
+    { url = "https://files.pythonhosted.org/packages/49/a0/4b65ec5d035fcbeb4de4f17c2b2fbea0080112eee6ac963c662af214899a/inspect_swe-0.3.6-py3-none-any.whl", hash = "sha256:0b8c1132b9d58bc361e6843e4aca9711295b05169a677520a1596886fff7ad27", size = 334217, upload-time = "2026-12-15T23:04:59.646Z" },
 ]
 
 [[package]]

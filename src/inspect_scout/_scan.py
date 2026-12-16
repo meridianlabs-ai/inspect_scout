@@ -130,7 +130,7 @@ from ._transcript.types import (
     TranscriptInfo,
     TranscriptTooLargeToRecordError,
 )
-from ._transcript.util import filter_timelines, union_transcript_contents
+from ._transcript.util import union_transcript_contents
 from ._util.constants import DEFAULT_MAX_TRANSCRIPTS
 from ._util.deprecation import raise_results_error, show_results_warning
 from ._util.log import init_log
@@ -788,7 +788,6 @@ async def _scan_async_inner(
                         validation=scan.validation,
                         fail_on_error=fail_on_error,
                         record_input=scan.spec.options.record_input,
-                        union_content=union_content,
                     )
 
                 prefetch_multiple = 1.0
@@ -1201,10 +1200,7 @@ def _reference_for_record(job: ScannerJob) -> ReferenceTranscript:
 
 
 def _stream_error_report(
-    job: ScannerJob,
-    ex: Exception,
-    record_input: Literal["copy", "reference"],
-    union_content: TranscriptContent | None,
+    job: ScannerJob, ex: Exception, record_input: Literal["copy", "reference"]
 ) -> ResultReport:
     """Error report for an exception raised lazily during iteration.
 
@@ -1214,22 +1210,6 @@ def _stream_error_report(
     report_input: ReportInput
     if record_input == "reference":
         report_input = _reference_for_record(job)
-        if union_content is not None:
-            # A loader is given the whole shared read, which is what copy
-            # mode records, not the scanner's own filters. That read can hold
-            # more than its filters name: every event when only a timeline is
-            # asked for, and a log's stored timelines whole.
-            content = union_content
-            if isinstance(union, Transcript):
-                if union.events and content.events is None:
-                    content = replace(content, events="all")
-                if filter_timelines(union.timelines, content.timeline) != (
-                    union.timelines
-                ):
-                    content = replace(content, timeline="all")
-            report_input = report_input.model_copy(
-                update={"content_json": content.to_json()}
-            )
     elif isinstance(union, Transcript):
         report_input = union
     else:
@@ -1261,13 +1241,10 @@ async def _ready_report(report: ResultReport) -> ResultReport:
 
 
 def _error_item(
-    job: ScannerJob,
-    ex: Exception,
-    record_input: Literal["copy", "reference"],
-    union_content: TranscriptContent | None,
+    job: ScannerJob, ex: Exception, record_input: Literal["copy", "reference"]
 ) -> LoaderItemJob:
     """An item whose scan returns the error report for `ex`."""
-    report = _stream_error_report(job, ex, record_input, union_content)
+    report = _stream_error_report(job, ex, record_input)
     return LoaderItemJob(job, partial(_ready_report, report))
 
 
@@ -1296,7 +1273,6 @@ async def _scan_one(
     validation: dict[str, ValidationSet] | None = None,
     fail_on_error: bool = False,
     record_input: Literal["copy", "reference"] = "copy",
-    union_content: TranscriptContent | None = None,
 ) -> AsyncGenerator[LoaderItemJob, None]:
     """Pull the items of a single scanner's loader over a single transcript.
 
@@ -1314,9 +1290,7 @@ async def _scan_one(
 
     `record_input="reference"` records transcript inputs (handle or
     materialized) as references without serializing them, except a custom
-    loader's `Transcript`, which is recorded inline. The error row of a
-    loader that raised refers to the transcript as read with `union_content`,
-    the filters of the scan's shared read.
+    loader's `Transcript`, which is recorded inline.
     """
     # the code below might get called many times (e.g. if the scanner
     # task message or event or list[message], list[event] or if it has
@@ -1347,7 +1321,7 @@ async def _scan_one(
             except Exception as ex:  # pylint: disable=W0718
                 if fail_on_error:
                     raise
-                yield _error_item(job, ex, record_input, union_content)
+                yield _error_item(job, ex, record_input)
                 return
             loader_iterations = loader(transcript)
 
@@ -1366,7 +1340,7 @@ async def _scan_one(
             except Exception as ex:  # pylint: disable=W0718
                 if fail_on_error:
                     raise
-                yield _error_item(job, ex, record_input, union_content)
+                yield _error_item(job, ex, record_input)
                 return
 
             yield LoaderItemJob(

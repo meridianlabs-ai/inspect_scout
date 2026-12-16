@@ -367,7 +367,8 @@ async def scan_async(
     if scanjob._generate_config.max_connections is None:
         scanjob._generate_config.max_connections = scanjob._max_transcripts
 
-    _check_model_role_args_reach_workers(scanjob, model_roles)
+    if not dry_run:
+        _check_model_role_args_reach_workers(scanjob, model_roles)
 
     # initialize runtime context
     resolved_model, resolved_model_args, resolved_model_roles = init_scan_model_context(
@@ -1012,7 +1013,9 @@ def _check_model_role_args_reach_workers(
         return
 
     for role, models in (model_roles or scanjob._model_roles or {}).items():
-        for model in models if isinstance(models, list) else [models]:
+        if isinstance(models, str):
+            continue
+        for model in models if isinstance(models, Sequence) else [models]:
             if not isinstance(model, Model):
                 continue
             not_sent = [
@@ -1020,7 +1023,7 @@ def _check_model_role_args_reach_workers(
                 for arg in model.model_args
                 if arg not in model_args_without_auth(model.model_args)
             ]
-            if scanjob._model_role_api_keys.get(role) is model:
+            if any(model.api is api for api in scanjob._role_apis_with_key):
                 not_sent.append("api_key")
             if not_sent:
                 raise PrerequisiteError(

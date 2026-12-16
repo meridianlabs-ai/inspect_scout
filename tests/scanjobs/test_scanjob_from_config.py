@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner, Result
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai.model import Model, ModelConfig, get_model
+from inspect_ai.model import Model, ModelConfig, ModelRoles, get_model
+from inspect_scout import scan
 from inspect_scout._cli.main import scout
 from inspect_scout._scan import _check_model_role_args_reach_workers
 from inspect_scout._scanjob import ScanJob, scanjob_from_config_file
@@ -135,6 +136,7 @@ def test_scan_job_file_with_model_config_role(
 MARKER_SCANNER = """\
 from pathlib import Path
 
+from inspect_ai.model import get_model
 from inspect_scout import Result, Scanner, Transcript, scanner
 
 
@@ -142,7 +144,7 @@ from inspect_scout import Result, Scanner, Transcript, scanner
 def marker() -> Scanner[Transcript]:
     async def scan(transcript: Transcript) -> Result:
         Path("scanned").touch()
-        return Result(value=True)
+        return Result(value=str(get_model(role="grader")))
 
     return scan
 """
@@ -189,6 +191,11 @@ def test_multi_process_scan_refuses_role_args_workers_would_lose(
             ["scan", "job.yaml", "--scans", "scans", "--display", "none", *options],
         )
 
+    dry_run = scan("--limit", "2", "--max-processes", "2", "--dry-run")
+    assert dry_run.exit_code == 0, dry_run.output
+    assert not (tmp_path / "scanned").exists()
+    assert not (tmp_path / "scans").exists()
+
     refused = scan("--limit", "2", "--max-processes", "2")
     message = f"{refused.output}{refused.exception}"
     assert refused.exit_code != 0
@@ -203,11 +210,58 @@ def test_multi_process_scan_refuses_role_args_workers_would_lose(
     )
     assert replaced.exit_code == 0, replaced.output
 
+    (scan_dir,) = (tmp_path / "scans").iterdir()
+    values = scan_results_df(str(scan_dir)).scanners["marker"]["value"].tolist()
+    assert values == ["mockllm/other", "mockllm/other"]
+
     one_process = scan("--limit", "2", "--max-processes", "1")
     assert one_process.exit_code == 0, one_process.output
     for file in (tmp_path / "scans").rglob("*"):
         if file.is_file():
             assert b"job-" not in file.read_bytes()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="scans run in one process on Windows")
+@pytest.mark.parametrize("form", ["job", "list", "tuple"])
+def test_parallel_scan_after_preview_rejects_job_key(
+    form: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+    (tmp_path / "scanner.py").write_text(MARKER_SCANNER)
+    (tmp_path / "job.yaml").write_text(
+        "scanners:\n  - name: marker\n    file: scanner.py\n"
+        f"transcripts: {LOGS_DIR}\n"
+        "model_roles:\n  grader:\n    model: openai/gpt-4o-mini\n"
+        "    args:\n      api_key: job-key\n"
+    )
+    job = scanjob_from_config_file(tmp_path / "job.yaml")
+    scan(job, scans="preview", limit=1, display="none")
+    marker = tmp_path / "scanned"
+    marker.unlink()
+
+    assert job.model_roles is not None
+    grader = job.model_roles["grader"]
+    assert isinstance(grader, Model)
+    assert grader.api.api_key == "job-key"
+    roles: ModelRoles | None = None
+    if form == "list":
+        roles = {"grader": [grader]}
+    elif form == "tuple":
+        roles = {"grader": (grader,)}
+
+    with pytest.raises(PrerequisiteError, match="grader.*api_key") as exc:
+        scan(
+            job,
+            scans="parallel",
+            limit=4,
+            max_processes=2,
+            model_roles=roles,
+            display="none",
+        )
+    assert "job-key" not in str(exc.value)
+    assert not marker.exists()
+    assert not (tmp_path / "parallel").exists()
 
 
 def test_multi_process_scan_checks_the_role_models_in_use() -> None:
@@ -218,11 +272,22 @@ def test_multi_process_scan_checks_the_role_models_in_use() -> None:
         },
     )
     job = ScanJob.from_config(config)
+    if os.name == "nt":
+        _check_model_role_args_reach_workers(job, None)
+        return
+
     _check_model_role_args_reach_workers(job, {"grader": "mockllm/other"})
     with pytest.raises(PrerequisiteError, match="grader.*api_key"):
         _check_model_role_args_reach_workers(job, None)
 
-    job._model_roles = {"grader": get_model("mockllm/other", memoize=False)}
+    assert job.model_roles is not None
+    grader = job.model_roles["grader"]
+    assert isinstance(grader, Model)
+    replacement = get_model("mockllm/model", memoize=False)
+    with pytest.raises(PrerequisiteError, match="judge.*api_key"):
+        _check_model_role_args_reach_workers(job, {"judge": (replacement, grader)})
+
+    job._model_roles = {"grader": replacement}
     _check_model_role_args_reach_workers(job, None)
 
     built = get_model("mockllm/model", memoize=False, aws_region="r")

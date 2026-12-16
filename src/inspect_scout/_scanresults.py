@@ -151,21 +151,6 @@ async def resolve_input_reference_async(
                 f"transcript {transcript_id} not found in {source_uri} "
                 "(the source may have been replaced)"
             )
-        if len(infos) > 1:
-            # Several sources at the location hold the id (an eval-set retry
-            # log carries completed samples forward): read the row's own, and
-            # never another one in its place.
-            row_uri = _cell(row, "transcript_source_uri")
-            own = [info for info in infos if row_uri and info.source_uri == row_uri]
-            if len(own) != 1:
-                sources = ", ".join(str(info.source_uri) for info in infos)
-                raise ValueError(
-                    f"transcript {transcript_id} is in several sources at "
-                    f"{source_uri}: {sources}. The row's transcript_source_uri "
-                    f"({row_uri!r}) does not single one of them out; pass a "
-                    "narrower transcripts location."
-                )
-            infos = own
         # A read can return more than `content` asks for (an eval log's
         # stored timelines); the scan filtered that out.
         return filter_transcript(await reader.read(infos[0], content), content)

@@ -131,8 +131,6 @@ In async code, use `resolve_input_reference_async()` from `inspect_scout.aio`. A
 
 If the scan read a transcript database, `transcript_source_uri` is each transcript's original source (e.g. the `.eval` it was imported from) rather than the database. Pass the database location instead with `resolve_input_reference(row, transcripts="<database location>")`.
 
-A location passed as `transcripts` can hold the row's `transcript_id` in more than one source: a retry of an eval set writes a new log that carries completed samples forward under their uuids. The source whose URI equals the row's `transcript_source_uri` is then the one read. If none does, `resolve_input_reference()` raises a `ValueError` that names the sources, so that you can pass a narrower location.
-
 A row is `unavailable` when the transcript that is too large was yielded by a custom `@loader`. The loader may have changed it, so the source would not reproduce it, and the row records no input.
 
 Result files written before these columns existed have neither of them; their rows are all copies.

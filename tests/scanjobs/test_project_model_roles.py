@@ -11,7 +11,15 @@ import inspect_scout._cli.scan
 import inspect_scout._scan
 import pytest
 from click.testing import CliRunner
-from inspect_ai.model import get_model
+from inspect_ai import Task, eval_async
+from inspect_ai.dataset import Sample
+from inspect_ai.model import ModelUsage, get_model
+from inspect_ai.model._model import (
+    init_role_usage,
+    init_sample_role_usage,
+    role_usage,
+    sample_role_usage,
+)
 from inspect_scout import (
     Result,
     Scanner,
@@ -573,3 +581,48 @@ def test_cli_chooses_roles_from_one_project_read(
     (scan_dir,) = (project_dir / "scans").iterdir()
     saved = json.loads((scan_dir / "_scan.json").read_text())["model_roles"] or {}
     assert saved.get("grader", {}).get("model") == saved_grader
+
+
+@scanner(messages="all")
+def role_model_generating() -> Scanner[Transcript]:
+    async def scan(transcript: Transcript) -> Result:
+        output = await get_model(role="grader").generate("rate this")
+        return Result(value=output.completion)
+
+    return scan
+
+
+async def _scan_with_project_grader(project_dir: Path) -> None:
+    (project_dir / "scout.yaml").write_text("model: mockllm/default\n" + PROJECT_ROLE)
+    await scan_async(
+        [role_model_generating()],
+        transcripts=transcripts_from(LOGS_DIR),
+        scans=str(project_dir / "scans"),
+        limit=1,
+        max_processes=1,
+    )
+
+
+@pytest.mark.asyncio
+async def test_scan_role_usage_not_logged_by_next_eval(project_dir: Path) -> None:
+    await _scan_with_project_grader(project_dir)
+
+    (log,) = await eval_async(
+        Task(dataset=[Sample(input="hi")], solver=[]),
+        model="mockllm/model",
+        log_dir=str(project_dir / "logs"),
+    )
+
+    assert log.stats.role_usage == {}
+
+
+@pytest.mark.asyncio
+async def test_scan_keeps_caller_role_usage(project_dir: Path) -> None:
+    usage = {"grader": ModelUsage(input_tokens=7, output_tokens=0, total_tokens=7)}
+    init_role_usage(dict(usage))
+    init_sample_role_usage(usage)
+
+    await _scan_with_project_grader(project_dir)
+
+    assert role_usage() == usage
+    assert sample_role_usage() == usage

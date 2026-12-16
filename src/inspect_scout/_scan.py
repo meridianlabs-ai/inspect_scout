@@ -40,6 +40,8 @@ from inspect_ai.model._model import (
     init_model_roles,
     init_model_usage,
     resolve_models,
+    role_usage_context_var,
+    sample_role_usage_context_var,
 )
 from inspect_ai.model._model import model_roles as active_model_roles
 from inspect_ai.model._model_config import (
@@ -1019,8 +1021,14 @@ def scan_model_context(
     model_args: dict[str, Any] | str | None = None,
     model_roles: ModelRoles | None = None,
 ) -> Iterator[tuple[Model, dict[str, Any], dict[str, Model | list[Model]] | None]]:
-    """Bind the scan's model context, restoring the caller's model roles on exit."""
+    """Bind the scan's model context, restoring the caller's on exit.
+
+    The scan's role usage is counted in fresh dicts, so it neither adds to the
+    caller's role usage nor reaches a later eval in the same task.
+    """
     caller_model_roles = active_model_roles()
+    role_usage = role_usage_context_var.set({})
+    sample_role_usage = sample_role_usage_context_var.set({})
     try:
         yield init_scan_model_context(
             model=model,
@@ -1030,6 +1038,8 @@ def scan_model_context(
             model_roles=model_roles,
         )
     finally:
+        sample_role_usage_context_var.reset(sample_role_usage)
+        role_usage_context_var.reset(role_usage)
         init_model_roles(caller_model_roles)
 
 

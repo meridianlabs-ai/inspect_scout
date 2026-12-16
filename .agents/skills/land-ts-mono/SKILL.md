@@ -196,9 +196,16 @@ gate clears.
 
 - You need push access to the Python PR's head branch. GitHub's
   allow-maintainer-edits does NOT work for PRs from organization-owned
-  forks — if the head lives in one you can't push to, recreate the PR from
-  an in-repo branch (preserving the original description and crediting the
-  author) and close the original with a link.
+  forks, and even on a personal fork it covers git refs only, not Git LFS
+  uploads: a push that changes the LFS-tracked viewer `dist/` is refused
+  ("You need Push access to upload Git LFS objects"). If you can't push the
+  gitlink bump and rebuilt dist, first ask the contributor to do it, with
+  exact steps: merge this repo's `origin/main`, regenerate after
+  `uv sync --locked --extra dev`, point the submodule at the ts-mono PR
+  branch head, rebuild dist, commit and push. Their own push uploads the
+  LFS objects. Only as a last resort, recreate the PR from an in-repo branch
+  (preserving the original description and crediting the author) and close
+  the original with a link.
 - Never leave the gitlink pointing at an unpushed or local-only ts-mono
   commit — push the ts-mono branch before committing the bump.
 - After merging this repo's `origin/main` into your branch, check `git status` for

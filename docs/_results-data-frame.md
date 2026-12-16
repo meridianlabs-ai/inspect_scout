@@ -70,6 +70,7 @@ Note that the heavy JSON columns (`input` and `scan_events`) are excluded by def
 | `input_type` | transcript \| message \| messages \| event \| events | Input type received by scanner. |
 | `input_ids` | list\[str\]<br/><small>JSON</small> | Unique ids of scanner input. |
 | `input` | ScannerInput<br/><small>JSON</small> | Scanner input value (excluded by default). |
+| `input_storage` | inline \| reference \| unavailable | Whether `input` holds a copy of the scanner's input, the row refers to the source transcript instead, or the input is not recorded (see [Referenced Input](#referenced-input)). |
 | `uuid` | str | Globally unique id for scan result. |
 | `label` | str | Label for the origin of the result (optional). |
 | `value` | JsonValue<br/><small>JSON</small> | Value returned by scanner. |
@@ -91,3 +92,21 @@ Note that the heavy JSON columns (`input` and `scan_events`) are excluded by def
 | `scan_model_usage` | dict \[str, ModelUsage\]<br/><small>JSON</small> | Token usage by model for scan (only included when `rows = "transcripts"`). |
 
 : {tbl-colwidths=\[20,20,60\]}
+
+#### Referenced Input
+
+A result row holds a self-contained copy of the scanner's input, with two exceptions. The `input_storage` column says which kind a row is, and the other input columns are populated accordingly:
+
+| Column | `inline` | `reference` | `unavailable` |
+|---|---|---|---|
+| `input` | Serialized scanner input | NULL | NULL |
+| `input_data` | Pools/attachments, or NULL | NULL | NULL |
+| `input_content` | NULL | The scanner's content filters, as one JSON string (e.g. `{"messages": "all", "events": ["model"], "timeline": null, "metadata": null}`) | NULL |
+
+A row is a `reference` when its input is a transcript whose serialized form is too large to store in a parquet cell: Scout records where to read it rather than failing the scan. It does the same when the transcript can't be read back for the record, with the failure as the row's error if the scanner raised none, unless the scan runs with `fail_on_error=True`, which raises the failure.
+
+The input of a reference row is the transcript `transcript_id` in `transcript_source_uri`, read with the filters in `input_content`. It can be recovered for as long as the source holds that transcript, and as the source stores it, without any change a scanner made to it in memory. The message, event and timeline filters are the scanner's own. `metadata` is `false` only when every scanner in the scan declined metadata: a transcript is read once for all scanners, so a scanner that declined it receives it when another wants it.
+
+A row is `unavailable` when the transcript that is too large was yielded by a custom `@loader`. The loader may have changed it, so the source would not reproduce it, and the row records no input.
+
+Result files written before these columns existed have neither of them; their rows are all copies.

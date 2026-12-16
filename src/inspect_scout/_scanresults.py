@@ -41,45 +41,23 @@ def _cell(row: "Mapping[str, Any] | pd.Series[Any]", column: str) -> Any:
 def resolve_input_reference(
     row: "Mapping[str, Any] | pd.Series[Any]", transcripts: str | None = None
 ) -> Transcript:
-    """Resolve a reference result row back into the transcript the scanner saw.
+    """Read back the transcript that a reference result row refers to.
 
-    Re-reads the transcript from `transcript_source_uri`, selecting the sample
-    by `transcript_id` (the sample uuid) and applying the content filters in
-    `input_content`. A NULL `input_content` resolves to full content; filters
-    that are all `null` resolve to an empty transcript, as the scan saw it.
-    The transcript is read as the source stores it, without any change a
-    scanner made to it in memory.
-    A transcript yielded by a custom loader is recorded as a copy, so its row
-    is not a reference. The exception is one too large to store inline: its
-    row resolves to the source transcript, not the item the loader yielded.
+    Reads transcript `transcript_id` from `transcript_source_uri` with the
+    content filters in `input_content`, as the source stores it now. A row
+    with no `input_content` reads the full transcript.
 
     Args:
         row: A result row: a mapping of column name to value, or a row of a
             data frame.
-        transcripts: Transcripts location to resolve from instead of the
-            row's `transcript_source_uri`. Pass the scan's transcripts
-            database location when the scan read a transcript database:
-            there `transcript_source_uri` is the transcript's original
-            source (e.g. the `.eval` it was imported from), which may have
-            moved or not be readable as a transcripts location at all.
-            When the location holds `transcript_id` in more than one source
-            (an eval-set retry log carries completed samples forward under
-            their uuids), the one whose `source_uri` equals the row's
-            `transcript_source_uri` is read.
+        transcripts: Location to read from instead of the row's
+            `transcript_source_uri`. Pass the scan's transcript database when
+            the scan read one: there `transcript_source_uri` is the
+            transcript's original source.
 
     Raises:
-        ValueError: If `row` is not a reference row (`input_storage !=
-            "reference"`), the row has no `transcript_source_uri` to
-            resolve from, or `transcript_id` is not found in the source
-            (e.g. the source was replaced since the scan ran; a process that
-            opened that eval log before it was replaced still reads it
-            through its cached index, so there the read fails with a decode
-            error or returns the replacement's content instead; or the
-            source is a local transcript database location that does not
-            exist, which is not created), or `transcript_id` is in several
-            sources at the location and the row's `transcript_source_uri` is
-            not exactly one of them. Genuine read errors from the source
-            (missing log file, credentials, etc.) propagate as themselves.
+        ValueError: If `row` is not a reference row, names no source to read
+            from, or its source does not hold the transcript.
     """
     return run_coroutine(resolve_input_reference_async(row, transcripts))
 
@@ -87,45 +65,23 @@ def resolve_input_reference(
 async def resolve_input_reference_async(
     row: "Mapping[str, Any] | pd.Series[Any]", transcripts: str | None = None
 ) -> Transcript:
-    """Resolve a reference result row back into the transcript the scanner saw.
+    """Read back the transcript that a reference result row refers to.
 
-    Re-reads the transcript from `transcript_source_uri`, selecting the sample
-    by `transcript_id` (the sample uuid) and applying the content filters in
-    `input_content`. A NULL `input_content` resolves to full content; filters
-    that are all `null` resolve to an empty transcript, as the scan saw it.
-    The transcript is read as the source stores it, without any change a
-    scanner made to it in memory.
-    A transcript yielded by a custom loader is recorded as a copy, so its row
-    is not a reference. The exception is one too large to store inline: its
-    row resolves to the source transcript, not the item the loader yielded.
+    Reads transcript `transcript_id` from `transcript_source_uri` with the
+    content filters in `input_content`, as the source stores it now. A row
+    with no `input_content` reads the full transcript.
 
     Args:
         row: A result row: a mapping of column name to value, or a row of a
             data frame.
-        transcripts: Transcripts location to resolve from instead of the
-            row's `transcript_source_uri`. Pass the scan's transcripts
-            database location when the scan read a transcript database:
-            there `transcript_source_uri` is the transcript's original
-            source (e.g. the `.eval` it was imported from), which may have
-            moved or not be readable as a transcripts location at all.
-            When the location holds `transcript_id` in more than one source
-            (an eval-set retry log carries completed samples forward under
-            their uuids), the one whose `source_uri` equals the row's
-            `transcript_source_uri` is read.
+        transcripts: Location to read from instead of the row's
+            `transcript_source_uri`. Pass the scan's transcript database when
+            the scan read one: there `transcript_source_uri` is the
+            transcript's original source.
 
     Raises:
-        ValueError: If `row` is not a reference row (`input_storage !=
-            "reference"`), the row has no `transcript_source_uri` to
-            resolve from, or `transcript_id` is not found in the source
-            (e.g. the source was replaced since the scan ran; a process that
-            opened that eval log before it was replaced still reads it
-            through its cached index, so there the read fails with a decode
-            error or returns the replacement's content instead; or the
-            source is a local transcript database location that does not
-            exist, which is not created), or `transcript_id` is in several
-            sources at the location and the row's `transcript_source_uri` is
-            not exactly one of them. Genuine read errors from the source
-            (missing log file, credentials, etc.) propagate as themselves.
+        ValueError: If `row` is not a reference row, names no source to read
+            from, or its source does not hold the transcript.
     """
     if _cell(row, "input_storage") != "reference":
         raise ValueError("row is not a reference (input_storage != 'reference')")

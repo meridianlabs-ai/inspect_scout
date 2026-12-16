@@ -567,6 +567,11 @@ def test_from_row(row: dict[str, Any], expected: InputReference) -> None:
             id="bad-content",
         ),
         pytest.param(
+            {"transcript_id": "t1", "input_content": "[1]"},
+            "unavailable",
+            id="not-filters",
+        ),
+        pytest.param(
             {"transcript_id": "t1", "input_content": ""},
             "unavailable",
             id="empty-content",

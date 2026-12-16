@@ -563,6 +563,64 @@ def test_resolve_round_trips_what_the_scanner_saw(tmp_path: Path) -> None:
     assert resolved.timelines == saw.timelines
 
 
+def test_bare_string_filter_beside_another_scanner_resolves_to_what_it_saw(
+    tmp_path: Path,
+) -> None:
+    """A filter given as a bare string is one item of the scan's shared read."""
+    from inspect_scout import resolve_input_reference
+    from inspect_scout._scanner.scanner import SCANNER_CONTENT_ATTR
+
+    seen: list[Transcript] = []
+
+    @scanner(name="bare", messages="all")
+    def bare() -> Scanner[Transcript]:
+        async def scan_fn(t: Transcript) -> Result:
+            seen.append(t)
+            return Result(value=len(t.events))
+
+        # What `llm_scanner(content=...)` does with its argument.
+        setattr(scan_fn, SCANNER_CONTENT_ATTR, TranscriptContent(events="model"))
+        return scan_fn
+
+    @scanner(name="tools", events=["tool"])
+    def tools() -> Scanner[Transcript]:
+        async def scan_fn(t: Transcript) -> Result:
+            return Result(value=len(t.events))
+
+        return scan_fn
+
+    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    status = scan(
+        scanners=[bare(), tools()],
+        transcripts=transcripts_from(logs_dir),
+        scans=str(tmp_path),
+        limit=1,
+        max_processes=1,
+        record_input="reference",
+        display="none",
+    )
+    assert status.location is not None
+    columns = (
+        "input_storage",
+        "input_content",
+        "transcript_source_uri",
+        "transcript_id",
+    )
+    (values,) = (
+        duckdb.connect()
+        .execute(
+            f"SELECT {', '.join(columns)} FROM read_parquet(?)",
+            [(Path(status.location) / "bare.parquet").as_posix()],
+        )
+        .fetchall()
+    )
+    resolved = resolve_input_reference(dict(zip(columns, values, strict=True)))
+
+    (saw,) = seen
+    assert saw.events
+    assert resolved.events == saw.events
+
+
 @pytest.mark.asyncio
 async def test_resolve_from_explicit_transcripts_location() -> None:
     """`transcripts=` overrides a stale/unreadable `transcript_source_uri`."""

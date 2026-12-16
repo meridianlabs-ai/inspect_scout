@@ -1920,13 +1920,15 @@ class ParquetTranscriptsDB(TranscriptsDB):
         assert self._location is not None
 
         # For local backends, if the location doesn't yet exist, create
-        # it (so subsequent writes succeed) and short-circuit to an empty
-        # result. Remote backends (S3/HF) don't get this treatment: we
-        # don't pre-create remote dirs, and listing errors propagate.
+        # it (so subsequent writes succeed; a read-only database has none)
+        # and short-circuit to an empty result. Remote backends (S3/HF)
+        # don't get this treatment: we don't pre-create remote dirs, and
+        # listing errors propagate.
         if not (self._is_s3() or self._is_hf()):
             location_path = UPath(self._location)
             if not location_path.exists():
-                location_path.mkdir(parents=True, exist_ok=True)
+                if not self._read_only:
+                    location_path.mkdir(parents=True, exist_ok=True)
                 return []
 
         async with AsyncFilesystem() as fs:

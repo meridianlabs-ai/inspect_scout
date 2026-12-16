@@ -1,6 +1,6 @@
 import json
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from os import PathLike
 from typing import Any, Literal, Protocol, Sequence, TypeAlias, cast
 
@@ -54,16 +54,10 @@ class TranscriptTooLargeError(Exception):
 class TranscriptTooLargeToRecordError(Exception):
     """A serialized input cell is too big for a parquet cell; the row degrades to a reference."""
 
-    def __init__(self, transcript_id: str, cell: str, size: int):
-        from .._util import constants
-
-        self.transcript_id = transcript_id
+    def __init__(self, cell: str, size: int):
+        super().__init__(cell, size)
         self.cell = cell
         self.size = size
-        super().__init__(
-            f"Transcript {transcript_id}: serialized '{cell}' is {size} bytes, "
-            f"over the {constants.RECORD_CELL_MAX_BYTES} byte parquet cell cap"
-        )
 
 
 EventType = Literal[
@@ -123,70 +117,13 @@ class TranscriptContent:
 
     def to_json(self) -> str:
         """Filters as JSON, for the results `input_content` column."""
-        return json.dumps(
-            {
-                "messages": self.messages,
-                "events": self.events,
-                "timeline": self.timeline,
-                "metadata": self.metadata,
-            },
-            # A filter may be any Sequence; json only encodes list and tuple.
-            default=list,
-        )
+        # A filter may be any Sequence; json only encodes list and tuple.
+        return json.dumps(asdict(self), default=list)
 
     @classmethod
     def from_json(cls, s: str) -> "TranscriptContent":
-        """Filters from the JSON that `to_json` writes.
-
-        Args:
-            s: JSON object of filters, as in the results `input_content` column.
-
-        Returns:
-            The filters. A filter the object leaves out is None.
-
-        Raises:
-            ValueError: If `s` is not a JSON object, is nested too deeply to
-                decode, or has a key or a value that `to_json` does not write.
-        """
-        try:
-            d = json.loads(s)
-        except RecursionError as ex:
-            raise ValueError("input_content is nested too deeply to decode") from ex
-        if not isinstance(d, dict):
-            raise ValueError(f"input_content is not a JSON object (got {s[:80]!r})")
-        filters = {
-            name: d.get(name) for name in ("messages", "events", "timeline", "metadata")
-        }
-        # A key or a value `to_json` does not write could read as a broader
-        # filter: any `metadata` but false reads the full metadata, and so
-        # does a misspelt key, which leaves it unset.
-        if unknown := sorted(d.keys() - filters.keys()):
-            raise ValueError(
-                "input_content is not a set of content filters "
-                f"(no filter is named {unknown[0]!r}; got {s[:80]!r})"
-            )
-        for name, value in filters.items():
-            if name == "metadata":
-                valid = isinstance(value, bool)
-            else:
-                # A string other than "all" is a filter given as a bare string,
-                # which a `content=` override can hold: the scan filtered by it.
-                valid = (
-                    isinstance(value, str)
-                    or (
-                        isinstance(value, list)
-                        and all(isinstance(item, str) for item in value)
-                    )
-                    or (name == "timeline" and value is True)
-                )
-            if value is not None and not valid:
-                # The text, not the value: repr() of a deeply nested value
-                # can exceed the recursion limit where decoding did not.
-                raise ValueError(
-                    f"input_content is not a set of content filters "
-                    f"({name!r} is not one; got {s[:80]!r})"
-                )
-        return cls(**filters)
+        """Filters from the JSON that `to_json` writes."""
+        return cls(**json.loads(s))
 
 
 class BytesContextManager:

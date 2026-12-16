@@ -141,16 +141,10 @@ class SerializedTranscript(BaseModel):
 
 
 class ReferenceTranscript(BaseModel):
-    """A transcript recorded by reference instead of copied into the row.
+    """A transcript recorded by reference instead of copied into the row."""
 
-    `content_json` is the content filters that reproduce the scanner's input;
-    None means they were unavailable and resolving the reference reads full
-    content.
-    """
-
-    source_uri: str | None
-    transcript_id: str
-    content_json: str | None
+    content_json: str
+    """The content filters that read the scanner's input back from the source."""
 
 
 ReportInput = ScannerInput | SerializedTranscript | ReferenceTranscript
@@ -171,6 +165,11 @@ class ResultReport(BaseModel):
 
     input: ReportInput
 
+    input_reference: ReferenceTranscript | None = None
+    """Recorded in place of a transcript `input` that is too large for a
+    parquet cell. None when reading the source would not reproduce the input
+    (a custom loader's transcript): the row then records no input."""
+
     result: Result | None
 
     validation: ResultValidation | None
@@ -190,40 +189,43 @@ class ResultReport(BaseModel):
         # input (transcript, event, or message)
         columns["input_type"] = self.input_type
         columns["input_ids"] = json.dumps(self.input_ids)
+        input_cell: bytes | bytearray | None = None
+        data_cell: bytes | bytearray | None = None
+        reference: ReferenceTranscript | None
         if isinstance(self.input, ReferenceTranscript):
-            columns["input"] = None
-            columns["input_data"] = None
-            columns["input_storage"] = "reference"
-            columns["input_content"] = self.input.content_json
+            reference = self.input
         else:
-            input_bytes, data_bytes = _serialize_input(
+            reference = None
+            input_cell, data_cell = _serialize_input(
                 self.input, self.input_type, pool_dedup=pool_dedup
             )
-            oversized = max(
-                len(input_bytes) if isinstance(input_bytes, (bytes, bytearray)) else 0,
-                len(data_bytes) if isinstance(data_bytes, (bytes, bytearray)) else 0,
-            )
-            if oversized > constants_mod.RECORD_CELL_MAX_BYTES and isinstance(
+            size = max(len(input_cell), len(data_cell or b""))
+            if size > constants_mod.RECORD_CELL_MAX_BYTES and isinstance(
                 self.input, Transcript
             ):
                 # Serialized in the parent (materialized sources), so the
-                # spool-side guard never saw it, and no content filters are
-                # available here.
+                # spool-side guard never saw it.
+                reference = self.input_reference
                 logger.warning(
                     "Transcript %s: serialized input is %d bytes, over the "
-                    "parquet cell cap; recording a reference to the source.",
+                    "parquet cell cap; recording %s.",
                     self.input.transcript_id,
-                    oversized,
+                    size,
+                    "a reference to the source"
+                    if reference
+                    else "no input (the source would not reproduce it)",
                 )
-                columns["input"] = None
-                columns["input_data"] = None
-                columns["input_storage"] = "reference"
-                columns["input_content"] = None
-            else:
-                columns["input"] = input_bytes
-                columns["input_data"] = data_bytes
-                columns["input_storage"] = "inline"
-                columns["input_content"] = None
+                input_cell = data_cell = None
+        columns["input"] = input_cell
+        columns["input_data"] = data_cell
+        columns["input_storage"] = (
+            "inline"
+            if input_cell is not None
+            else "reference"
+            if reference is not None
+            else "unavailable"
+        )
+        columns["input_content"] = reference.content_json if reference else None
 
         if self.result is not None:
             # result

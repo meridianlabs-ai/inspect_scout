@@ -79,6 +79,12 @@ def test_location_type_detects_eval_log_file() -> None:
     assert _location_type(str(eval_files[0])) == "eval_log"
 
 
+def test_a_directory_named_like_a_json_log_is_a_database(tmp_path: Path) -> None:
+    db_path = tmp_path / "archive.json"
+    db_path.mkdir()
+    assert isinstance(transcripts_db(str(db_path)), ParquetTranscriptsDB)
+
+
 @pytest.mark.asyncio
 async def test_transcripts_from_reads_a_json_format_eval_log(tmp_path: Path) -> None:
     """A single `.json` path is an eval log, not a transcript database."""

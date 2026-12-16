@@ -8,15 +8,27 @@ from collections.abc import Sequence
 
 import pytest
 from inspect_ai.model import ChatMessageUser
-from inspect_scout._scanner.result import Result, ResultReport
+from inspect_scout._scanner.result import ReferenceTranscript, Result, ResultReport
 from inspect_scout._transcript.types import Transcript, TranscriptContent
+
+_FILTERS = TranscriptContent(messages=["assistant"]).to_json()
 
 
 @pytest.mark.parametrize(
-    ("text", "storage"), [("x", "inline"), ("x" * 500, "reference")]
+    ("text", "reference", "storage", "content"),
+    [
+        ("x", _FILTERS, "inline", None),
+        ("x" * 500, _FILTERS, "reference", _FILTERS),
+        # A custom loader's transcript: the source would not reproduce it.
+        ("x" * 500, None, "unavailable", None),
+    ],
 )
 def test_parent_side_backstop_degrades_oversized_transcript(
-    monkeypatch: pytest.MonkeyPatch, text: str, storage: str
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    reference: str | None,
+    storage: str,
+    content: str | None,
 ) -> None:
     from inspect_scout._util import constants as constants_mod
 
@@ -32,6 +44,9 @@ def test_parent_side_backstop_degrades_oversized_transcript(
         input_type="transcript",
         input_ids=["t1"],
         input=transcript,
+        input_reference=(
+            ReferenceTranscript(content_json=reference) if reference else None
+        ),
         result=Result(value=True),
         validation=None,
         error=None,
@@ -40,8 +55,8 @@ def test_parent_side_backstop_degrades_oversized_transcript(
     )
     columns = report.to_df_columns()
     assert columns["input_storage"] == storage
-    assert (columns["input"] is None) == (storage == "reference")
-    assert columns["input_content"] is None
+    assert (columns["input"] is None) == (storage != "inline")
+    assert columns["input_content"] == content
 
 
 @pytest.mark.parametrize("events", [("model", "tool"), UserList(["model", "tool"])])

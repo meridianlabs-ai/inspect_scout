@@ -704,11 +704,7 @@ async def test_scanner_table_promotes_null_input_to_large_string(
     reference_result = ResultReport(
         input_type="transcript",
         input_ids=[],
-        input=ReferenceTranscript(
-            source_uri="/path/ref.log",
-            transcript_id="ref-transcript",
-            content_json=None,
-        ),
+        input=ReferenceTranscript(content_json="{}"),
         result=Result(value="ok", references=[]),
         validation=None,
         error=None,
@@ -857,9 +853,7 @@ async def test_reference_scan_records_thinned_transcript_metadata(
     reference_result = ResultReport(
         input_type="transcript",
         input_ids=[],
-        input=ReferenceTranscript(
-            source_uri="/path/to/src.log", transcript_id="ref-1", content_json=None
-        ),
+        input=ReferenceTranscript(content_json="{}"),
         result=Result(value="ok", references=[]),
         validation=None,
         error=None,

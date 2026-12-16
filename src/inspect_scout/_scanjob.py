@@ -32,7 +32,8 @@ from inspect_ai._util.registry import (
     registry_tag,
     registry_unqualified_name,
 )
-from inspect_ai.model import GenerateConfig, Model, ModelRoles, get_model
+from inspect_ai.model import GenerateConfig, Model, ModelConfig, ModelRoles, get_model
+from inspect_ai.model._model_config import model_config_to_model
 from inspect_ai.model._util import resolve_model_roles
 from jsonschema import Draft7Validator
 from typing_extensions import Unpack
@@ -578,6 +579,20 @@ def _merge_model(proj: "ProjectConfig", scanjob: ScanJob) -> None:
             base_url=scanjob._model_base_url,
             **(scanjob._model_args or {}),
         )
+
+
+def project_model_roles(proj: "ProjectConfig") -> ModelRoles | None:
+    """Realize a project's model roles, if any."""
+    return (
+        {
+            role: model_config_to_model(model)
+            if isinstance(model, ModelConfig)
+            else model
+            for role, model in proj.model_roles.items()
+        }
+        if proj.model_roles is not None
+        else None
+    )
 
 
 def _apply_simple_fallbacks(proj: "ProjectConfig", scanjob: ScanJob) -> None:

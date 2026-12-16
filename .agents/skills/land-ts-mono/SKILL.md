@@ -232,14 +232,19 @@ gate clears.
 If you can't push the gitlink bump and rebuilt dist to the fork, first ask
 the contributor to do it, with exact steps:
 
-1. Fetch and merge `main` from `meridianlabs-ai/inspect_scout` (in their
+1. Do the frontend setup in `CONTRIBUTING.md` (Git LFS and
+   `git lfs install` first: without the LFS filter the rebuilt dist is
+   committed as plain blobs and the push uploads no LFS objects).
+2. Fetch and merge `main` from `meridianlabs-ai/inspect_scout` (in their
    clone, `origin/main` is the fork's), then `uv sync --locked --extra dev`.
-2. In the submodule, check out the paired ts-mono PR head and
-   `pnpm install`, then regenerate. If `generated.ts` still changes, the
-   ts-mono PR's owner commits and pushes that first; the gitlink records
-   only the commit, so local edits can't pass `check-schema-and-types`.
-3. Point the gitlink at that ts-mono head, rebuild dist, commit and push.
-   Their own push uploads the LFS objects.
+3. In the submodule, check out the paired ts-mono PR head and
+   `pnpm install`, then regenerate (step 2 of the procedure). If
+   `generated.ts` still changes, they send the diff to the ts-mono PR's
+   owner, who pushes it; they then discard their local `generated.ts`
+   edit and check out the new head, after confirming it has the change.
+4. Point the gitlink at that ts-mono head, rebuild dist, commit the
+   gitlink, dist and `openapi.json` if it changed, and push. Their own
+   push uploads the LFS objects.
 
 That is phase 1 only. Step 4.2 needs a second bump, to the merged ts-mono
 `main` SHA with dist rebuilt there, which can need another LFS upload.

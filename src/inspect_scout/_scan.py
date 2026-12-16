@@ -32,7 +32,10 @@ from inspect_ai._util.path import pretty_path
 from inspect_ai._util.platform import platform_init as init_platform
 from inspect_ai._util.rich import clean_control_characters
 from inspect_ai.model import ModelUsage
-from inspect_ai.model._generate_config import GenerateConfig
+from inspect_ai.model._generate_config import (
+    GenerateConfig,
+    set_active_generate_config,
+)
 from inspect_ai.model._model import (
     Model,
     ModelRoles,
@@ -47,6 +50,7 @@ from inspect_ai.model._model_config import (
 from inspect_ai.model._util import resolve_model_roles
 from inspect_ai.util import span
 from inspect_ai.util._anyio import inner_exception
+from inspect_ai.util._concurrency import adaptive_active
 from pydantic import JsonValue, TypeAdapter
 from rich import box
 from rich.table import Column, Table
@@ -136,6 +140,72 @@ if TYPE_CHECKING:
 logger = getLogger(__name__)
 
 
+def certainly_single_process(*, limit: int | None, max_processes: int | None) -> bool:
+    """Will this scan certainly run in a single process?
+
+    The scan strategy is not chosen until the transcripts have been enumerated, but
+    three of its four conditions are known as soon as the options are resolved. Only
+    "there is exactly one scan to run" needs the reader.
+
+    This is deliberately one-directional: True means single-process for certain, while
+    False means "possibly multi-process" rather than "definitely multi-process". That
+    is the safe direction for the caller that uses it to decide whether adaptive
+    connections can be left enabled, since adaptive is not supported across processes.
+    """
+    return limit == 1 or max_processes == 1 or os.name == "nt"
+
+
+def resolve_connection_limit(
+    generate_config: GenerateConfig,
+    *,
+    model: Model,
+    model_roles: dict[str, Model | list[Model]] | None,
+    limit: int | None,
+    max_processes: int | None,
+    max_transcripts: int,
+) -> GenerateConfig:
+    """Fill in `max_connections` unless adaptive connections will actually activate.
+
+    `max_transcripts` is the default for `max_connections`, but supplying it
+    disables adaptive connections, which `adaptive_active()` gates on
+    `max_connections` being None.
+
+    Must run after model resolution: a pre-built `Model` is reflected back by
+    `resolve_models()` carrying its own config, which never reaches the scanjob's,
+    so adaptive can only be judged against the merged pair. Roles are included
+    because a role that cannot use adaptive still inherits `max_connections` from
+    the active config, and would otherwise fall through to its provider default or
+    the batch ceiling.
+
+    Returns a new config rather than mutating the one passed in: `get_model()` keys
+    its memo cache on the config it was handed and then stores that object as
+    `Model.config`.
+    """
+    if generate_config.max_connections is not None:
+        return generate_config
+
+    models: list[Model] = [model]
+    for role in (model_roles or {}).values():
+        models.extend(role if isinstance(role, list) else [role])
+
+    # merge the scan-wide config into each model's own; a model with no opinion
+    # inherits the scan-wide answer
+    adaptive_everywhere = all(
+        adaptive_active(
+            effective.adaptive_connections,
+            effective.max_connections,
+            effective.batch,
+        )
+        for effective in (m.config.merge(generate_config) for m in models)
+    )
+    if adaptive_everywhere and certainly_single_process(
+        limit=limit, max_processes=max_processes
+    ):
+        return generate_config
+
+    return generate_config.model_copy(update={"max_connections": max_transcripts})
+
+
 def scan(
     scanners: Scanners,
     transcripts: Transcripts | None = None,
@@ -182,7 +252,7 @@ def scan(
         model_base_url: Base URL for communicating with the model API.
         model_args: Model creation args (as a dictionary or as a path to a JSON or YAML config file).
         model_roles: Named roles for use in `get_model()`.
-        max_transcripts: Sets the number of scan workers: `max_transcripts` x scanners. A worker scans one whole transcript or one loader item (this also serves as the default value for `max_connections`). Defaults to 25.
+        max_transcripts: Sets the number of scan workers: `max_transcripts` x scanners. A worker scans one whole transcript or one loader item (this also serves as the default value for `max_connections`, unless the scan can use adaptive connections). Defaults to 25.
         max_processes: The maximum number of concurrent processes (for multiproccesing). Defaults to 4.
         limit: Limit the number of transcripts processed.
         shuffle: Shuffle the order of transcripts (pass an `int` to set a seed for shuffling).
@@ -273,7 +343,7 @@ async def scan_async(
         model_base_url: Base URL for communicating with the model API.
         model_args: Model creation args (as a dictionary or as a path to a JSON or YAML config file).
         model_roles: Named roles for use in `get_model()`.
-        max_transcripts: Sets the number of scan workers: `max_transcripts` x scanners. A worker scans one whole transcript or one loader item (this also serves as the default value for `max_connections`). Defaults to 25.
+        max_transcripts: Sets the number of scan workers: `max_transcripts` x scanners. A worker scans one whole transcript or one loader item (this also serves as the default value for `max_connections`, unless the scan can use adaptive connections). Defaults to 25.
         max_processes: The maximum number of concurrent processes (for multiproccesing). Defaults to 4.
         limit: Limit the number of transcripts processed.
         shuffle: Shuffle the order of transcripts (pass an `int` to set a seed for shuffling).
@@ -362,10 +432,6 @@ async def scan_async(
     scanjob._tags = tags or scanjob._tags
     scanjob._metadata = metadata or scanjob._metadata
 
-    # derive max_connections if not specified
-    if scanjob._generate_config.max_connections is None:
-        scanjob._generate_config.max_connections = scanjob._max_transcripts
-
     # initialize runtime context
     resolved_model, resolved_model_args, resolved_model_roles = init_scan_model_context(
         model=model or scanjob._model,
@@ -379,6 +445,21 @@ async def scan_async(
         scanjob._model = resolved_model
     scanjob._model_args = resolved_model_args
     scanjob._model_roles = resolved_model_roles
+
+    # Kept out of scanjob: a ScanJob holds the caller's own GenerateConfig, so
+    # storing the resolved copy there would leave the derived cap on the job and
+    # the next scan through it would inherit this scan's limit.
+    resolved_generate_config = resolve_connection_limit(
+        scanjob._generate_config,
+        model=resolved_model,
+        model_roles=resolved_model_roles,
+        limit=scanjob._limit,
+        max_processes=scanjob._max_processes,
+        max_transcripts=scanjob._max_transcripts,
+    )
+    # init_scan_model_context() published the pre-resolution config; republish the
+    # resolved one so spawned workers get it too
+    set_active_generate_config(resolved_generate_config)
 
     scan = await create_scan(scanjob)
     if dry_run:
@@ -499,10 +580,22 @@ async def scan_resume_async(
     generate_config = models.generate_config
     if generate_config is None and models.model is not None:
         generate_config = models.model.config
-    init_scan_model_context(
+    resolved_model, _, resolved_model_roles = init_scan_model_context(
         model=model_config_to_model(models.model) if models.model else None,
         model_config=generate_config,
         model_roles=model_roles_config_to_model_roles(models.model_roles),
+    )
+    # a scan that ran adaptively recorded no max_connections, so re-derive for
+    # the resuming host rather than inheriting the absence of a limit
+    set_active_generate_config(
+        resolve_connection_limit(
+            generate_config or GenerateConfig(),
+            model=resolved_model,
+            model_roles=resolved_model_roles,
+            limit=scan.spec.options.limit,
+            max_processes=scan.spec.options.max_processes,
+            max_transcripts=scan.spec.options.max_transcripts,
+        )
     )
 
     # create recorder and scan
@@ -789,11 +882,9 @@ async def _scan_async_inner(
                     "yes",
                 )
                 # are we running single process?
-                single_process = (
-                    total_scans == 1
-                    or scan.spec.options.limit == 1
-                    or scan.spec.options.max_processes == 1
-                    or os.name == "nt"
+                single_process = total_scans == 1 or certainly_single_process(
+                    limit=scan.spec.options.limit,
+                    max_processes=scan.spec.options.max_processes,
                 )
 
                 # set strategy accordingly

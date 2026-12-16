@@ -11,8 +11,16 @@ from inspect_ai._util.file import FileInfo
 from inspect_ai._util.kvstore import KVStore
 from inspect_ai.analysis import samples_df
 from inspect_ai.log._file import EvalLogInfo
-from inspect_scout._transcript.caching import samples_df_with_caching
+from inspect_scout._scanspec import ScanTranscripts
+from inspect_scout._transcript import caching
+from inspect_scout._transcript.caching import (
+    _resolve_logs,
+    _resolve_logs_async,
+    samples_df_with_caching,
+)
 from inspect_scout._transcript.eval_log import TranscriptColumns
+from inspect_scout._transcript.factory import transcripts_from_snapshot
+from inspect_scout._util.constants import TRANSCRIPT_SOURCE_EVAL_LOG
 
 LOGS_DIR = Path(__file__).parent.parent / "recorder" / "logs"
 
@@ -521,3 +529,32 @@ def test_dataframe_cache_roundtrip(mock_filesystem: Mock) -> None:
     assert reader.call_count == 1
     pd.testing.assert_frame_equal(first, fresh, check_dtype=False)
     pd.testing.assert_frame_equal(second, fresh, check_dtype=False)
+
+
+@pytest.mark.asyncio
+async def test_resolve_logs_async_matches_the_sync_resolution() -> None:
+    logs = [str(LOGS_DIR)]
+    assert await _resolve_logs_async(logs) == _resolve_logs(logs)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_restore_does_not_nest_a_coroutine_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Restoring a snapshot from async code must not start a nested runner.
+
+    `run_coroutine` nests `asyncio.run` inside the running loop, and the
+    nested run can drain handles the outer iteration has already counted,
+    killing the resume loop with `IndexError: pop from an empty deque`.
+    """
+
+    def nested(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("snapshot restore nested a coroutine runner")
+
+    monkeypatch.setattr(caching, "run_coroutine", nested)
+
+    log = next(LOGS_DIR.glob("*.eval")).resolve()
+    snapshot = ScanTranscripts(
+        type=TRANSCRIPT_SOURCE_EVAL_LOG, transcript_ids={"x": str(log)}
+    )
+    assert await transcripts_from_snapshot(snapshot) is not None

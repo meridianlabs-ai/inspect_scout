@@ -63,7 +63,7 @@ from .._transcript.transcripts import Transcripts
 from .._util import constants as constants_mod
 from .._util.caching_async_zip import CachingAsyncZipReader
 from .._util.constants import TRANSCRIPT_SOURCE_EVAL_LOG
-from .caching import samples_df_with_caching
+from .caching import samples_df_with_caching, samples_df_with_caching_async
 from .database.database import TranscriptsView
 from .database.schema import reserved_columns
 from .handle import (
@@ -145,7 +145,7 @@ class _OwnedZipStreamContextManager:
 class EvalLogTranscripts(Transcripts):
     """Collection of transcripts for scanning."""
 
-    def __init__(self, logs: Logs | ScanTranscripts) -> None:
+    def __init__(self, logs: "Logs | pd.DataFrame | ScanTranscripts") -> None:
         super().__init__()
 
         if isinstance(logs, ScanTranscripts):
@@ -169,6 +169,18 @@ class EvalLogTranscripts(Transcripts):
     def from_snapshot(snapshot: ScanTranscripts) -> Transcripts:
         """Restore transcripts from a snapshot."""
         return EvalLogTranscripts(snapshot)
+
+    @staticmethod
+    async def from_snapshot_async(snapshot: ScanTranscripts) -> Transcripts:
+        """Restore transcripts from a snapshot, for a caller with a running loop.
+
+        The synchronous form indexes the logs in `__init__`, which reaches
+        `run_coroutine()`; nesting that inside a running loop can kill it
+        (#912). This awaits the indexing and hands the frame to the
+        constructor instead. Not on `Transcripts`: the database restore path
+        never reaches `run_coroutine`, so it would be a no-op override.
+        """
+        return EvalLogTranscripts(await _logs_df_from_snapshot_async(snapshot))
 
 
 class EvalLogTranscriptsReader(TranscriptsReader):
@@ -222,27 +234,34 @@ class EvalLogTranscriptsReader(TranscriptsReader):
 
 
 def _logs_df_from_snapshot(snapshot: ScanTranscripts) -> "pd.DataFrame":
+    logs, sample_ids = _snapshot_logs_and_ids(snapshot)
+    return _snapshot_samples(_index_logs(logs), sample_ids)
+
+
+async def _logs_df_from_snapshot_async(snapshot: ScanTranscripts) -> "pd.DataFrame":
+    """`_logs_df_from_snapshot` awaiting the indexing rather than nesting it."""
+    logs, sample_ids = _snapshot_logs_and_ids(snapshot)
+    return _snapshot_samples(await _index_logs_async(logs), sample_ids)
+
+
+def _snapshot_logs_and_ids(snapshot: ScanTranscripts) -> tuple[list[str], Any]:
+    """The logs a snapshot must re-index, and the sample ids to keep from them."""
     import pandas as pd
 
-    # read legacy format that included the full datasets
+    # legacy format carried the full dataset, so the logs come from its rows
     if snapshot.fields and snapshot.data:
-        # Read CSV data from snapshot
         snapshot_df = pd.read_csv(io.StringIO(snapshot.data))
+        return snapshot_df["log"].unique().tolist(), snapshot_df["sample_id"]
 
-        # determine unique logs, re-read, then filter on sample_id
-        snapshot_logs = snapshot_df["log"].unique().tolist()
-        df = _index_logs(snapshot_logs)
-        if df.columns.empty:
-            return df
-        return df[df["sample_id"].isin(snapshot_df["sample_id"])]
+    logs = {v for v in snapshot.transcript_ids.values() if v is not None}
+    return list(logs), snapshot.transcript_ids.keys()
 
-    else:
-        # re-read from index (which will be cached) then filter
-        logs = {v for v in snapshot.transcript_ids.values() if v is not None}
-        df = _index_logs(list(logs))
-        if df.columns.empty:
-            return df
-        return df[df["sample_id"].isin(snapshot.transcript_ids.keys())]
+
+def _snapshot_samples(df: "pd.DataFrame", sample_ids: Any) -> "pd.DataFrame":
+    """The indexed samples the snapshot selected."""
+    if df.columns.empty:
+        return df
+    return df[df["sample_id"].isin(sample_ids)]
 
 
 class EvalLogTranscriptsView(TranscriptsView):
@@ -798,6 +817,21 @@ def _index_logs(logs: Logs) -> pd.DataFrame:
             return df
 
         return samples_df_with_caching(read_samples, logs)
+
+
+async def _index_logs_async(logs: Logs) -> pd.DataFrame:
+    """`_index_logs` awaiting the log expansion rather than nesting it."""
+    from inspect_scout._display._display import display
+
+    with display().text_progress("Indexing", True) as progress:
+
+        def read_samples(path: str) -> pd.DataFrame:
+            with trace_action(logger, "Scout Eval Log Index", f"Indexing {path}"):
+                df = _read_samples([path])
+            progress.update(path)
+            return df
+
+        return await samples_df_with_caching_async(read_samples, logs)
 
 
 def _read_samples(paths: list[str]) -> pd.DataFrame:

@@ -1,9 +1,11 @@
 """Model roles from a project's scout.yaml reach the scan."""
 
+import asyncio
 import os
 from pathlib import Path
 from typing import Any
 
+import inspect_scout._scan
 import pytest
 from click.testing import CliRunner
 from inspect_ai.model import get_model
@@ -17,9 +19,11 @@ from inspect_scout import (
 )
 from inspect_scout._cli.main import scout
 from inspect_scout._project import ProjectConfig
-from inspect_scout._scan import scan_async
+from inspect_scout._scan import scan_async, scan_resume_async
 from inspect_scout._scanjob import ScanJob, merge_project_into_scanjob
 from inspect_scout._scanresults import scan_results_df
+
+from tests.helpers import temp_active_scans_store
 
 LOGS_DIR = Path(__file__).resolve().parent.parent / "recorder" / "logs"
 
@@ -62,6 +66,16 @@ def role_credentials() -> Scanner[Transcript]:
                 ]
             )
         )
+
+    return scan
+
+
+@scanner(messages="all")
+def role_model_failing_once(marker: str) -> Scanner[Transcript]:
+    async def scan(transcript: Transcript) -> Result:
+        if not Path(marker).exists():
+            raise RuntimeError("Transient scanner failure")
+        return Result(value=str(get_model(role="grader")))
 
     return scan
 
@@ -296,3 +310,99 @@ def test_local_project_file_keeps_role_credentials(
     assert list(values) == ["key-secret region-secret header-secret"]
     scan_json = (Path(status.location) / "_scan.json").read_text()
     assert "secret" not in scan_json
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dry_run_roles", "scan_roles", "expected"),
+    [
+        pytest.param(None, {}, "mockllm/default", id="empty-override-during-dry-run"),
+        pytest.param(
+            {"grader": "mockllm/override"},
+            None,
+            "mockllm/project",
+            id="project-during-dry-run-override",
+        ),
+    ],
+)
+async def test_overlapping_dry_run_and_scan_keep_own_roles(
+    project_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dry_run_roles: dict[str, str] | None,
+    scan_roles: dict[str, str] | None,
+    expected: str,
+) -> None:
+    (project_dir / "scout.yaml").write_text("model: mockllm/default\n" + PROJECT_ROLE)
+
+    # hold the dry run in its preview, and the scan in its scanner, so that the
+    # dry run starts first and finishes while the scan is still running
+    in_dry_run, release_dry_run = asyncio.Event(), asyncio.Event()
+    in_scanner, release_scanner = asyncio.Event(), asyncio.Event()
+    scan_dry_run = inspect_scout._scan._scan_dry_run
+
+    async def held_dry_run(scan: Any) -> Any:
+        in_dry_run.set()
+        await release_dry_run.wait()
+        return await scan_dry_run(scan)
+
+    monkeypatch.setattr(inspect_scout._scan, "_scan_dry_run", held_dry_run)
+
+    @scanner(name="role_model", messages="all")
+    def held_role_model() -> Scanner[Transcript]:
+        async def scan(transcript: Transcript) -> Result:
+            grader = str(get_model(role="grader"))
+            in_scanner.set()
+            await release_scanner.wait()
+            return Result(value=grader)
+
+        return scan
+
+    job = ScanJob(scanners=[held_role_model()])
+
+    async def run(scans: str, **kwargs: Any) -> None:
+        await scan_async(
+            job,
+            transcripts=transcripts_from(LOGS_DIR),
+            scans=str(project_dir / scans),
+            limit=1,
+            max_processes=1,
+            **kwargs,
+        )
+
+    dry_run = asyncio.create_task(run("dry", model_roles=dry_run_roles, dry_run=True))
+    await in_dry_run.wait()
+    during = asyncio.create_task(run("during", model_roles=scan_roles))
+    await in_scanner.wait()
+    release_dry_run.set()
+    await dry_run
+    release_scanner.set()
+    await during
+    await run("after")
+
+    assert _role_values(project_dir / "during") == [expected]
+    assert _role_values(project_dir / "after") == ["mockllm/project"]
+
+
+@pytest.mark.asyncio
+async def test_caller_role_context_restored_after_resume(
+    project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SCOUT_SCANBUFFER_DIR", str(project_dir / "buffer"))
+    (project_dir / "scout.yaml").write_text("model: mockllm/default\n" + PROJECT_ROLE)
+    marker = project_dir / "recovered"
+
+    with temp_active_scans_store():
+        status = await scan_async(
+            [role_model_failing_once(str(marker))],
+            transcripts=transcripts_from(LOGS_DIR),
+            scans=str(project_dir / "scans"),
+            limit=1,
+            max_processes=1,
+        )
+        assert not status.complete
+        marker.touch()
+        resumed = await scan_resume_async(status.location)
+
+    assert resumed.complete
+    grader = get_model(role="grader", default="mockllm/fallback")
+    assert str(grader) == "mockllm/fallback"

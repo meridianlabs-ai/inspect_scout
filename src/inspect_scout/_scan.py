@@ -1,7 +1,7 @@
 import json
 import os
 import traceback
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from functools import partial
 from logging import getLogger
 from pathlib import Path
@@ -12,6 +12,7 @@ from typing import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Iterator,
     Mapping,
     Sequence,
     cast,
@@ -368,31 +369,22 @@ async def scan_async(
     if scanjob._generate_config.max_connections is None:
         scanjob._generate_config.max_connections = scanjob._max_transcripts
 
-    # this call's roles (override or project) must not outlive it, neither on
-    # a job that may be reused nor in the caller's model context
-    caller_model_roles = active_model_roles()
-    job_model_roles = scanjob._model_roles
-    try:
-        # initialize runtime context
-        roles_from_project = model_roles is None and scanjob._model_roles is None
-        resolved_model, resolved_model_args, resolved_model_roles = (
-            init_scan_model_context(
-                model=model or scanjob._model,
-                model_config=scanjob._generate_config,
-                model_base_url=model_base_url or scanjob._model_base_url,
-                model_args=model_args or scanjob._model_args,
-                model_roles=project_model_roles(scanjob)
-                if roles_from_project
-                else model_roles or scanjob._model_roles,
-            )
-        )
+    # initialize runtime context; the effective roles are local to this call
+    with scan_model_context(
+        model=model or scanjob._model,
+        model_config=scanjob._generate_config,
+        model_base_url=model_base_url or scanjob._model_base_url,
+        model_args=model_args or scanjob._model_args,
+        model_roles=project_model_roles(scanjob)
+        if model_roles is None and scanjob._model_roles is None
+        else model_roles or scanjob._model_roles,
+    ) as (resolved_model, resolved_model_args, resolved_model_roles):
         # only set the scanjob model if we have one
         if str(resolved_model) != "none/none":
             scanjob._model = resolved_model
         scanjob._model_args = resolved_model_args
-        scanjob._model_roles = resolved_model_roles
 
-        scan = await create_scan(scanjob)
+        scan = await create_scan(scanjob, resolved_model_roles)
         if dry_run:
             return await _scan_dry_run(scan)
 
@@ -402,9 +394,6 @@ async def scan_async(
         return await _scan_async(
             scan=scan, recorder=recorder, fail_on_error=fail_on_error
         )
-    finally:
-        scanjob._model_roles = job_model_roles
-        init_model_roles(caller_model_roles)
 
 
 def scan_resume(
@@ -516,16 +505,17 @@ async def scan_resume_async(
     generate_config = models.generate_config
     if generate_config is None and models.model is not None:
         generate_config = models.model.config
-    init_scan_model_context(
+    with scan_model_context(
         model=model_config_to_model(models.model) if models.model else None,
         model_config=generate_config,
         model_roles=model_roles_config_to_model_roles(models.model_roles),
-    )
-
-    # create recorder and scan
-    recorder = scan_recorder_for_location(scan_location)
-    await recorder.resume(scan_location)
-    return await _scan_async(scan=scan, recorder=recorder, fail_on_error=fail_on_error)
+    ):
+        # create recorder and scan
+        recorder = scan_recorder_for_location(scan_location)
+        await recorder.resume(scan_location)
+        return await _scan_async(
+            scan=scan, recorder=recorder, fail_on_error=fail_on_error
+        )
 
 
 def scan_complete(
@@ -1017,6 +1007,28 @@ def init_environment() -> None:
 
 
 _initialized_environment: bool = False
+
+
+@contextmanager
+def scan_model_context(
+    model: str | Model | None = None,
+    model_config: GenerateConfig | None = None,
+    model_base_url: str | None = None,
+    model_args: dict[str, Any] | str | None = None,
+    model_roles: ModelRoles | None = None,
+) -> Iterator[tuple[Model, dict[str, Any], dict[str, Model | list[Model]] | None]]:
+    """Bind the scan's model context, restoring the caller's model roles on exit."""
+    caller_model_roles = active_model_roles()
+    try:
+        yield init_scan_model_context(
+            model=model,
+            model_config=model_config,
+            model_base_url=model_base_url,
+            model_args=model_args,
+            model_roles=model_roles,
+        )
+    finally:
+        init_model_roles(caller_model_roles)
 
 
 def init_scan_model_context(

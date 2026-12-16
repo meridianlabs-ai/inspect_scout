@@ -17,6 +17,7 @@ from .._query import Column, Query, ScalarValue
 from .._query.condition import Condition as ConditionType
 from .._query.condition_sql import condition_from_sql
 from .._query.order_by import OrderBy
+from .._transcript.database.database import _TranscriptRow
 from .._transcript.database.factory import transcripts_view
 from .._transcript.types import TranscriptInfo
 from ._api_v2_types import (
@@ -64,9 +65,9 @@ def create_transcripts_router() -> APIRouter:
 
             async with transcripts_view(transcripts_dir) as view:
                 count = await view.count(Query(where=ctx.filter_conditions or []))
-                results = [
-                    t
-                    async for t in view.select(
+                rows = [
+                    row
+                    async for row in view._select_rows(
                         Query(
                             where=ctx.conditions or [],
                             limit=ctx.limit,
@@ -76,24 +77,17 @@ def create_transcripts_router() -> APIRouter:
                 ]
 
             if ctx.needs_reverse:
-                results = list(reversed(results))
+                rows.reverse()
 
             next_cursor = None
-            if (
-                body
-                and body.pagination
-                and len(results) == body.pagination.limit
-                and results
-            ):
-                edge = (
-                    results[-1]
-                    if body.pagination.direction == "forward"
-                    else results[0]
-                )
+            if body and body.pagination and len(rows) == body.pagination.limit and rows:
+                edge = rows[-1] if body.pagination.direction == "forward" else rows[0]
                 next_cursor = _build_transcripts_cursor(edge, ctx.order_columns)
 
             return TranscriptsResponse(
-                items=results, total_count=count, next_cursor=next_cursor
+                items=[row.info for row in rows],
+                total_count=count,
+                next_cursor=next_cursor,
             )
         except FileNotFoundError:
             return TranscriptsResponse(items=[], total_count=0, next_cursor=None)
@@ -239,7 +233,7 @@ def create_transcripts_router() -> APIRouter:
 
 
 def _build_transcripts_cursor(
-    transcript: TranscriptInfo,
+    row: _TranscriptRow,
     order_columns: Sequence[OrderBy],
 ) -> dict[str, Any]:
     """Build cursor from transcript using sort columns.
@@ -248,16 +242,17 @@ def _build_transcripts_cursor(
     read raw: `LazyJSONDict.get()` would parse JSON values (which the DB
     compares as strings) and cache the parsed value into the response row.
     """
+    transcript = row.info
     fields = type(transcript).model_fields
-    cursor = {
-        ob.column: getattr(transcript, ob.column)
-        if ob.column in fields
-        else dict.get(transcript.metadata, ob.column)
-        for ob in order_columns
-    }
-    # Re-encoding structured scores can change the text the database sorted.
-    if "score" in cursor:
-        cursor["score"] = getattr(transcript, "_score_json", cursor["score"])
+    cursor: dict[str, Any] = {}
+    for ob in order_columns:
+        column = ob.column
+        if column == "score":
+            cursor[column] = row.stored_score
+        elif column in fields:
+            cursor[column] = getattr(transcript, column)
+        else:
+            cursor[column] = dict.get(transcript.metadata, column)
     return cursor
 
 

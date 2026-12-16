@@ -1,6 +1,6 @@
 import abc
 from types import TracebackType
-from typing import AsyncIterable, AsyncIterator, Iterable, Type
+from typing import AsyncIterable, AsyncIterator, Iterable, NamedTuple, Type
 
 import pyarrow as pa
 from typing_extensions import Self
@@ -16,6 +16,12 @@ from ..types import (
     TranscriptInfo,
     TranscriptMessagesAndEvents,
 )
+
+
+class _TranscriptRow(NamedTuple):
+    info: TranscriptInfo
+    # Re-encoding a structured score can change the text the database sorted.
+    stored_score: ScalarValue
 
 
 class TranscriptsView(abc.ABC):

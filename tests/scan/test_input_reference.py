@@ -779,7 +779,7 @@ async def test_resolve_raises_when_transcript_is_not_in_source() -> None:
 
 
 def test_resolve_does_not_create_a_missing_database_location(tmp_path: Path) -> None:
-    """A local location that does not exist is reported, not created."""
+    """Reading from a local location that does not exist does not create it."""
     from inspect_scout import resolve_input_reference
 
     missing = tmp_path / "moved" / "db"
@@ -789,7 +789,7 @@ def test_resolve_does_not_create_a_missing_database_location(tmp_path: Path) -> 
         "transcript_id": "t1",
         "input_content": None,
     }
-    with pytest.raises(ValueError, match="does not exist"):
+    with pytest.raises(ValueError, match="not found"):
         resolve_input_reference(row, transcripts=str(missing))
     assert not missing.exists()
 

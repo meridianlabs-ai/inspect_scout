@@ -19,7 +19,7 @@ from ._recorder.recorder import (
     ScanResultsDF,
     Status,
 )
-from ._transcript.factory import _location_type, transcripts_from
+from ._transcript.factory import transcripts_from
 from ._transcript.json.reducer import (
     ATTACHMENT_PREFIX,
     ATTACHMENT_PREFIX_LEN,
@@ -167,20 +167,9 @@ async def resolve_input_reference_async(
             f"(got {got}), so the content the scanner read is unknown. Pass "
             "the column's value as stored."
         )
-    location = str(source_uri)
-    source = transcripts_from(location).where(Column("transcript_id") == transcript_id)
-    # A database reader creates a local location that does not exist. (A
-    # missing log raises FileNotFoundError when it is read.)
-    path = UPath(location)
-    if (
-        path.protocol in ("", "file", "local")
-        and not path.exists()
-        and _location_type(location) == "database"
-    ):
-        raise ValueError(
-            f"transcript {transcript_id} not found in {source_uri} "
-            "(the path does not exist)"
-        )
+    source = transcripts_from(str(source_uri)).where(
+        Column("transcript_id") == transcript_id
+    )
     async with source.reader() as reader:
         # Read the index to its end: an index left open is closed later by
         # the garbage collector, in some other task.

@@ -11,7 +11,9 @@ from types import TracebackType
 from typing import (
     Any,
     AsyncIterator,
+    Collection,
     Final,
+    NamedTuple,
     Sequence,
     TypeAlias,
     cast,
@@ -145,7 +147,7 @@ class _OwnedZipStreamContextManager:
 class EvalLogTranscripts(Transcripts):
     """Collection of transcripts for scanning."""
 
-    def __init__(self, logs: "Logs | pd.DataFrame | ScanTranscripts") -> None:
+    def __init__(self, logs: Logs | pd.DataFrame | ScanTranscripts) -> None:
         super().__init__()
 
         if isinstance(logs, ScanTranscripts):
@@ -167,7 +169,11 @@ class EvalLogTranscripts(Transcripts):
     @staticmethod
     @override
     def from_snapshot(snapshot: ScanTranscripts) -> Transcripts:
-        """Restore transcripts from a snapshot."""
+        """Restore transcripts from a snapshot.
+
+        Indexes the logs on the calling thread, which nests a coroutine
+        runner: an async caller wants `from_snapshot_async` instead (#912).
+        """
         return EvalLogTranscripts(snapshot)
 
     @staticmethod
@@ -244,20 +250,29 @@ async def _logs_df_from_snapshot_async(snapshot: ScanTranscripts) -> "pd.DataFra
     return _snapshot_samples(await _index_logs_async(logs), sample_ids)
 
 
-def _snapshot_logs_and_ids(snapshot: ScanTranscripts) -> tuple[list[str], Any]:
-    """The logs a snapshot must re-index, and the sample ids to keep from them."""
-    import pandas as pd
+class _SnapshotSelection(NamedTuple):
+    """What a snapshot selects: logs to re-index, and sample ids to keep."""
 
+    logs: list[str]
+    sample_ids: Collection[Any]
+    """Left at their source dtype: a legacy CSV can carry integer sample ids,
+    and `isin` matches by value, so coercing these to `str` would silently
+    select nothing against an integer `sample_id` column."""
+
+
+def _snapshot_logs_and_ids(snapshot: ScanTranscripts) -> _SnapshotSelection:
     # legacy format carried the full dataset, so the logs come from its rows
     if snapshot.fields and snapshot.data:
         snapshot_df = pd.read_csv(io.StringIO(snapshot.data))
-        return snapshot_df["log"].unique().tolist(), snapshot_df["sample_id"]
+        return _SnapshotSelection(
+            snapshot_df["log"].unique().tolist(), snapshot_df["sample_id"]
+        )
 
     logs = {v for v in snapshot.transcript_ids.values() if v is not None}
-    return list(logs), snapshot.transcript_ids.keys()
+    return _SnapshotSelection(list(logs), snapshot.transcript_ids.keys())
 
 
-def _snapshot_samples(df: "pd.DataFrame", sample_ids: Any) -> "pd.DataFrame":
+def _snapshot_samples(df: pd.DataFrame, sample_ids: Collection[Any]) -> pd.DataFrame:
     """The indexed samples the snapshot selected."""
     if df.columns.empty:
         return df

@@ -14,11 +14,14 @@ from inspect_ai.log._file import EvalLogInfo
 from inspect_scout._scanspec import ScanTranscripts
 from inspect_scout._transcript import caching
 from inspect_scout._transcript.caching import (
-    _resolve_logs,
-    _resolve_logs_async,
     samples_df_with_caching,
+    samples_df_with_caching_async,
 )
-from inspect_scout._transcript.eval_log import TranscriptColumns
+from inspect_scout._transcript.eval_log import (
+    EvalLogTranscripts,
+    TranscriptColumns,
+    _index_logs_async,
+)
 from inspect_scout._transcript.factory import transcripts_from_snapshot
 from inspect_scout._util.constants import TRANSCRIPT_SOURCE_EVAL_LOG
 
@@ -532,9 +535,40 @@ def test_dataframe_cache_roundtrip(mock_filesystem: Mock) -> None:
 
 
 @pytest.mark.asyncio
-async def test_resolve_logs_async_matches_the_sync_resolution() -> None:
-    logs = [str(LOGS_DIR)]
-    assert await _resolve_logs_async(logs) == _resolve_logs(logs)
+@pytest.mark.parametrize(
+    "logs_input,expected_paths,expected_rows",
+    [
+        ("s3://bucket/log.json", 1, 1),
+        (["s3://bucket/log1.json", "s3://bucket/log2.json"], 2, 2),
+        ([create_evalloginfo("s3://bucket/log.json"), "s3://bucket/log2.json"], 2, 2),
+    ],
+)
+async def test_samples_df_with_caching_async_reads_and_concatenates(
+    mock_kvstore: Mock,
+    mock_filesystem: Mock,
+    mock_reader: Mock,
+    logs_input: Any,
+    expected_paths: int,
+    expected_rows: int,
+) -> None:
+    """The async entry point normalises and reads the same inputs as the sync one."""
+    result = await samples_df_with_caching_async(mock_reader, logs_input)
+    assert len(_paths_read(mock_reader)) == expected_paths
+    assert len(result) == expected_rows
+
+
+@pytest.mark.asyncio
+async def test_samples_df_with_caching_async_empty_input(
+    mock_kvstore: Mock, mock_filesystem: Mock, mock_reader: Mock
+) -> None:
+    """Empty input short circuits before any read, as in the sync entry point."""
+    result = await samples_df_with_caching_async(mock_reader, [])
+    assert mock_reader.call_count == 0
+    assert result.empty
+
+
+def _nesting_trap(*args: Any, **kwargs: Any) -> Any:
+    raise AssertionError("snapshot restore nested a coroutine runner")
 
 
 @pytest.mark.asyncio
@@ -547,14 +581,36 @@ async def test_snapshot_restore_does_not_nest_a_coroutine_runner(
     nested run can drain handles the outer iteration has already counted,
     killing the resume loop with `IndexError: pop from an empty deque`.
     """
-
-    def nested(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("snapshot restore nested a coroutine runner")
-
-    monkeypatch.setattr(caching, "run_coroutine", nested)
-
     log = next(LOGS_DIR.glob("*.eval")).resolve()
+    sample_id = str((await _index_logs_async([str(log)]))["sample_id"].iloc[0])
+
+    monkeypatch.setattr(caching, "run_coroutine", _nesting_trap)
+
     snapshot = ScanTranscripts(
-        type=TRANSCRIPT_SOURCE_EVAL_LOG, transcript_ids={"x": str(log)}
+        type=TRANSCRIPT_SOURCE_EVAL_LOG, transcript_ids={sample_id: str(log)}
     )
-    assert await transcripts_from_snapshot(snapshot) is not None
+    transcripts = await transcripts_from_snapshot(snapshot)
+    assert isinstance(transcripts, EvalLogTranscripts)
+    assert isinstance(transcripts._logs, pd.DataFrame)
+    assert transcripts._logs["sample_id"].astype(str).tolist() == [sample_id]
+
+
+@pytest.mark.asyncio
+async def test_legacy_snapshot_restore_selects_its_rows_without_nesting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deprecated fields/data branch restores by the same async route."""
+    log = next(LOGS_DIR.glob("*.eval")).resolve()
+    sample_id = str((await _index_logs_async([str(log)]))["sample_id"].iloc[0])
+
+    monkeypatch.setattr(caching, "run_coroutine", _nesting_trap)
+
+    snapshot = ScanTranscripts(
+        type=TRANSCRIPT_SOURCE_EVAL_LOG,
+        fields=[{"name": "sample_id", "type": "string"}],
+        data=f"log,sample_id\n{log.as_posix()},{sample_id}\n",
+    )
+    transcripts = await transcripts_from_snapshot(snapshot)
+    assert isinstance(transcripts, EvalLogTranscripts)
+    assert isinstance(transcripts._logs, pd.DataFrame)
+    assert transcripts._logs["sample_id"].astype(str).tolist() == [sample_id]

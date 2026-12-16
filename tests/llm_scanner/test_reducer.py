@@ -956,3 +956,24 @@ class TestAggregateResults:
         )
 
         assert out is sentinel
+
+    @pytest.mark.anyio
+    async def test_no_results_still_go_to_the_reducer(self) -> None:
+        """Zero segments: the reducer answers, as it does for any other count."""
+        seen: list[list[Result]] = []
+
+        async def custom(group: list[Result]) -> Result:
+            seen.append(group)
+            return Result(value="from-reducer")
+
+        out = await aggregate_results(
+            results=[], timeline=False, answer="boolean", reducer=custom
+        )
+        assert seen == [[]]
+        assert out.value == "from-reducer"
+
+        # default for "boolean" is ResultReducer.any
+        default = await aggregate_results(
+            results=[], timeline=False, answer="boolean", reducer=None
+        )
+        assert default.value is False

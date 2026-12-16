@@ -965,6 +965,24 @@ async def test_timeline_messages_include_none_skips_utility() -> None:
 
 
 @pytest.mark.anyio
+async def test_timeline_messages_walks_a_scorers_span_by_default() -> None:
+    """Called directly it applies no scorer policy; `transcript_messages` does."""
+    grader = _make_timeline_span(
+        "scoring",
+        events=[_make_model_event(input=[_user2], output_content="Grader response")],
+    ).model_copy(update={"span_type": "scorers"})
+    agent = _make_timeline_span(
+        "Agent",
+        events=[_make_model_event(input=[_user1], output_content="Response")],
+        children=[grader],
+    )
+
+    results = await _collect_timeline(agent)
+
+    assert [seg.span.id for seg in results] == [agent.id, grader.id]
+
+
+@pytest.mark.anyio
 async def test_timeline_messages_include_none_skips_empty() -> None:
     """Default filter skips container spans with no direct ModelEvents."""
     child = _make_timeline_span(

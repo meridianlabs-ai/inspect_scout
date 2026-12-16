@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.7.2](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.1...0.7.2) (2026-12-16)
+
+
+### Features
+
+* add --extra-headers to scout scan ([#958](https://github.com/meridianlabs-ai/inspect_scout/issues/958)) ([886e5b6](https://github.com/meridianlabs-ai/inspect_scout/commit/886e5b6cfe014534131b87b00b0c5e27f01001bf))
+* add --seed to scout scan ([#953](https://github.com/meridianlabs-ai/inspect_scout/issues/953)) ([7392b11](https://github.com/meridianlabs-ai/inspect_scout/commit/7392b11974589dbd243c15fff20a222426ea06ed))
+* add an all reducer for boolean answers ([#934](https://github.com/meridianlabs-ai/inspect_scout/issues/934)) ([c4bffe7](https://github.com/meridianlabs-ai/inspect_scout/commit/c4bffe7884298dead62533c562ab578c5f5005ff))
+* import Codex transcripts ([#559](https://github.com/meridianlabs-ai/inspect_scout/issues/559)) ([c21dd56](https://github.com/meridianlabs-ai/inspect_scout/commit/c21dd56936d4a6d953bd3d721c08540f68bc52b6))
+* report whether a scan was interrupted on its status ([#746](https://github.com/meridianlabs-ai/inspect_scout/issues/746)) ([ac8e35d](https://github.com/meridianlabs-ai/inspect_scout/commit/ac8e35d6dada9ab7a29779ff276fd4a8c6f590f7))
+
+
+### Bug Fixes
+
+* exclude orjson (unpatched CVEs) from Scout's environments ([#969](https://github.com/meridianlabs-ai/inspect_scout/issues/969)) ([4f9b47b](https://github.com/meridianlabs-ai/inspect_scout/commit/4f9b47be89a77327cb1703c14a7da2286a366580))
+* grep_scanner reads sample metadata it never searches ([#741](https://github.com/meridianlabs-ai/inspect_scout/issues/741)) ([3e27c12](https://github.com/meridianlabs-ai/inspect_scout/commit/3e27c1297471e1904e7e14385bb918fccea3b9d1))
+* npm viewer publish refuses extra or misplaced tarball members and always uses the npm registry ([#946](https://github.com/meridianlabs-ai/inspect_scout/issues/946)) ([84b720c](https://github.com/meridianlabs-ai/inspect_scout/commit/84b720c8e913ba854293a91981fa0ee8d5f7940d))
+* preserve CSV validation identifiers ([#772](https://github.com/meridianlabs-ai/inspect_scout/issues/772)) ([35f2f94](https://github.com/meridianlabs-ai/inspect_scout/commit/35f2f940de8e32c37c09f630aa79e29edde45d33))
+* scout scan --reasoning-effort accepts none, xhigh and max ([#923](https://github.com/meridianlabs-ai/inspect_scout/issues/923)) ([8ab5ed1](https://github.com/meridianlabs-ai/inspect_scout/commit/8ab5ed1b5bb51400e48fa9865dd569203e334e36))
+* Scout works on its declared minimum, DuckDB 1.4.0 ([#956](https://github.com/meridianlabs-ai/inspect_scout/issues/956)) ([064a297](https://github.com/meridianlabs-ai/inspect_scout/commit/064a2977942ad4f52b9df444e2d40c06da044a1a))
+* streaming llm_scanner sees provider-side tool use and later choices when it builds the timeline ([#935](https://github.com/meridianlabs-ai/inspect_scout/issues/935)) ([3ca6064](https://github.com/meridianlabs-ai/inspect_scout/commit/3ca6064354645ab3567dd92510c4822a71b7b277))
+
 ## [0.7.1](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.0...0.7.1) (2026-12-08)
 
 

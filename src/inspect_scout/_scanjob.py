@@ -121,6 +121,7 @@ class ScanJob:
         self._model_args = model_args
         self._generate_config = generate_config
         self._model_roles = resolve_model_roles(model_roles)
+        self._model_role_api_keys: dict[str, Model] = {}
         self._max_transcripts = max_transcripts
         self._max_processes = max_processes
         self._limit = limit
@@ -205,7 +206,17 @@ class ScanJob:
                 config.generate_config
             )
 
-        return ScanJob(**kwargs)
+        job = ScanJob(**kwargs)
+
+        # the api_key of a role is not among the args of its model, and a
+        # multi-process scan rebuilds the model in its workers from those args
+        for role, model in (config.model_roles or {}).items():
+            if isinstance(model, ModelConfig) and "api_key" in model.args:
+                built = (job._model_roles or {}).get(role)
+                if isinstance(built, Model):
+                    job._model_role_api_keys[role] = built
+
+        return job
 
     @property
     def name(self) -> str | None:

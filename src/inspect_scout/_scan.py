@@ -41,6 +41,7 @@ from inspect_ai.model._model import (
 )
 from inspect_ai.model._model_config import (
     ModelConfig,
+    model_args_without_auth,
     model_config_to_model,
     model_roles_config_to_model_roles,
 )
@@ -365,6 +366,8 @@ async def scan_async(
     # derive max_connections if not specified
     if scanjob._generate_config.max_connections is None:
         scanjob._generate_config.max_connections = scanjob._max_transcripts
+
+    _check_model_role_args_reach_workers(scanjob, model_roles)
 
     # initialize runtime context
     resolved_model, resolved_model_args, resolved_model_roles = init_scan_model_context(
@@ -1000,6 +1003,32 @@ def init_environment() -> None:
 
 
 _initialized_environment: bool = False
+
+
+def _check_model_role_args_reach_workers(
+    scanjob: ScanJob, model_roles: ModelRoles | None
+) -> None:
+    if scanjob._max_processes == 1 or scanjob._limit == 1 or os.name == "nt":
+        return
+
+    for role, models in (model_roles or scanjob._model_roles or {}).items():
+        for model in models if isinstance(models, list) else [models]:
+            if not isinstance(model, Model):
+                continue
+            not_sent = [
+                arg
+                for arg in model.model_args
+                if arg not in model_args_without_auth(model.model_args)
+            ]
+            if scanjob._model_role_api_keys.get(role) is model:
+                not_sent.append("api_key")
+            if not_sent:
+                raise PrerequisiteError(
+                    f"Model role '{role}' sets {', '.join(sorted(not_sent))} in its "
+                    + "args, which a multi-process scan does not pass to its worker "
+                    + "processes. Provide these through the environment, or run the "
+                    + "scan in one process (--max-processes 1 or max_processes=1)."
+                )
 
 
 def init_scan_model_context(

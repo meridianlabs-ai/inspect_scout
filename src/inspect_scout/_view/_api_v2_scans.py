@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Path, Request, Response
 from fastapi import Query as QueryParam
 from fastapi.responses import StreamingResponse
 from inspect_ai._util.file import file
+from inspect_ai.model import ModelConfig
 from send2trash import send2trash
 from starlette.status import (
     HTTP_400_BAD_REQUEST,
@@ -205,6 +206,7 @@ def create_scans_router(
     )
     async def run_llm_scanner(body: ScanJobConfig) -> ScanStatus:
         """Run an llm_scanner scan via subprocess."""
+        _reject_model_role_credentials(body)
         proc, temp_path, _stdout_lines, stderr_lines = _spawn_scan_subprocess(body)
         pid = proc.pid
 
@@ -459,6 +461,34 @@ def _tee_pipe(
         dest.buffer.flush()
         accumulator.append(line)
     pipe.close()
+
+
+def _reject_model_role_credentials(config: ScanJobConfig) -> None:
+    # the job file written for the subprocess holds the serialized config,
+    # which drops or redacts credentials
+    for role, model in (config.model_roles or {}).items():
+        if not isinstance(model, ModelConfig):
+            continue
+        written = model.model_dump()
+        changed = [
+            f"args.{arg}"
+            for arg, value in model.args.items()
+            if arg not in written["args"] or written["args"][arg] != value
+        ]
+        changed += [
+            f"config.{field}"
+            for field, value in model.config.model_dump().items()
+            if written["config"][field] != value
+        ]
+        if written["base_url"] != model.base_url:
+            changed.append("base_url")
+        if changed:
+            raise HTTPException(
+                status_code=HTTP_400_BAD_REQUEST,
+                detail=f"Model role '{role}' has settings ({', '.join(changed)}) that "
+                + "are dropped or redacted when the job is passed to the scan. "
+                + "Provide them through the environment of the server.",
+            )
 
 
 def _spawn_scan_subprocess(

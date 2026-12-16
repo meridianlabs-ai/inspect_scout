@@ -5,9 +5,11 @@ import os
 from pathlib import Path
 
 import pytest
-from click.testing import CliRunner
-from inspect_ai.model import Model
+from click.testing import CliRunner, Result
+from inspect_ai._util.error import PrerequisiteError
+from inspect_ai.model import Model, ModelConfig, get_model
 from inspect_scout._cli.main import scout
+from inspect_scout._scan import _check_model_role_args_reach_workers
 from inspect_scout._scanjob import ScanJob, scanjob_from_config_file
 from inspect_scout._scanjob_config import ScanJobConfig
 from inspect_scout._scanresults import scan_results_df
@@ -128,3 +130,104 @@ def test_scan_job_file_with_model_config_role(
     grader = json.loads(scan_json)["model_roles"]["grader"]
     assert grader["model"] == "mockllm/grader"
     assert grader["config"]["extra_headers"] == {"X-Api-Key": "<redacted>"}
+
+
+MARKER_SCANNER = """\
+from pathlib import Path
+
+from inspect_scout import Result, Scanner, Transcript, scanner
+
+
+@scanner(messages="all")
+def marker() -> Scanner[Transcript]:
+    async def scan(transcript: Transcript) -> Result:
+        Path("scanned").touch()
+        return Result(value=True)
+
+    return scan
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="scans run in one process on Windows")
+@pytest.mark.parametrize(
+    "model, role_args, named",
+    [
+        pytest.param("openai/gpt-4o-mini", "api_key: job-key", "api_key", id="api-key"),
+        pytest.param("mockllm/model", "aws_region: job-region", "aws_region", id="aws"),
+    ],
+)
+def test_multi_process_scan_refuses_role_args_workers_would_lose(
+    model: str,
+    role_args: str,
+    named: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("")
+    for name in list(os.environ):
+        if name.startswith("SCOUT_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+    (tmp_path / "scanner.py").write_text(MARKER_SCANNER)
+    (tmp_path / "job.yaml").write_text(
+        "scanners:\n  - name: marker\n    file: scanner.py\n"
+        f"transcripts: {LOGS_DIR}\n"
+        f"model_roles:\n  grader:\n    model: {model}\n"
+        f"    args:\n      {role_args}\n"
+    )
+    job = scanjob_from_config_file(tmp_path / "job.yaml")
+    assert job.model_roles is not None
+    grader = job.model_roles["grader"]
+    assert isinstance(grader, Model)
+    if named == "api_key":
+        assert grader.api.api_key == "job-key"
+
+    def scan(*options: str) -> Result:
+        return CliRunner().invoke(
+            scout,
+            ["scan", "job.yaml", "--scans", "scans", "--display", "none", *options],
+        )
+
+    refused = scan("--limit", "2", "--max-processes", "2")
+    message = f"{refused.output}{refused.exception}"
+    assert refused.exit_code != 0
+    assert "Model role 'grader'" in message and named in message
+    assert "--max-processes 1" in message
+    assert "job-" not in message
+    assert not (tmp_path / "scanned").exists()
+    assert not (tmp_path / "scans").exists()
+
+    replaced = scan(
+        "--limit", "2", "--max-processes", "2", "--model-role", "grader=mockllm/other"
+    )
+    assert replaced.exit_code == 0, replaced.output
+
+    one_process = scan("--limit", "2", "--max-processes", "1")
+    assert one_process.exit_code == 0, one_process.output
+    for file in (tmp_path / "scans").rglob("*"):
+        if file.is_file():
+            assert b"job-" not in file.read_bytes()
+
+
+def test_multi_process_scan_checks_the_role_models_in_use() -> None:
+    config = ScanJobConfig(
+        scanners={},
+        model_roles={
+            "grader": ModelConfig(model="mockllm/model", args={"api_key": "k"})
+        },
+    )
+    job = ScanJob.from_config(config)
+    _check_model_role_args_reach_workers(job, {"grader": "mockllm/other"})
+    with pytest.raises(PrerequisiteError, match="grader.*api_key"):
+        _check_model_role_args_reach_workers(job, None)
+
+    job._model_roles = {"grader": get_model("mockllm/other", memoize=False)}
+    _check_model_role_args_reach_workers(job, None)
+
+    built = get_model("mockllm/model", memoize=False, aws_region="r")
+    with pytest.raises(PrerequisiteError, match="judge.*aws_region"):
+        _check_model_role_args_reach_workers(job, {"judge": built})
+
+    job._max_processes = 1
+    _check_model_role_args_reach_workers(job, {"judge": built})

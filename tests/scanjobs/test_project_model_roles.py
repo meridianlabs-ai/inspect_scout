@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import inspect_scout._cli.scan
 import inspect_scout._scan
 import pytest
 from click.testing import CliRunner
@@ -483,3 +484,69 @@ def test_preview_during_scan_keeps_scan_project_roles(
     values = scan_results_df(status.location).scanners["role_model"]["value"]
     assert list(values) == ["mockllm/first"]
     assert _saved_roles(status)["grader"]["model"] == "mockllm/first"
+
+
+def _scan_cli(project_dir: Path, *args: str) -> Any:
+    return CliRunner().invoke(
+        scout,
+        [
+            "scan",
+            "job.yaml",
+            "-T",
+            str(LOGS_DIR),
+            "--scans",
+            str(project_dir / "scans"),
+            "--limit",
+            "1",
+            "--max-processes",
+            "1",
+            "--display",
+            "none",
+            *args,
+        ],
+        catch_exceptions=False,
+    )
+
+
+def test_cli_model_role_without_assignment_is_usage_error(project_dir: Path) -> None:
+    (project_dir / "scout.yaml").write_text("model: mockllm/default\n")
+    (project_dir / "job.yaml").write_text(
+        "scanners:\n  - name: role_model\n    file: scanner.py\n"
+        "model_roles:\n  grader: mockllm/job\n"
+    )
+
+    result = _scan_cli(project_dir, "--model-role", "grader")
+
+    assert result.exit_code == 2, result.output
+    assert "--model-role" in result.output
+    assert not (project_dir / "scans").exists()
+
+
+def test_cli_chooses_roles_from_one_project_read(
+    project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SCOUT_SCAN_MODEL_ROLE", "grader=mockllm/env")
+    (project_dir / "scout.yaml").write_text("model: mockllm/default\n" + PROJECT_ROLE)
+    (project_dir / "job.yaml").write_text(
+        "scanners:\n  - name: role_model\n    file: scanner.py\n"
+    )
+
+    # remove the project's role after the CLI has read the project, before
+    # the scan reads it again
+    parse_validation = inspect_scout._cli.scan._parse_validation
+
+    def remove_project_role(validation: Any) -> Any:
+        (project_dir / "scout.yaml").write_text("model: mockllm/default\n")
+        return parse_validation(validation)
+
+    monkeypatch.setattr(
+        inspect_scout._cli.scan, "_parse_validation", remove_project_role
+    )
+
+    result = _scan_cli(project_dir)
+
+    assert result.exit_code == 0, result.output
+    assert _role_values(project_dir / "scans") == ["mockllm/project"]
+    (scan_dir,) = (project_dir / "scans").iterdir()
+    saved = json.loads((scan_dir / "_scan.json").read_text())["model_roles"]
+    assert saved["grader"]["model"] == "mockllm/project"

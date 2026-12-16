@@ -33,6 +33,7 @@ from .._scan import scan
 from .._scanjob import (
     ScanJob,
     merge_project_into_scanjob,
+    project_model_roles,
     scanjob_from_cli_spec,
     scanjob_from_file,
 )
@@ -621,17 +622,25 @@ def scan_command(
         parse_cli_config(m, model_config),
         scanjob.model_args,
     )
-    # choose before parsing (parsing can load a provider); None leaves the
-    # job's or project's roles to scan()
+    # choose the source before parsing it (parsing can load a provider): the
+    # flag, then the job's roles (None leaves them to scan()), then the
+    # project's roles from this project read, then the environment
     model_role_source = ctx.get_parameter_source("model_role")
     if model_role_source == ParameterSource.ENVIRONMENT:
         _scan_environment_variable_warning("model_role")
-    scan_model_roles: ModelRoles | None = (
-        parse_model_role_cli_args(model_role)
-        if model_role_source == ParameterSource.COMMANDLINE
-        or (scanjob.model_roles is None and project.model_roles is None)
-        else None
-    )
+    scan_model_roles: ModelRoles | None = None
+    if model_role_source == ParameterSource.COMMANDLINE:
+        if any("=" not in binding for binding in model_role or ()):
+            raise click.BadParameter(
+                "Expected role=model, e.g. --model-role grader=openai/gpt-4o.",
+                param_hint="'--model-role'",
+            )
+        scan_model_roles = parse_model_role_cli_args(model_role)
+    elif scanjob.model_roles is None:
+        if project.model_roles is not None:
+            scan_model_roles = project_model_roles(project)
+        elif model_role:
+            scan_model_roles = parse_model_role_cli_args(model_role)
 
     # resolve cache
     cache_config: bool | CachePolicy | None = None

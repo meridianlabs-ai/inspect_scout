@@ -129,8 +129,6 @@ transcript = resolve_input_reference(row)
 
 In async code, use `resolve_input_reference_async()` from `inspect_scout.aio`. A row that is not a reference raises a `ValueError`. A remote log is first copied whole to a local temporary directory, as a scan copies it, and the copy is removed when the process exits; set `SCOUT_DISABLE_REMOTE_FILE_CACHE=1` to read the log in place.
 
-The row must include the `input_content` column, whether or not its value is NULL: a row without it (for example from a query that selects only some columns) raises a `ValueError` rather than resolving to full content. So does a value that is neither NULL nor the JSON string as stored (for example one already decoded into a mapping).
-
 If the scan read a transcript database, `transcript_source_uri` is each transcript's original source (e.g. the `.eval` it was imported from) rather than the database. Pass the database location instead with `resolve_input_reference(row, transcripts="<database location>")`.
 
 A location passed as `transcripts` can hold the row's `transcript_id` in more than one source: a retry of an eval set writes a new log that carries completed samples forward under their uuids. The source whose URI equals the row's `transcript_source_uri` is then the one read. If none does, `resolve_input_reference()` raises a `ValueError` that names the sources, so that you can pass a narrower location.

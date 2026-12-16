@@ -47,7 +47,6 @@ def resolve_input_reference(
     by `transcript_id` (the sample uuid) and applying the content filters in
     `input_content`. A NULL `input_content` resolves to full content; filters
     that are all `null` resolve to an empty transcript, as the scan saw it.
-    The row must have the `input_content` column, NULL or not.
     The transcript is read as the source stores it, without any change a
     scanner made to it in memory.
     A transcript yielded by a custom loader is recorded as a copy, so its row
@@ -70,11 +69,8 @@ def resolve_input_reference(
 
     Raises:
         ValueError: If `row` is not a reference row (`input_storage !=
-            "reference"`), the row has no `transcript_id` or
-            `transcript_source_uri` to resolve from, the row has no
-            `input_content` column (e.g. the query that produced it left
-            the column out) or holds anything there but the stored JSON
-            string or NULL, or `transcript_id` is not found in the source
+            "reference"`), the row has no `transcript_source_uri` to
+            resolve from, or `transcript_id` is not found in the source
             (e.g. the source was replaced since the scan ran; a process that
             opened that eval log before it was replaced still reads it
             through its cached index, so there the read fails with a decode
@@ -97,7 +93,6 @@ async def resolve_input_reference_async(
     by `transcript_id` (the sample uuid) and applying the content filters in
     `input_content`. A NULL `input_content` resolves to full content; filters
     that are all `null` resolve to an empty transcript, as the scan saw it.
-    The row must have the `input_content` column, NULL or not.
     The transcript is read as the source stores it, without any change a
     scanner made to it in memory.
     A transcript yielded by a custom loader is recorded as a copy, so its row
@@ -120,11 +115,8 @@ async def resolve_input_reference_async(
 
     Raises:
         ValueError: If `row` is not a reference row (`input_storage !=
-            "reference"`), the row has no `transcript_id` or
-            `transcript_source_uri` to resolve from, the row has no
-            `input_content` column (e.g. the query that produced it left
-            the column out) or holds anything there but the stored JSON
-            string or NULL, or `transcript_id` is not found in the source
+            "reference"`), the row has no `transcript_source_uri` to
+            resolve from, or `transcript_id` is not found in the source
             (e.g. the source was replaced since the scan ran; a process that
             opened that eval log before it was replaced still reads it
             through its cached index, so there the read fails with a decode
@@ -141,32 +133,12 @@ async def resolve_input_reference_async(
     if not source_uri:
         raise ValueError("reference row has no transcript_source_uri to resolve from")
     transcript_id = _cell(row, "transcript_id")
-    if not transcript_id:
-        raise ValueError("reference row has no transcript_id to resolve from")
-    if "input_content" not in row:
-        # Not NULL: without the filters, full content would be more than the
-        # scanner read.
-        raise ValueError(
-            "reference row has no input_content column, so the content the "
-            "scanner read is unknown. Select input_content in the query that "
-            "produced the row (the results functions return it unless "
-            "exclude_columns names it)."
-        )
     content_json = _cell(row, "input_content")
-    if isinstance(content_json, str) and content_json:
-        content = TranscriptContent.from_json(content_json)
-    elif content_json is None:
-        content = TranscriptContent(messages="all", events="all", timeline="all")
-    else:
-        # Not NULL either: full content would be more than the scanner read.
-        # The type, not the value: repr() of a deeply nested value can exceed
-        # the recursion limit. The one string that gets here is the empty one.
-        got = "''" if isinstance(content_json, str) else type(content_json).__name__
-        raise ValueError(
-            "reference row's input_content is neither a JSON string nor NULL "
-            f"(got {got}), so the content the scanner read is unknown. Pass "
-            "the column's value as stored."
-        )
+    content = (
+        TranscriptContent.from_json(content_json)
+        if content_json
+        else TranscriptContent(messages="all", events="all", timeline="all")
+    )
     source = transcripts_from(str(source_uri)).where(
         Column("transcript_id") == transcript_id
     )

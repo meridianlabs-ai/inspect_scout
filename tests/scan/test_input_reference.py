@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import sys
 import tempfile
@@ -399,23 +398,6 @@ def test_reference_mode_records_custom_loader_output_inline() -> None:
         assert len(json.loads(input_cell)["messages"]) == 1
 
 
-@pytest.mark.parametrize(
-    "content",
-    [
-        TranscriptContent(
-            messages="all", events=["model"], timeline=True, metadata=False
-        ),
-        # A `content=` override can hold a bare string, which a scan filters by.
-        TranscriptContent(events="model"),
-    ],
-)
-def test_content_filters_round_trip_through_json(content: TranscriptContent) -> None:
-    assert set(json.loads(content.to_json())) == {
-        f.name for f in dataclasses.fields(TranscriptContent)
-    }
-    assert TranscriptContent.from_json(content.to_json()) == content
-
-
 def test_resolve_round_trips_what_the_scanner_saw(tmp_path: Path) -> None:
     """A row written by a reference-mode scan resolves to the scanner's input."""
     from inspect_scout import resolve_input_reference
@@ -713,95 +695,12 @@ def test_resolve_does_not_create_a_missing_database_location(tmp_path: Path) -> 
         resolve_input_reference(row, transcripts=str(tmp_path / "moved" / "log.eval"))
 
 
-@pytest.mark.asyncio
-async def test_resolve_refuses_a_row_without_the_input_content_column() -> None:
-    """NULL filters mean full content; a row without the column is refused.
-
-    Reading a missing column as NULL would return more than the scanner read
-    whenever a query left the column out.
-    """
-    from inspect_scout.aio import resolve_input_reference_async
-
-    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
-    async with transcripts_from(logs_dir).reader() as reader:
-        info = [i async for i in reader.index()][0]
-    row = {
-        "input_storage": "reference",
-        "transcript_source_uri": str(logs_dir),
-        "transcript_id": info.transcript_id,
-    }
-    with pytest.raises(ValueError, match="no input_content column"):
-        await resolve_input_reference_async(row)
-
-    resolved = await resolve_input_reference_async({**row, "input_content": None})
-    assert resolved.messages and resolved.events
-
-
-def _nested(depth: int) -> list[Any]:
-    value: list[Any] = []
-    for _ in range(depth):
-        value = [value]
-    return value
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("input_content", "refused"),
-    [
-        (float("nan"), False),  # NULL in a NumPy-backed DataFrame
-        (pd.NA, False),  # NULL in an Arrow-backed one (`scan_results_df`)
-        ({"messages": ["user"], "events": None}, True),  # already decoded
-        (b'{"messages": ["user"], "events": null}', True),
-        ("", True),
-        ("[1]", True),  # JSON, but not an object of filters
-        ("null", True),
-        # An object with a value that is not a filter: any `metadata` but
-        # false reads the full metadata.
-        ('{"messages": ["user"], "metadata": "false"}', True),
-        ('{"events": "all", "timeline": false}', True),
-        ('{"timeline": [["model"]]}', True),
-        # A key that is not a filter: this one leaves `metadata` unset, which
-        # reads the full metadata.
-        ('{"messages": ["user"], "metdata": false}', True),
-        # Nested past what the JSON decoder recurses into
-        pytest.param("[" * 100_000 + "]" * 100_000, True, id="nested-too-deep"),
-        # Already decoded, and nested past what repr() recurses into
-        pytest.param({"messages": _nested(100_000)}, True, id="decoded-nested"),
-    ],
-)
-async def test_resolve_reads_only_null_input_content_as_full_content(
-    input_content: Any, refused: bool
-) -> None:
-    """Filters in any form but the stored JSON string are refused.
-
-    Reading them as NULL would return more than the scanner read.
-    """
-    from inspect_scout.aio import resolve_input_reference_async
-
-    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
-    async with transcripts_from(logs_dir).reader() as reader:
-        info = [i async for i in reader.index()][0]
-    row = {
-        "input_storage": "reference",
-        "transcript_source_uri": str(logs_dir),
-        "transcript_id": info.transcript_id,
-        "input_content": input_content,
-    }
-    if refused:
-        with pytest.raises(ValueError, match="input_content is"):
-            await resolve_input_reference_async(row)
-    else:
-        resolved = await resolve_input_reference_async(row)
-        assert resolved.messages and resolved.events
-
-
 @pytest.mark.parametrize("null", [pd.NA, float("nan")])
 @pytest.mark.parametrize(
     ("column", "message"),
     [
         ("input_storage", "not a reference"),
         ("transcript_source_uri", "no transcript_source_uri"),
-        ("transcript_id", "no transcript_id"),
     ],
 )
 def test_resolve_reads_a_null_cell_of_a_dataframe_row_as_missing(

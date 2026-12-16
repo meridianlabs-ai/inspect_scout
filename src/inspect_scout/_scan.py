@@ -31,7 +31,6 @@ from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.json import jsonable_python
 from inspect_ai._util.path import pretty_path
 from inspect_ai._util.platform import platform_init as init_platform
-from inspect_ai._util.registry import is_registry_object
 from inspect_ai._util.rich import clean_control_characters
 from inspect_ai.model import ModelUsage
 from inspect_ai.model._generate_config import GenerateConfig
@@ -99,6 +98,7 @@ from ._scanjob import (
     Scanners,
 )
 from ._scanjob_config import ScanJobConfig
+from ._scanner._loaders import is_identity_loader
 from ._scanner.loader import config_for_loader
 from ._scanner.result import (
     Error,
@@ -1183,26 +1183,13 @@ async def _transcript_for_record(handle: TranscriptHandle) -> ReportInput:
     return await handle.load()
 
 
-def _reference_for_record(
-    handle: TranscriptHandle, job: ScannerJob
-) -> ReferenceTranscript:
+def _reference_for_record(job: ScannerJob) -> ReferenceTranscript:
     # The scanner's own message, event and timeline filters, not the shared
-    # handle's union, so resolving the reference reproduces what this scanner
+    # read's union, so resolving the reference reproduces what this scanner
     # was given. `metadata` is the shared read's: a scanner that declined it
     # is given what the read loaded for a sibling.
-    config = config_for_scanner(job.scanner)
-    # An unregistered (non-@loader) custom loader has no loader config; fall
-    # back to the scanner's declared filters rather than failing the record.
-    content = (
-        config_for_loader(config.loader).content
-        if is_registry_object(config.loader)
-        else config.content
-    )
-    return ReferenceTranscript(
-        source_uri=handle.info.source_uri,
-        transcript_id=handle.info.transcript_id,
-        content_json=replace(content, metadata=job.union_metadata).to_json(),
-    )
+    content = replace(_content_for_scanner(job.scanner), metadata=job.union_metadata)
+    return ReferenceTranscript(content_json=content.to_json())
 
 
 def _stream_error_report(job: ScannerJob, ex: Exception) -> ResultReport:
@@ -1223,6 +1210,7 @@ def _stream_error_report(job: ScannerJob, ex: Exception) -> ResultReport:
         input_type="transcript",
         input_ids=[job.transcript_info.transcript_id],
         input=report_input,
+        input_reference=_reference_for_record(job),
         result=None,
         validation=None,
         error=Error(
@@ -1440,6 +1428,20 @@ async def _scan_item(
             refusal=isinstance(ex, RefusalError),
         )
 
+    # What a row records when it cannot hold its transcript: the scanner's
+    # filters, which read the input back from the source. A custom loader
+    # may change the transcript, which re-reading the source would not
+    # reproduce, so its output has none.
+    reference = (
+        _reference_for_record(job)
+        if handle_input is not None
+        or (
+            isinstance(loader_input, Transcript)
+            and is_identity_loader(config_for_scanner(job.scanner).loader)
+        )
+        else None
+    )
+
     # Materialize a streamed handle for the record. Results are
     # self-contained (readable without the original logs) except where
     # the handlers below degrade a row to a reference, and a
@@ -1459,11 +1461,11 @@ async def _scan_item(
                 "Transcript %s: serialized '%s' is %d bytes, over the "
                 "parquet cell cap; recording a reference to the source "
                 "instead.",
-                ex.transcript_id,
+                job.transcript_info.transcript_id,
                 ex.cell,
                 ex.size,
             )
-            report_input = _reference_for_record(handle_input, job)
+            report_input = _reference_for_record(job)
         except Exception as ex:  # pylint: disable=W0718
             if fail_on_error:
                 raise
@@ -1471,7 +1473,7 @@ async def _scan_item(
             # the record. Keep whatever the scan produced and surface
             # the read failure as this row's error -- never a clean
             # result over a reference to unreadable content.
-            report_input = _reference_for_record(handle_input, job)
+            report_input = _reference_for_record(job)
             logger.warning(
                 "Unable to read transcript %s for the result record; "
                 "recording a reference to the source instead.",
@@ -1496,6 +1498,7 @@ async def _scan_item(
         input_type=type_and_ids[0],
         input_ids=type_and_ids[1],
         input=report_input,
+        input_reference=reference,
         result=final_result,
         validation=validation_result,
         error=error,

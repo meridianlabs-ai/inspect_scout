@@ -178,22 +178,18 @@ def pooled_passthrough(
         emit('],"timelines":[]}')
 
         if len(envelope) > constants_mod.RECORD_CELL_MAX_BYTES:
-            raise TranscriptTooLargeToRecordError(
-                info.transcript_id, "input", len(envelope)
-            )
+            raise TranscriptTooLargeToRecordError("input", len(envelope))
 
         envelope_json = envelope.read()
     finally:
         envelope.close()
 
     return PassthroughColumns(
-        envelope_json,
-        _emit_input_data(info.transcript_id, result, surviving, attachment_ids),
+        envelope_json, _emit_input_data(result, surviving, attachment_ids)
     )
 
 
 def _emit_input_data(
-    transcript_id: str,
     result: StreamParseResult,
     surviving: dict[str, list[int]],
     attachment_ids: set[str],
@@ -251,9 +247,7 @@ def _emit_input_data(
         spool.write(b"}")
 
         if len(spool) > constants_mod.RECORD_CELL_MAX_BYTES:
-            raise TranscriptTooLargeToRecordError(
-                transcript_id, "input_data", len(spool)
-            )
+            raise TranscriptTooLargeToRecordError("input_data", len(spool))
 
         return spool.read()
     finally:

@@ -36,9 +36,11 @@ from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model import (
     Model,
     ModelRoles,
+    init_model_roles,
     init_model_usage,
     resolve_models,
 )
+from inspect_ai.model._model import model_roles as active_model_roles
 from inspect_ai.model._model_config import (
     ModelConfig,
     model_config_to_model,
@@ -366,36 +368,43 @@ async def scan_async(
     if scanjob._generate_config.max_connections is None:
         scanjob._generate_config.max_connections = scanjob._max_transcripts
 
-    # initialize runtime context
-    roles_from_project = model_roles is None and scanjob._model_roles is None
-    resolved_model, resolved_model_args, resolved_model_roles = init_scan_model_context(
-        model=model or scanjob._model,
-        model_config=scanjob._generate_config,
-        model_base_url=model_base_url or scanjob._model_base_url,
-        model_args=model_args or scanjob._model_args,
-        model_roles=project_model_roles(scanjob)
-        if roles_from_project
-        else model_roles or scanjob._model_roles,
-    )
-    # only set the scanjob model if we have one
-    if str(resolved_model) != "none/none":
-        scanjob._model = resolved_model
-    scanjob._model_args = resolved_model_args
+    # this call's roles (override or project) must not outlive it, neither on
+    # a job that may be reused nor in the caller's model context
+    caller_model_roles = active_model_roles()
     job_model_roles = scanjob._model_roles
-    scanjob._model_roles = resolved_model_roles
-
     try:
+        # initialize runtime context
+        roles_from_project = model_roles is None and scanjob._model_roles is None
+        resolved_model, resolved_model_args, resolved_model_roles = (
+            init_scan_model_context(
+                model=model or scanjob._model,
+                model_config=scanjob._generate_config,
+                model_base_url=model_base_url or scanjob._model_base_url,
+                model_args=model_args or scanjob._model_args,
+                model_roles=project_model_roles(scanjob)
+                if roles_from_project
+                else model_roles or scanjob._model_roles,
+            )
+        )
+        # only set the scanjob model if we have one
+        if str(resolved_model) != "none/none":
+            scanjob._model = resolved_model
+        scanjob._model_args = resolved_model_args
+        scanjob._model_roles = resolved_model_roles
+
         scan = await create_scan(scanjob)
+        if dry_run:
+            return await _scan_dry_run(scan)
+
+        recorder = scan_recorder_for_location(scanjob._scans)
+        await recorder.init(scan.spec, scanjob._scans)
+
+        return await _scan_async(
+            scan=scan, recorder=recorder, fail_on_error=fail_on_error
+        )
     finally:
-        # keep this call's roles (override or project) off a job that may be reused
         scanjob._model_roles = job_model_roles
-    if dry_run:
-        return await _scan_dry_run(scan)
-
-    recorder = scan_recorder_for_location(scanjob._scans)
-    await recorder.init(scan.spec, scanjob._scans)
-
-    return await _scan_async(scan=scan, recorder=recorder, fail_on_error=fail_on_error)
+        init_model_roles(caller_model_roles)
 
 
 def scan_resume(

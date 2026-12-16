@@ -7,9 +7,17 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 from inspect_ai.model import get_model
-from inspect_scout import Result, Scanner, Transcript, scan, scanner, transcripts_from
+from inspect_scout import (
+    Result,
+    Scanner,
+    Transcript,
+    scan,
+    scanner,
+    transcripts_from,
+)
 from inspect_scout._cli.main import scout
 from inspect_scout._project import ProjectConfig
+from inspect_scout._scan import scan_async
 from inspect_scout._scanjob import ScanJob, merge_project_into_scanjob
 from inspect_scout._scanresults import scan_results_df
 
@@ -37,6 +45,23 @@ UNAVAILABLE_ENV_ROLE = {"SCOUT_SCAN_MODEL_ROLE": 'grader={"model":"uninstalled/e
 def role_model() -> Scanner[Transcript]:
     async def scan(transcript: Transcript) -> Result:
         return Result(value=str(get_model(role="grader")))
+
+    return scan
+
+
+@scanner(messages="all")
+def role_credentials() -> Scanner[Transcript]:
+    async def scan(transcript: Transcript) -> Result:
+        grader = get_model(role="grader")
+        return Result(
+            value=" ".join(
+                [
+                    str(grader.api.api_key),
+                    str(grader.model_args.get("aws_region")),
+                    str((grader.config.extra_headers or {}).get("X-Api-Key")),
+                ]
+            )
+        )
 
     return scan
 
@@ -212,3 +237,62 @@ def test_merge_loads_no_role_provider() -> None:
         ProjectConfig(model_roles={"grader": "uninstalled/grader"}),
         ScanJob(scanners=[role_model()]),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "scan"])
+async def test_caller_role_context_restored(project_dir: Path, dry_run: bool) -> None:
+    (project_dir / "scout.yaml").write_text("model: mockllm/default\n" + PROJECT_ROLE)
+
+    await scan_async(
+        ScanJob(scanners=[role_model()]),
+        transcripts=transcripts_from(LOGS_DIR),
+        scans=str(project_dir / "scans"),
+        limit=1,
+        max_processes=1,
+        dry_run=dry_run,
+    )
+
+    grader = get_model(role="grader", default="mockllm/fallback")
+    assert str(grader) == "mockllm/fallback"
+
+
+CREDENTIAL_ROLE = """\
+model_roles:
+  grader:
+    model: mockllm/grader
+    config:
+      extra_headers:
+        X-Api-Key: header-secret
+    args:
+      api_key: key-secret
+      aws_region: region-secret
+"""
+
+
+@pytest.mark.parametrize(
+    ("project", "local"),
+    [
+        pytest.param(CREDENTIAL_ROLE, "tags: [local]\n", id="tags-only-local"),
+        pytest.param("", CREDENTIAL_ROLE, id="role-in-local"),
+    ],
+)
+def test_local_project_file_keeps_role_credentials(
+    project_dir: Path, project: str, local: str
+) -> None:
+    (project_dir / "scout.yaml").write_text("model: mockllm/default\n" + project)
+    (project_dir / "scout.local.yaml").write_text(local)
+
+    status = scan(
+        [role_credentials()],
+        transcripts=transcripts_from(LOGS_DIR),
+        scans=str(project_dir / "scans"),
+        limit=1,
+        max_processes=1,
+        display="none",
+    )
+
+    values = scan_results_df(status.location).scanners["role_credentials"]["value"]
+    assert list(values) == ["key-secret region-secret header-secret"]
+    scan_json = (Path(status.location) / "_scan.json").read_text()
+    assert "secret" not in scan_json

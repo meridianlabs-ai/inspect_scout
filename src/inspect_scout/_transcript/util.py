@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from functools import reduce
-from typing import TYPE_CHECKING, Any, Iterable, TypeVar
+from typing import TYPE_CHECKING, Any, Iterable, Sequence, TypeVar, cast
 
 from inspect_ai.event._event import Event
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageBase
@@ -354,7 +354,13 @@ def _union_filters(a: T, b: T) -> T:
     # True is normalized before reaching here, but narrow for mypy.
     if a is True or b is True:
         return True
-    return list(set(a) | set(b))
+    return cast(T, list(_items(a) | _items(b)))
+
+
+def _items(filter: Sequence[str] | str) -> set[str]:
+    # A filter given as a bare string (a `content=` override can hold one) is
+    # one item: `set` would split it into its characters.
+    return {filter} if isinstance(filter, str) else set(filter)
 
 
 TMessageOrEvent = TypeVar("TMessageOrEvent", ChatMessage, Event)

@@ -522,31 +522,54 @@ def test_cli_model_role_without_assignment_is_usage_error(project_dir: Path) -> 
     assert not (project_dir / "scans").exists()
 
 
+@pytest.mark.parametrize(
+    ("env", "first_read", "second_read", "expected", "saved_grader"),
+    [
+        pytest.param(
+            {"SCOUT_SCAN_MODEL_ROLE": "grader=mockllm/env"},
+            PROJECT_ROLE,
+            "",
+            "mockllm/project",
+            "mockllm/project",
+            id="role-removed",
+        ),
+        pytest.param({}, "", PROJECT_ROLE, "mockllm/default", None, id="role-added"),
+    ],
+)
 def test_cli_chooses_roles_from_one_project_read(
-    project_dir: Path, monkeypatch: pytest.MonkeyPatch
+    project_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    first_read: str,
+    second_read: str,
+    expected: str,
+    saved_grader: str | None,
 ) -> None:
-    monkeypatch.setenv("SCOUT_SCAN_MODEL_ROLE", "grader=mockllm/env")
-    (project_dir / "scout.yaml").write_text("model: mockllm/default\n" + PROJECT_ROLE)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    (project_dir / "scout.yaml").write_text("model: mockllm/default\n" + first_read)
     (project_dir / "job.yaml").write_text(
         "scanners:\n  - name: role_model\n    file: scanner.py\n"
     )
 
-    # remove the project's role after the CLI has read the project, before
+    # change the project's role after the CLI has read the project, before
     # the scan reads it again
     parse_validation = inspect_scout._cli.scan._parse_validation
 
-    def remove_project_role(validation: Any) -> Any:
-        (project_dir / "scout.yaml").write_text("model: mockllm/default\n")
+    def change_project_role(validation: Any) -> Any:
+        (project_dir / "scout.yaml").write_text(
+            "model: mockllm/default\n" + second_read
+        )
         return parse_validation(validation)
 
     monkeypatch.setattr(
-        inspect_scout._cli.scan, "_parse_validation", remove_project_role
+        inspect_scout._cli.scan, "_parse_validation", change_project_role
     )
 
     result = _scan_cli(project_dir)
 
     assert result.exit_code == 0, result.output
-    assert _role_values(project_dir / "scans") == ["mockllm/project"]
+    assert _role_values(project_dir / "scans") == [expected]
     (scan_dir,) = (project_dir / "scans").iterdir()
-    saved = json.loads((scan_dir / "_scan.json").read_text())["model_roles"]
-    assert saved["grader"]["model"] == "mockllm/project"
+    saved = json.loads((scan_dir / "_scan.json").read_text())["model_roles"] or {}
+    assert saved.get("grader", {}).get("model") == saved_grader

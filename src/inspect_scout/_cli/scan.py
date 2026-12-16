@@ -624,7 +624,8 @@ def scan_command(
     )
     # choose the source before parsing it (parsing can load a provider): the
     # flag, then the job's roles (None leaves them to scan()), then the
-    # project's roles from this project read, then the environment
+    # project's roles from this project read, then the environment; {} when
+    # none has roles, so scan() does not read the project again
     model_role_source = ctx.get_parameter_source("model_role")
     if model_role_source == ParameterSource.ENVIRONMENT:
         _scan_environment_variable_warning("model_role")
@@ -639,7 +640,7 @@ def scan_command(
     elif scanjob.model_roles is None:
         if project.model_roles is not None:
             scan_model_roles = project_model_roles(project)
-        elif model_role:
+        else:
             scan_model_roles = parse_model_role_cli_args(model_role)
 
     # resolve cache

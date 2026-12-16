@@ -45,12 +45,12 @@ from inspect_swe._claude_code._events.tree import (
 )
 from inspect_swe._claude_code._events.util import parse_timestamp as _parse_timestamp
 
+from .._util import get_source_uri, total_active_time
 from .client import (
     CLAUDE_CODE_SOURCE_TYPE,
     _find_sessions_in_directory,
     discover_session_files,
     get_project_path_from_file,
-    get_source_uri,
     peek_first_timestamp,
     peek_slug,
     read_jsonl_events,
@@ -303,8 +303,7 @@ def _merge_transcripts(transcripts: list["Transcript"], slug: str) -> "Transcrip
     timeline = timeline_build(merged_events)
     root = timeline.root
     if root.content:
-        wall_clock = (root.end_time() - root.start_time()).total_seconds()
-        total_time = wall_clock - root.idle_time()
+        total_time = total_active_time(root)
     else:
         total_time = sum(t.total_time for t in transcripts if t.total_time)
 
@@ -463,9 +462,7 @@ async def _create_transcript(
     metadata = extract_session_metadata(events)
     model_name = extract_model_name(events)
     total_tokens = sum_scout_tokens(scout_events)
-    root = timeline.root
-    wall_clock = (root.end_time() - root.start_time()).total_seconds()
-    total_time = wall_clock - root.idle_time()
+    total_time = total_active_time(timeline.root)
     first_timestamp = get_first_timestamp(events)
 
     # Get project path for task_set

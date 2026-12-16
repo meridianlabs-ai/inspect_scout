@@ -21,7 +21,7 @@ dependencies = [
     "ijson>=3.2.0",
     "importlib-metadata",
     "inspect-ai>=0.3.295",
-    "inspect-swe>=0.2.56",
+    "inspect-swe>=0.3.6",
     "jinja2>=3.0.0",
     "jsonlines>=3.0.0",
     "jsonschema>3.1.1",
@@ -118,6 +118,9 @@ allow-direct-references = true
 required-version = ">=0.13.4"
 # Only resolve releases at least 7 days old (see CONTRIBUTING.md).
 exclude-newer = "7 days"
+# orjson has unpatched CVEs; only langsmith (dev extra) pulls it in, and
+# langsmith falls back to the stdlib json without it.
+exclude-dependencies = ["orjson"]
 
 # 6 hours only for direct dependencies that are a model provider SDK. Inspect
 # packages are ours, so they have no cooldown (false); see CONTRIBUTING.md.

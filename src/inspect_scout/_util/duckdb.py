@@ -11,6 +11,9 @@ import pyarrow as pa
 
 from .._query.sql import quote_identifier
 
+DUCKDB_VERSION = tuple(int(part) for part in duckdb.__version__.split(".")[:2])
+"""Installed DuckDB (major, minor) version."""
+
 
 def generated_identifier(prefix: str) -> str:
     """Create an internal DuckDB identifier independent of artifact names."""
@@ -116,6 +119,17 @@ def to_arrow_table(conn: duckdb.DuckDBPyConnection, sql: str) -> pa.Table:
     """Run a query and return its rows as an Arrow table."""
     table: pa.Table = conn.sql(sql).to_arrow_table()
     return table
+
+
+def to_arrow_reader(conn: duckdb.DuckDBPyConnection, sql: str) -> pa.RecordBatchReader:
+    """Run a query and stream its rows as an Arrow record batch reader."""
+    relation = conn.sql(sql)
+    # DuckDB before 1.5 has only fetch_arrow_reader(), which 1.5+ deprecates
+    if DUCKDB_VERSION >= (1, 5):
+        reader: pa.RecordBatchReader = relation.to_arrow_reader()
+    else:
+        reader = relation.fetch_arrow_reader()
+    return reader
 
 
 def relation_columns(

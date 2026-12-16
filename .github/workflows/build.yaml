@@ -105,6 +105,28 @@ jobs:
         if: ${{ !cancelled() }}
         run: uv cache prune --ci
 
+  # The lock resolves DuckDB 2.x, which py-test covers. DuckDB 1.4.0 is the
+  # supported floor, so run the suite against it too.
+  py-test-duckdb-1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
+        with:
+          versions: locked
+          python-version: "3.11"
+          extras: dev
+      - name: Install DuckDB 1.4.0
+        run: uv pip install --no-deps --only-binary duckdb "duckdb==1.4.0"
+      - name: Run tests
+        run: uv run --no-sync pytest
+      - name: Minimize uv cache
+        if: ${{ !cancelled() }}
+        run: uv cache prune --ci
+
   py-build:
     runs-on: ubuntu-latest
     timeout-minutes: 15

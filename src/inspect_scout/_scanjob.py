@@ -609,6 +609,20 @@ def _merge_model(proj: "ProjectConfig", scanjob: ScanJob) -> None:
         )
 
 
+def project_model_roles(proj: "ProjectConfig") -> ModelRoles | None:
+    """Realize a project's model roles, if any."""
+    return (
+        {
+            role: model_config_to_model(model)
+            if isinstance(model, ModelConfig)
+            else model
+            for role, model in proj.model_roles.items()
+        }
+        if proj.model_roles is not None
+        else None
+    )
+
+
 def _apply_simple_fallbacks(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     """Apply project values as fallbacks for simple fields."""
     # Results

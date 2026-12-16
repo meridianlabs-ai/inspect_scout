@@ -273,12 +273,13 @@ def test_multi_process_scan_checks_the_role_models_in_use() -> None:
     )
     job = ScanJob.from_config(config)
     if os.name == "nt":
-        _check_model_role_args_reach_workers(job, None)
+        _check_model_role_args_reach_workers(job, job.model_roles)
         return
 
+    _check_model_role_args_reach_workers(job, {})
     _check_model_role_args_reach_workers(job, {"grader": "mockllm/other"})
     with pytest.raises(PrerequisiteError, match="grader.*api_key"):
-        _check_model_role_args_reach_workers(job, None)
+        _check_model_role_args_reach_workers(job, job.model_roles)
 
     assert job.model_roles is not None
     grader = job.model_roles["grader"]
@@ -288,7 +289,7 @@ def test_multi_process_scan_checks_the_role_models_in_use() -> None:
         _check_model_role_args_reach_workers(job, {"judge": (replacement, grader)})
 
     job._model_roles = {"grader": replacement}
-    _check_model_role_args_reach_workers(job, None)
+    _check_model_role_args_reach_workers(job, job.model_roles)
 
     built = get_model("mockllm/model", memoize=False, aws_region="r")
     with pytest.raises(PrerequisiteError, match="judge.*aws_region"):

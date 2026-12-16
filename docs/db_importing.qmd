@@ -521,14 +521,19 @@ import duckdb
 from inspect_scout import transcripts_db
 
 conn = duckdb.connect("my_database.db")
-reader = conn.execute("""
+relation = conn.sql("""
     SELECT
         trace_id as transcript_id,
         messages,
         'myapp' as source_type,
         project_id as source_id
     FROM traces
-""").fetch_record_batch()
+""")
+# DuckDB before 1.5 has only fetch_arrow_reader(), which 1.5+ deprecates
+if tuple(map(int, duckdb.__version__.split(".")[:2])) >= (1, 5):
+    reader = relation.to_arrow_reader()
+else:
+    reader = relation.fetch_arrow_reader()
 
 async with transcripts_db("s3://my-transcripts") as db:
     await db.insert(reader)

@@ -33,6 +33,7 @@ from .._scan import scan
 from .._scanjob import (
     ScanJob,
     merge_project_into_scanjob,
+    project_model_roles,
     scanjob_from_cli_spec,
     scanjob_from_file,
 )
@@ -581,7 +582,8 @@ def scan_command(
                 scanjob = ScanJob(transcripts=None, scanners=scanners)
 
     # need to resolve project against scanjob here so it can override env vars
-    merge_project_into_scanjob(read_project(), scanjob)
+    project = read_project()
+    merge_project_into_scanjob(project, scanjob)
 
     # resolve transcripts from cli/env
     tx = transcripts_from(transcripts) if len(transcripts) > 0 else None
@@ -620,15 +622,26 @@ def scan_command(
         parse_cli_config(m, model_config),
         scanjob.model_args,
     )
-    scan_model_roles = cast(
-        ModelRoles | None,
-        resolve_scan_option(
-            ctx,
-            "model_role",
-            parse_model_role_cli_args(model_role),
-            scanjob.model_roles,
-        ),
-    )
+    # choose the source before parsing it (parsing can load a provider): the
+    # flag, then the job's roles (None leaves them to scan()), then the
+    # project's roles from this project read, then the environment; {} when
+    # none has roles, so scan() does not read the project again
+    model_role_source = ctx.get_parameter_source("model_role")
+    if model_role_source == ParameterSource.ENVIRONMENT:
+        _scan_environment_variable_warning("model_role")
+    scan_model_roles: ModelRoles | None = None
+    if model_role_source == ParameterSource.COMMANDLINE:
+        if any("=" not in binding for binding in model_role or ()):
+            raise click.BadParameter(
+                "Expected role=model, e.g. --model-role grader=openai/gpt-4o.",
+                param_hint="'--model-role'",
+            )
+        scan_model_roles = parse_model_role_cli_args(model_role)
+    elif scanjob.model_roles is None:
+        if project.model_roles is not None:
+            scan_model_roles = project_model_roles(project)
+        else:
+            scan_model_roles = parse_model_role_cli_args(model_role)
 
     # resolve cache
     cache_config: bool | CachePolicy | None = None

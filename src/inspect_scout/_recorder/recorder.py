@@ -17,7 +17,7 @@ from .._query.sql import quote_identifier
 from .._scanner.result import Error, ResultReport
 from .._scanspec import ScanSpec, ScanTranscripts
 from .._transcript.types import TranscriptInfo
-from .._util.duckdb import generated_identifier
+from .._util.duckdb import DUCKDB_VERSION, generated_identifier, to_arrow_reader
 from .summary import Summary
 
 HEAVY_COLUMNS: tuple[str, ...] = ("input", "input_data", "scan_events")
@@ -224,6 +224,10 @@ class ScanResultsDB(Status):
             FileExistsError: If the file exists and overwrite is False
 
         Note:
+            On DuckDB 2, this first runs any `execute()` result left open on
+            `conn` to its end, so rows not yet fetched from it are lost. On
+            DuckDB 1.x that result stays readable.
+
             Cloud storage requires the httpfs extension (autoloaded on first use)
             and appropriate credentials:
             - S3: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY environment variables
@@ -240,6 +244,12 @@ class ScanResultsDB(Status):
                 f"Use overwrite=True to replace it."
             )
 
+        # DuckDB 2 refuses relation reads while an execute() result the caller
+        # left open on self.conn is unfinished. A cursor can't stand in: the
+        # views read session variables that only self.conn has.
+        if DUCKDB_VERSION >= (2, 0):
+            self.conn.complete()
+
         # If overwriting, delete the existing file
         if path.exists() and overwrite:
             path.unlink()
@@ -250,9 +260,9 @@ class ScanResultsDB(Status):
         try:
             # Materialize each logical scanner relation into the file database
             for scanner_name, table_name in self.scanner_tables.items():
-                reader = self.conn.execute(
-                    f"SELECT * FROM {quote_identifier(table_name)}"
-                ).arrow()
+                reader = to_arrow_reader(
+                    self.conn, f"SELECT * FROM {quote_identifier(table_name)}"
+                )
 
                 registered_name = generated_identifier("export")
                 file_conn.register(registered_name, reader)

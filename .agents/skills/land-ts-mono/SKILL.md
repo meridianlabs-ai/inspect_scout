@@ -250,6 +250,11 @@ That is phase 1 only. Step 4.2 needs a second bump, to the merged ts-mono
 `main` SHA with dist rebuilt there, which can need another LFS upload.
 Before merging ts-mono, confirm who will push it to the fork.
 
+For both pushes, rebuild dist with `pnpm build --force` from the submodule
+root and check that the bundle was copied into `src/inspect_scout/_view/dist`
+before staging: a Turbo cache hit skips that copy (see the
+`sync-upstream-types` skill).
+
 Only as a last resort, recreate the PR from an in-repo branch (preserving
 the original description and crediting the author) and close the original
 with a link.

@@ -198,14 +198,8 @@ gate clears.
   allow-maintainer-edits does NOT work for PRs from organization-owned
   forks, and even on a personal fork it covers git refs only, not Git LFS
   uploads: a push that changes the LFS-tracked viewer `dist/` is refused
-  ("You need Push access to upload Git LFS objects"). If you can't push the
-  gitlink bump and rebuilt dist, first ask the contributor to do it, with
-  exact steps: merge this repo's `origin/main`, regenerate after
-  `uv sync --locked --extra dev`, point the submodule at the ts-mono PR
-  branch head, rebuild dist, commit and push. Their own push uploads the
-  LFS objects. Only as a last resort, recreate the PR from an in-repo branch
-  (preserving the original description and crediting the author) and close
-  the original with a link.
+  ("You need Push access to upload Git LFS objects"). See
+  [PR head on a contributor's fork](#pr-head-on-a-contributors-fork).
 - Never leave the gitlink pointing at an unpushed or local-only ts-mono
   commit — push the ts-mono branch before committing the bump.
 - After merging this repo's `origin/main` into your branch, check `git status` for
@@ -232,3 +226,25 @@ gate clears.
   `openapi.json` stale against the branch's *own* source. When
   resuming mid-flight, re-run the regeneration command and confirm it's a
   no-op before entering phase 2.
+
+### PR head on a contributor's fork
+
+If you can't push the gitlink bump and rebuilt dist to the fork, first ask
+the contributor to do it, with exact steps:
+
+1. Fetch and merge `main` from `meridianlabs-ai/inspect_scout` (in their
+   clone, `origin/main` is the fork's), then `uv sync --locked --extra dev`.
+2. In the submodule, check out the paired ts-mono PR head and
+   `pnpm install`, then regenerate. If `generated.ts` still changes, the
+   ts-mono PR's owner commits and pushes that first; the gitlink records
+   only the commit, so local edits can't pass `check-schema-and-types`.
+3. Point the gitlink at that ts-mono head, rebuild dist, commit and push.
+   Their own push uploads the LFS objects.
+
+That is phase 1 only. Step 4.2 needs a second bump, to the merged ts-mono
+`main` SHA with dist rebuilt there, which can need another LFS upload.
+Before merging ts-mono, confirm who will push it to the fork.
+
+Only as a last resort, recreate the PR from an in-repo branch (preserving
+the original description and crediting the author) and close the original
+with a link.

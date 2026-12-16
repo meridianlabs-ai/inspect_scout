@@ -581,7 +581,8 @@ def scan_command(
                 scanjob = ScanJob(transcripts=None, scanners=scanners)
 
     # need to resolve project against scanjob here so it can override env vars
-    merge_project_into_scanjob(read_project(), scanjob)
+    project = read_project()
+    merge_project_into_scanjob(project, scanjob)
 
     # resolve transcripts from cli/env
     tx = transcripts_from(transcripts) if len(transcripts) > 0 else None
@@ -628,7 +629,7 @@ def scan_command(
     scan_model_roles: ModelRoles | None = (
         parse_model_role_cli_args(model_role)
         if model_role_source == ParameterSource.COMMANDLINE
-        or (scanjob.model_roles is None and scanjob._project_model_roles is None)
+        or (scanjob.model_roles is None and project.model_roles is None)
         else None
     )
 

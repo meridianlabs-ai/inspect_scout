@@ -1,7 +1,9 @@
 """Model roles from a project's scout.yaml reach the scan."""
 
 import asyncio
+import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -406,3 +408,78 @@ async def test_caller_role_context_restored_after_resume(
     assert resumed.complete
     grader = get_model(role="grader", default="mockllm/fallback")
     assert str(grader) == "mockllm/fallback"
+
+
+def _saved_roles(status: Any) -> Any:
+    scan_json = json.loads((Path(status.location) / "_scan.json").read_text())
+    return scan_json.get("model_roles")
+
+
+def test_empty_role_override_wins_over_job_roles(project_dir: Path) -> None:
+    (project_dir / "scout.yaml").write_text("model: mockllm/default\n")
+    job = ScanJob(scanners=[role_model()], model_roles={"grader": "mockllm/job"})
+
+    def run(scans: str, **kwargs: Any) -> Any:
+        return scan(
+            job,
+            transcripts=transcripts_from(LOGS_DIR),
+            scans=str(project_dir / scans),
+            limit=1,
+            max_processes=1,
+            display="none",
+            **kwargs,
+        )
+
+    empty = run("empty", model_roles={})
+    run("next")
+
+    assert _role_values(project_dir / "empty") == ["mockllm/default"]
+    assert not _saved_roles(empty)
+    assert _role_values(project_dir / "next") == ["mockllm/job"]
+
+
+def test_preview_during_scan_keeps_scan_project_roles(
+    project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project_dir / "scout.yaml").write_text(
+        "model: mockllm/default\nmodel_roles:\n  grader: mockllm/first\n"
+    )
+    job = ScanJob(scanners=[role_model()])
+
+    def run(scans: str, **kwargs: Any) -> Any:
+        return scan(
+            job,
+            transcripts=transcripts_from(LOGS_DIR),
+            scans=str(project_dir / scans),
+            limit=1,
+            max_processes=1,
+            display="none",
+            **kwargs,
+        )
+
+    # while the scan resolves its validation, change the project's grader and
+    # preview the same job in another thread with its own override
+    resolve_validation = inspect_scout._scan._resolve_validation
+
+    def preview_during_validation(validation: Any, scanjob: ScanJob) -> Any:
+        (project_dir / "scout.yaml").write_text(
+            "model: mockllm/default\nmodel_roles:\n  grader: mockllm/second\n"
+        )
+        preview = threading.Thread(
+            target=run,
+            args=("preview",),
+            kwargs={"model_roles": {"grader": "mockllm/preview"}, "dry_run": True},
+        )
+        preview.start()
+        preview.join()
+        return resolve_validation(validation, scanjob)
+
+    monkeypatch.setattr(
+        inspect_scout._scan, "_resolve_validation", preview_during_validation
+    )
+
+    status = run("scans", validation={})
+
+    values = scan_results_df(status.location).scanners["role_model"]["value"]
+    assert list(values) == ["mockllm/first"]
+    assert _saved_roles(status)["grader"]["model"] == "mockllm/first"

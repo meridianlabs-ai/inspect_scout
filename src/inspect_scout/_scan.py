@@ -375,9 +375,11 @@ async def scan_async(
         model_config=scanjob._generate_config,
         model_base_url=model_base_url or scanjob._model_base_url,
         model_args=model_args or scanjob._model_args,
-        model_roles=project_model_roles(scanjob)
-        if model_roles is None and scanjob._model_roles is None
-        else model_roles or scanjob._model_roles,
+        model_roles=model_roles
+        if model_roles is not None
+        else scanjob._model_roles
+        if scanjob._model_roles is not None
+        else project_model_roles(project),
     ) as (resolved_model, resolved_model_args, resolved_model_roles):
         # only set the scanjob model if we have one
         if str(resolved_model) != "none/none":

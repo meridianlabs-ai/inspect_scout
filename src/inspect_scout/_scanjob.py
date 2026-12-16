@@ -121,7 +121,6 @@ class ScanJob:
         self._model_args = model_args
         self._generate_config = generate_config
         self._model_roles = resolve_model_roles(model_roles)
-        self._project_model_roles: dict[str, ModelConfig | str] | None = None
         self._max_transcripts = max_transcripts
         self._max_processes = max_processes
         self._limit = limit
@@ -543,7 +542,6 @@ def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     - Simple fields: project value used as fallback when scanjob value is None
     - Union fields: worklist, validation, scanners, tags, metadata combined
     - generate_config: Uses GenerateConfig.merge()
-    - model_roles: project roles used as a whole when scanjob sets none
 
     Args:
         proj: The project configuration providing defaults.
@@ -556,7 +554,6 @@ def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     _merge_scanners(proj, scanjob)
     _merge_validation(proj, scanjob)
     _merge_model(proj, scanjob)
-    _merge_model_roles(proj, scanjob)
     _merge_tags(proj, scanjob)
     _merge_metadata(proj, scanjob)
 
@@ -584,23 +581,16 @@ def _merge_model(proj: "ProjectConfig", scanjob: ScanJob) -> None:
         )
 
 
-def _merge_model_roles(proj: "ProjectConfig", scanjob: ScanJob) -> None:
-    # kept unresolved so a caller's role override never loads project providers
-    if scanjob._model_roles is None:
-        scanjob._project_model_roles = proj.model_roles
-
-
-def project_model_roles(scanjob: ScanJob) -> ModelRoles | None:
-    """Realize the project model roles merged into a scan job, if any."""
-    roles = scanjob._project_model_roles
+def project_model_roles(proj: "ProjectConfig") -> ModelRoles | None:
+    """Realize a project's model roles, if any."""
     return (
         {
             role: model_config_to_model(model)
             if isinstance(model, ModelConfig)
             else model
-            for role, model in roles.items()
+            for role, model in proj.model_roles.items()
         }
-        if roles is not None
+        if proj.model_roles is not None
         else None
     )
 

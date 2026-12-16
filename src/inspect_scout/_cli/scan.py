@@ -402,8 +402,8 @@ reasoning_tokens_option = click.option(
 
 reasoning_summary_option = click.option(
     "--reasoning-summary",
-    type=click.Choice(["concise", "detailed", "auto"]),
-    help="Provide summary of reasoning steps (defaults to no summary). Use 'auto' to access the most detailed summarizer available for the current model. OpenAI reasoning models only.",
+    type=click.Choice(["none", "concise", "detailed", "auto"]),
+    help="Provide summary of reasoning steps (OpenAI reasoning models only). Use 'auto' to access the most detailed summarizer available for the current model (defaults to 'auto' if your organization is verified by OpenAI).",
     envvar="SCOUT_SCAN_REASONING_SUMMARY",
 )
 
@@ -526,7 +526,7 @@ def scan_command(
     ]
     | None,
     reasoning_tokens: int | None,
-    reasoning_summary: Literal["concise", "detailed", "auto"] | None,
+    reasoning_summary: Literal["none", "concise", "detailed", "auto"] | None,
     reasoning_history: Literal["none", "all", "last", "auto"] | None,
     response_schema: str | None,
     dry_run: bool,

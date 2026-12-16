@@ -6,9 +6,9 @@ import dataclasses
 import json
 import sys
 import tempfile
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
 from pathlib import Path
-from typing import Any, AsyncIterator, Literal
+from typing import Any, Literal
 
 import duckdb
 import pandas as pd
@@ -65,8 +65,6 @@ async def test_record_failure_degrades_to_reference(
     assert report is not None
     report_input = report.input
     assert isinstance(report_input, ReferenceTranscript)
-    assert report_input.transcript_id == "t1"
-    assert report_input.source_uri == "file:///log.eval"
     assert (
         report_input.content_json
         == TranscriptContent(messages="all", events="all", timeline=None).to_json()
@@ -144,6 +142,64 @@ def test_oversized_transcript_records_reference_and_scan_completes(
         assert input_cell is None  # nothing inline
         assert storage == "reference"
         assert content == TranscriptContent(messages="all", events="all").to_json()
+
+
+@loader(name="first_message_loader", messages="all")
+def _first_message_loader() -> Loader[Transcript]:
+    async def load(transcript: Transcript) -> AsyncIterator[Transcript]:
+        yield transcript.model_copy(update={"messages": transcript.messages[:1]})
+
+    return load
+
+
+@pytest.mark.parametrize(
+    ("custom_loader", "storage", "content"),
+    [
+        (False, "reference", TranscriptContent(messages=["assistant"]).to_json()),
+        # The loader may change the transcript, so the source is not its copy.
+        (True, "unavailable", None),
+    ],
+)
+def test_oversized_materialized_transcript_records_what_can_be_read_back(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    custom_loader: bool,
+    storage: str,
+    content: str | None,
+) -> None:
+    monkeypatch.setattr(constants_mod, "RECORD_CELL_MAX_BYTES", 100)
+
+    async def scan_fn(transcript: Transcript) -> Result:
+        return Result(value=len(transcript.messages))
+
+    @scanner(name="plain", messages=["assistant"])
+    def plain() -> Scanner[Transcript]:
+        return scan_fn
+
+    @scanner(name="loaded", loader=_first_message_loader())
+    def loaded() -> Scanner[Transcript]:
+        return scan_fn
+
+    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    status = scan(
+        scanners=[loaded() if custom_loader else plain()],
+        transcripts=transcripts_from(logs_dir),
+        scans=str(tmp_path),
+        limit=1,
+        max_processes=1,  # in-process so the monkeypatched constant applies
+        display="none",
+    )
+    assert status.complete
+    (file,) = Path(status.location).rglob("*.parquet")
+    (row,) = (
+        duckdb.connect()
+        .execute(
+            "SELECT input, input_storage, input_content FROM read_parquet(?)",
+            [file.as_posix()],
+        )
+        .fetchall()
+    )
+    assert row == (None, storage, content)
 
 
 @pytest.mark.parametrize(
@@ -297,14 +353,6 @@ def test_reference_mode_materialized_path_records_reference() -> None:
         assert input_cell is None
         assert storage == "reference"
         assert content == TranscriptContent(messages="all").to_json()
-
-
-@loader(name="first_message_loader", messages="all")
-def _first_message_loader() -> Loader[Transcript]:
-    async def load(transcript: Transcript) -> AsyncIterator[Transcript]:
-        yield transcript.model_copy(update={"messages": transcript.messages[:1]})
-
-    return load
 
 
 def test_reference_mode_records_custom_loader_output_inline() -> None:

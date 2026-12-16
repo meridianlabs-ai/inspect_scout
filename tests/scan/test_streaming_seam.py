@@ -2,12 +2,13 @@
 
 import io
 import json
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import pytest
 from inspect_ai.model import ChatMessageUser
-from inspect_scout import scanner
+from inspect_scout import Loader, loader, scanner
 from inspect_scout._concurrency.common import ScannerJob
 from inspect_scout._scan import (
     _content_for_scanner,
@@ -134,11 +135,15 @@ async def test_scan_one_stream_error_contained() -> None:
 async def test_scan_one_stream_error_reference_mode_materialized_union() -> None:
     """A stream error in reference mode records a reference, not the full union."""
 
-    async def _raising_loader(transcript: Transcript) -> Any:
-        raise ValueError("corrupt during iteration")
-        yield transcript  # pragma: no cover - makes this an async generator
+    @loader(messages="all", events="all")
+    def _raising_loader() -> Loader[Transcript]:
+        async def load(transcript: Transcript) -> AsyncIterator[Transcript]:
+            raise ValueError("corrupt during iteration")
+            yield transcript  # pragma: no cover - makes this an async generator
 
-    @scanner(messages="all", events="all", loader=_raising_loader)
+        return load
+
+    @scanner(loader=_raising_loader())
     def _raising_loader_scanner() -> Scanner[Transcript]:
         async def scan(transcript: Transcript) -> Result:
             return Result(value="ok")
@@ -157,8 +162,6 @@ async def test_scan_one_stream_error_reference_mode_materialized_union() -> None
     assert len(reports) == 1
     report_input = reports[0].input
     assert isinstance(report_input, ReferenceTranscript)
-    assert report_input.transcript_id == "t1"
-    assert report_input.source_uri == "file:///log.eval"
     assert (
         report_input.content_json
         == TranscriptContent(messages="all", events="all").to_json()

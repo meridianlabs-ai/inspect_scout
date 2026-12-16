@@ -704,11 +704,7 @@ async def test_scanner_table_promotes_null_input_to_large_string(
     reference_result = ResultReport(
         input_type="transcript",
         input_ids=[],
-        input=ReferenceTranscript(
-            source_uri="/path/ref.log",
-            transcript_id="ref-transcript",
-            content_json=None,
-        ),
+        input=ReferenceTranscript(content_json="{}"),
         result=Result(value="ok", references=[]),
         validation=None,
         error=None,

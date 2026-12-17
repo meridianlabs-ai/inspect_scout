@@ -510,8 +510,9 @@ def test_reference_rows_from_worker_processes_resolve(tmp_path: Path) -> None:
         assert len(resolve_input_reference(row).messages) == row["value"]
 
 
+@pytest.mark.parametrize("assigned", [False, True], ids=["constructed", "assigned"])
 def test_bare_string_filter_beside_another_scanner_resolves_to_what_it_saw(
-    tmp_path: Path,
+    tmp_path: Path, assigned: bool
 ) -> None:
     """A filter given as a bare string names one type, in the scan and on resolve."""
     from inspect_scout import resolve_input_reference
@@ -539,8 +540,11 @@ def test_bare_string_filter_beside_another_scanner_resolves_to_what_it_saw(
             seen.append(t)
             return Result(value=len(t.events))
 
+        content = TranscriptContent(events=None if assigned else "score_edit")
+        if assigned:
+            content.events = "score_edit"
         # What `llm_scanner(content=...)` does with its argument.
-        setattr(scan_fn, SCANNER_CONTENT_ATTR, TranscriptContent(events="score_edit"))
+        setattr(scan_fn, SCANNER_CONTENT_ATTR, content)
         return scan_fn
 
     @scanner(name="tools", events=["tool"])
@@ -550,8 +554,9 @@ def test_bare_string_filter_beside_another_scanner_resolves_to_what_it_saw(
 
         return scan_fn
 
+    # The list filter first: the union of the two then meets the string as given.
     status = scan(
-        scanners=[bare(), tools()],
+        scanners=[tools(), bare()],
         transcripts=transcripts_from(logs_dir),
         scans=str(tmp_path / "scans"),
         max_processes=1,

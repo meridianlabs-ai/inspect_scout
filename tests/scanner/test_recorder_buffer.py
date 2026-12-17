@@ -16,7 +16,7 @@ from inspect_scout._scanner.result import (
     Result,
     ResultReport,
 )
-from inspect_scout._scanspec import ScannerSpec, ScanSpec
+from inspect_scout._scanspec import ScannerSpec, ScanOptions, ScanSpec
 from inspect_scout._transcript.types import TranscriptInfo
 from inspect_scout._util.constants import TRANSCRIPT_METADATA_MAX_CHARS
 
@@ -818,3 +818,69 @@ async def test_thinned_metadata_keeps_unread_json_values_as_objects(
         "files": "Key removed from summary (> 1k)",
     }
     assert metadata.unread_json("files") is not None
+
+
+@pytest.mark.asyncio
+async def test_reference_scan_records_thinned_transcript_metadata(
+    sample_results: list[ResultReport],
+) -> None:
+    """Every row of a reference scan, of each scanner, records thinned metadata."""
+    from inspect_scout._transcript.util import LazyJSONDict
+
+    metadata = LazyJSONDict(
+        {
+            "model": "gpt-4",
+            "config": '{"temperature": 0.7}',
+            "files": json.dumps({"fixture.py": "x" * 2_000}),
+            # Deeper than Python 3.11's JSON decoder can parse.
+            "nested": "[" * 2_000 + "]" * 2_000,
+            # Parses, and is deeper than the JSON serializer goes.
+            "deep": "[" * 300 + "]" * 300,
+        },
+        json_keys=["config", "files", "nested", "deep"],
+    )
+    transcript = TranscriptInfo(
+        transcript_id="ref-1",
+        source_type="test",
+        source_id="src-1",
+        source_uri="/path/to/src.log",
+    )
+    # As the transcript readers do: validation would turn it into a plain dict.
+    object.__setattr__(transcript, "metadata", metadata)
+    spec = ScanSpec(
+        scan_name="myscan",
+        scanners={name: ScannerSpec(name=name) for name in ("first", "second")},
+        options=ScanOptions(record_input="reference"),
+    )
+    reference_result = ResultReport(
+        input_type="transcript",
+        input_ids=[],
+        input=ReferenceTranscript(content_json="{}"),
+        result=Result(value="ok", references=[]),
+        validation=None,
+        error=None,
+        events=[],
+        model_usage={},
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        buffer = RecorderBuffer(tmpdir, spec)
+        tables = []
+        # One call per scanner, as a scan records: both read the same metadata.
+        for name in spec.scanners:
+            await buffer.record(
+                transcript, name, [reference_result, sample_results[0]], None
+            )
+            path = buffer._buffer_dir / f"scanner={name}" / "ref-1.parquet"
+            tables.append(pq.read_table(path.as_posix()))
+        buffer.cleanup()
+
+    for table in tables:
+        assert table.column("input_storage").to_pylist() == ["reference", "inline"]
+        for stored in table.column("transcript_metadata"):
+            assert json.loads(stored.as_py()) == {
+                "model": "gpt-4",
+                "config": {"temperature": 0.7},
+                "files": "Key removed from summary (> 1k)",
+                "nested": "Key removed from summary (> 1k)",
+                "deep": "Key removed from summary (> 1k)",
+            }

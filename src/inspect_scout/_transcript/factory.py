@@ -62,7 +62,7 @@ async def transcripts_from_snapshot(snapshot: ScanTranscripts) -> Transcripts:
     if snapshot.type == TRANSCRIPT_SOURCE_EVAL_LOG:
         from inspect_scout._transcript.eval_log import EvalLogTranscripts
 
-        return EvalLogTranscripts.from_snapshot(snapshot)
+        return await EvalLogTranscripts.from_snapshot_async(snapshot)
     elif snapshot.type == TRANSCRIPT_SOURCE_DATABASE:
         from inspect_scout._transcript.database.parquet import ParquetTranscripts
 

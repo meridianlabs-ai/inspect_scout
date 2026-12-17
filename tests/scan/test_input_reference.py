@@ -775,3 +775,93 @@ def test_reference_resolves_to_the_metadata_the_scanner_received(
     for values in rows:
         resolved = resolve_input_reference(dict(zip(columns, values, strict=True)))
         assert resolved.metadata["sample_metadata"]["big"] == big
+
+
+@pytest.mark.asyncio
+async def test_cold_reference_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    from collections.abc import Coroutine
+
+    from inspect_ai.log import read_eval_log_sample_summaries_async
+    from inspect_scout._transcript import caching
+    from inspect_scout.aio import resolve_input_reference_async
+
+    logs = Path(__file__).parents[1] / "recorder" / "logs"
+    log = Path(
+        shutil.copy(next(logs.glob("*websearch-addition-problem*.eval")), tmp_path)
+    )
+    sample = (await read_eval_log_sample_summaries_async(str(log)))[0]
+
+    def reject_nested_run(coro: Coroutine[Any, Any, Any]) -> None:
+        coro.close()
+        pytest.fail("reference lookup nested a coroutine runner")
+
+    monkeypatch.setattr(caching, "run_coroutine", reject_nested_run)
+    result = await resolve_input_reference_async(
+        {
+            "input_storage": "reference",
+            "transcript_source_uri": str(log),
+            "transcript_id": sample.uuid,
+            "input_content": TranscriptContent(messages="all").to_json(),
+        }
+    )
+    assert len(result.messages) == 2
+
+
+def test_resolve_reference_size_limit() -> None:
+    from zipfile import ZipFile
+
+    from inspect_ai.log import read_eval_log_sample_summaries
+    from inspect_scout import resolve_input_reference
+    from inspect_scout._transcript.types import TranscriptTooLargeError
+
+    logs = Path(__file__).parents[1] / "recorder" / "logs"
+    log = next(logs.glob("*websearch-addition-problem*.eval"))
+    sample = read_eval_log_sample_summaries(str(log))[0]
+    row = {
+        "input_storage": "reference",
+        "transcript_source_uri": str(log),
+        "transcript_id": sample.uuid,
+        "input_content": TranscriptContent(messages="all").to_json(),
+    }
+    with ZipFile(log) as archive:
+        size = archive.getinfo(
+            f"samples/{sample.id}_epoch_{sample.epoch}.json"
+        ).file_size
+    with pytest.raises(TranscriptTooLargeError):
+        resolve_input_reference(row, max_bytes=1)
+    assert (
+        resolve_input_reference(row, max_bytes=size).messages
+        == resolve_input_reference(row).messages
+    )
+
+
+@pytest.mark.asyncio
+async def test_capped_reference_uses_transcript_database(tmp_path: Path) -> None:
+    from inspect_ai.model import ChatMessageUser
+    from inspect_scout._transcript.database.factory import transcripts_db
+    from inspect_scout._transcript.types import TranscriptTooLargeError
+    from inspect_scout.aio import resolve_input_reference_async
+
+    location = str(tmp_path / "transcripts")
+    async with transcripts_db(location) as db:
+        await db.insert(
+            [
+                Transcript(transcript_id=tid, messages=[ChatMessageUser(content=tid)])
+                for tid in ("first", "second")
+            ]
+        )
+    row = {
+        "input_storage": "reference",
+        "transcript_source_uri": "stale.eval",
+        "transcript_id": "second",
+        "input_content": TranscriptContent(messages="all").to_json(),
+    }
+    with pytest.raises(TranscriptTooLargeError):
+        await resolve_input_reference_async(row, transcripts=location, max_bytes=1)
+    result = await resolve_input_reference_async(
+        row, transcripts=location, max_bytes=4096
+    )
+    assert [message.content for message in result.messages] == ["second"]

@@ -10,7 +10,7 @@ from inspect_ai._util.json import to_json_str_safe
 from inspect_ai.log import expand_events
 from upath import UPath
 
-from ._query import Column
+from ._query import Column, Query
 from ._recorder.factory import scan_recorder_type_for_location
 from ._recorder.file import LazyScannerMapping, _cast_value_column
 from ._recorder.recorder import (
@@ -19,7 +19,7 @@ from ._recorder.recorder import (
     ScanResultsDF,
     Status,
 )
-from ._transcript.factory import transcripts_from
+from ._transcript.database.factory import transcripts_view
 from ._transcript.json.reducer import (
     ATTACHMENT_PREFIX,
     ATTACHMENT_PREFIX_LEN,
@@ -38,8 +38,15 @@ def _cell(row: "Mapping[str, Any] | pd.Series[Any]", column: str) -> Any:
     return None if pd.api.types.is_scalar(value) and pd.isna(value) else value
 
 
+class _InputReferenceNotFound(ValueError):
+    """The selected source has no matching transcript."""
+
+
 def resolve_input_reference(
-    row: "Mapping[str, Any] | pd.Series[Any]", transcripts: str | None = None
+    row: "Mapping[str, Any] | pd.Series[Any]",
+    transcripts: str | None = None,
+    *,
+    max_bytes: int | None = None,
 ) -> Transcript:
     """Read back the transcript that a reference result row refers to.
 
@@ -54,16 +61,24 @@ def resolve_input_reference(
             `transcript_source_uri`. Pass the scan's transcript database when
             the scan read one: there `transcript_source_uri` is the
             transcript's original source.
+        max_bytes: Optional size limit for the source reader. For .eval logs
+            this checks the uncompressed sample size before parsing.
 
     Raises:
         ValueError: If `row` is not a reference row, names no source to read
             from, or its source does not hold the transcript.
+        TranscriptTooLargeError: If the source exceeds `max_bytes`.
     """
-    return run_coroutine(resolve_input_reference_async(row, transcripts))
+    return run_coroutine(
+        resolve_input_reference_async(row, transcripts, max_bytes=max_bytes)
+    )
 
 
 async def resolve_input_reference_async(
-    row: "Mapping[str, Any] | pd.Series[Any]", transcripts: str | None = None
+    row: "Mapping[str, Any] | pd.Series[Any]",
+    transcripts: str | None = None,
+    *,
+    max_bytes: int | None = None,
 ) -> Transcript:
     """Read back the transcript that a reference result row refers to.
 
@@ -78,10 +93,13 @@ async def resolve_input_reference_async(
             `transcript_source_uri`. Pass the scan's transcript database when
             the scan read one: there `transcript_source_uri` is the
             transcript's original source.
+        max_bytes: Optional size limit for the source reader. For .eval logs
+            this checks the uncompressed sample size before parsing.
 
     Raises:
         ValueError: If `row` is not a reference row, names no source to read
             from, or its source does not hold the transcript.
+        TranscriptTooLargeError: If the source exceeds `max_bytes`.
     """
     if _cell(row, "input_storage") != "reference":
         raise ValueError("row is not a reference (input_storage != 'reference')")
@@ -95,21 +113,20 @@ async def resolve_input_reference_async(
         if content_json
         else TranscriptContent(messages="all", events="all", timeline="all")
     )
-    source = transcripts_from(str(source_uri)).where(
-        Column("transcript_id") == transcript_id
-    )
-    async with source.reader() as reader:
+    async with transcripts_view(str(source_uri)) as view:
+        query = Query(where=[Column("transcript_id") == transcript_id])
         # Read the index to its end: an index left open is closed later by
         # the garbage collector, in some other task.
-        infos = [info async for info in reader.index()]
+        infos = [info async for info in view.select(query)]
         if not infos:
-            raise ValueError(
+            raise _InputReferenceNotFound(
                 f"transcript {transcript_id} not found in {source_uri} "
                 "(the source may have been replaced)"
             )
         # A read can return more than `content` asks for (an eval log's
         # stored timelines); the scan filtered that out.
-        return filter_transcript(await reader.read(infos[0], content), content)
+        transcript = await view.read(infos[0], content, max_bytes=max_bytes)
+        return filter_transcript(transcript, content)
 
 
 def scan_status(scan_location: str) -> Status:

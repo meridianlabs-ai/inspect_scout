@@ -14,7 +14,7 @@ from ._api_v2_search import create_search_router
 from ._api_v2_topics import create_topics_router
 from ._api_v2_transcripts import create_transcripts_router
 from ._api_v2_validations import create_validation_router
-from ._input_reference import InputReferenceLocator, InputReferenceResolver
+from ._input_reference import InputReferenceResolver
 from .types import ViewConfig
 
 API_VERSION = "2.0.0-alpha"
@@ -24,9 +24,7 @@ def v2_api_app(
     view_config: ViewConfig | None = None,
     streaming_batch_size: int = 1024,
     dist_path: PathlibPath | None = None,
-    input_reference_locator: InputReferenceLocator | None = None,
-    input_reference_max_bytes: int | None = None,
-    input_reference_concurrency: int = 2,
+    input_reference_resolver: InputReferenceResolver | None = None,
 ) -> FastAPI:
     """Create V2 API FastAPI app.
 
@@ -37,29 +35,12 @@ def v2_api_app(
         view_config: Viewer configuration.
         streaming_batch_size: Batch size for Arrow IPC streaming.
         dist_path: Directory of the built viewer.
-        input_reference_locator: Locates the transcript of a reference-mode
-            result row so its input can be shown. Without one, such rows are
-            not resolved. A server showing other users' scans must authorize
-            and map the location itself (see `InputReferenceLocator`).
-        input_reference_max_bytes: Largest sample, and largest resolved
-            input, to serve. Only `.eval` locations are read. Without it
-            nothing bounds the sample that is read (a log's zip directory
-            and header are bounded regardless), so set it on any server
-            that resolves references for other users.
-        input_reference_concurrency: Most references resolved at once
-            (see `InputReferenceResolver` for what a cancelled request
-            does to it).
+        input_reference_resolver: Optional callback for reference-mode inputs.
+            Without one the server leaves the input empty and reports
+            `not_resolved`. A host serving other users' scans must authorize
+            every source it reads.
     """
     view_config = view_config or ViewConfig()
-    input_reference_resolver = (
-        InputReferenceResolver(
-            input_reference_locator,
-            max_bytes=input_reference_max_bytes,
-            concurrency=input_reference_concurrency,
-        )
-        if input_reference_locator is not None
-        else None
-    )
 
     app = FastAPI(
         title="Inspect Scout Viewer API",

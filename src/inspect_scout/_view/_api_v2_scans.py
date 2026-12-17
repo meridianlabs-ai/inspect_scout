@@ -36,7 +36,6 @@ from .._scanjob_config import ScanJobConfig
 from .._scanjobs import scan_jobs_view
 from .._scanresults import scan_results_arrow_async, scan_results_df_async
 from .._transcript.eval_log import JSON_COLUMNS
-from .._transcript.reference import InputReferenceUnavailable
 from ._api_v2_types import (
     ActiveScansResponse,
     DistinctRequest,
@@ -45,7 +44,7 @@ from ._api_v2_types import (
     ScansResponse,
     ScanStatus,
 )
-from ._input_reference import InputReferenceResolver
+from ._input_reference import InputReferenceResolver, InputReferenceUnavailable
 from ._pagination_helpers import build_pagination_context
 from ._server_common import InspectPydanticJSONResponse, decode_base64url
 from .invalidationTopics import notify_topics
@@ -416,26 +415,27 @@ def create_scans_router(
             ) from err
 
         values = {col: row[col] for col in requested}
-        input_error: dict[str, str] | None = None
-        # Parquet written before reference mode has no `input_storage`: inline.
         if resolve_input and row.get("input_storage") == "reference":
+            # A refusal must never expose stale inline values in a reference row.
+            resolved = None
             if input_reference_resolver is None:
-                input_error = {
+                values["input_error"] = {
                     "reason": "not_resolved",
                     "message": "This result's input is stored by reference, "
                     "and this server does not resolve references.",
                 }
             else:
+                reference = {key: row[key] for key in _REFERENCE_COLUMNS}
                 try:
-                    resolved = await input_reference_resolver.resolve(request, row)
-                    if "input" in values:
-                        values["input"] = resolved.input
-                    if "input_data" in values:
-                        values["input_data"] = resolved.input_data
+                    resolved = await input_reference_resolver(
+                        request, reference, result.spec.transcripts
+                    )
                 except InputReferenceUnavailable as ex:
-                    input_error = {"reason": ex.reason, "message": ex.message}
-        if input_error is not None:
-            values["input_error"] = input_error
+                    values["input_error"] = {"reason": ex.reason, "message": ex.message}
+            if "input" in values:
+                values["input"] = resolved.input if resolved else None
+            if "input_data" in values:
+                values["input_data"] = resolved.input_data if resolved else None
 
         return Response(
             content=encode_scan_row_json(values),

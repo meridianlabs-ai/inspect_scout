@@ -3,7 +3,7 @@ import json
 from collections.abc import AsyncIterable
 from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import IO, Any, Callable, NamedTuple
+from typing import IO, Any, Callable
 
 import ijson
 from inspect_ai._util.async_bytes_reader import AsyncBytesReader, adapt_to_reader
@@ -130,14 +130,6 @@ class RawTranscript:
     call_pool: list[Any] = field(default_factory=list)
 
 
-class SampleIdentity(NamedTuple):
-    """A sample body's own `uuid`, `id` and `epoch` (each None if absent)."""
-
-    uuid: Any
-    id: Any
-    epoch: Any
-
-
 async def load_filtered_transcript(
     sample_bytes: IO[bytes] | AsyncIterable[bytes],
     t: TranscriptInfo,
@@ -145,9 +137,6 @@ async def load_filtered_transcript(
     events: EventFilter,
     *,
     metadata: bool = True,
-    on_identity: Callable[[SampleIdentity], None] | None = None,
-    on_attachments: Callable[[dict[str, str]], None] | None = None,
-    on_pools: Callable[[EventsData], None] | None = None,
     on_early_exit: Callable[[], None] | None = None,
 ) -> Transcript:
     """Transform and filter JSON sample data into a Transcript.
@@ -165,20 +154,6 @@ async def load_filtered_transcript(
             list=include matching)
         metadata: Whether to read the sample's metadata, target and scores from
             the body; when False the summary values already on ``t`` are kept.
-        on_identity: Called with the sample body's own ``uuid``, ``id`` and
-            ``epoch``, e.g. to check the sample is the one expected.
-            Requesting it reads at least as far as the ``uuid`` field.
-        on_attachments: When given, attachment references are left in place
-            and the attachments read are passed here instead: those the
-            references name, or the sample's whole table where it is kept
-            (a log with message or call pools, for example, and the json5
-            fallback).
-        on_pools: When given, model inputs and calls that the sample stores
-            as ranges of its message and call pools (``input_refs``,
-            ``call_refs``) stay ranges, and the pools are passed here as
-            stored; it is not called when no loaded event has such a range.
-            The json5 fallback filters events afterwards, so there every
-            event of the sample counts as loaded.
         on_early_exit: Test-only callback invoked immediately before the
             early-exit break
 
@@ -200,23 +175,12 @@ async def load_filtered_transcript(
                 messages,
                 events,
                 metadata=metadata,
-                on_identity=on_identity,
                 on_early_exit=on_early_exit,
             )
-        if on_attachments is not None:
-            on_attachments(attachment_refs)
-            return _resolve_attachments(transcript, {}, on_pools)
-        return _resolve_attachments(transcript, attachment_refs, on_pools)
+        return _resolve_attachments(transcript, attachment_refs)
     except ijson.JSONError:
         return await _load_with_json5_fallback(
-            sample_bytes,
-            t,
-            messages,
-            events,
-            metadata=metadata,
-            on_identity=on_identity,
-            on_attachments=on_attachments,
-            on_pools=on_pools,
+            sample_bytes, t, messages, events, metadata=metadata
         )
 
 
@@ -227,9 +191,6 @@ async def _load_with_json5_fallback(
     events: EventFilter,
     *,
     metadata: bool = True,
-    on_identity: Callable[[SampleIdentity], None] | None = None,
-    on_attachments: Callable[[dict[str, str]], None] | None = None,
-    on_pools: Callable[[EventsData], None] | None = None,
 ) -> Transcript:
     """Fallback parser using json5 for JSON5 features (NaN, Inf, etc.)."""
     if hasattr(sample_bytes, "__aiter__"):
@@ -240,12 +201,6 @@ async def _load_with_json5_fallback(
         io_source = sample_bytes
     io_source.seek(0)
     data = json.load(io.TextIOWrapper(io_source, encoding="utf-8"))
-    if on_identity is not None:
-        on_identity(SampleIdentity(data.get("uuid"), data.get("id"), data.get("epoch")))
-    attachments = data.get("attachments", {})
-    if on_attachments is not None:
-        on_attachments(attachments)
-        attachments = {}
     message_pool, call_pool = _pools_from_dict(data)
     keep_timelines = events == "all"
 
@@ -283,8 +238,7 @@ async def _load_with_json5_fallback(
                 message_pool=message_pool,
                 call_pool=call_pool,
             ),
-            attachments,
-            on_pools,
+            data.get("attachments", {}),
         ),
         TranscriptContent(messages, events, timeline="all" if keep_timelines else None),
     )
@@ -338,7 +292,6 @@ async def _parse_and_filter(
     events_filter: EventFilter,
     *,
     metadata: bool = True,
-    on_identity: Callable[[SampleIdentity], None] | None = None,
     on_early_exit: Callable[[], None] | None = None,
 ) -> tuple[RawTranscript, dict[str, str]]:
     """Single-pass stream parse, filter, and collect attachment references.
@@ -401,10 +354,6 @@ async def _parse_and_filter(
     pending_fields = {"target", "scores", "metadata"}
     if messages_filter is not None:
         pending_fields.add("messages")
-    if on_identity is not None:
-        # `uuid` follows events (and a body may order `id` and `epoch` that
-        # way too), so wanting them rules out the early exit.
-        pending_fields.update(("uuid", "id", "epoch"))
 
     last_prefix = ""
     current_section = _SECTION_OTHER
@@ -440,12 +389,6 @@ async def _parse_and_filter(
                     p_len = len(prefix)
                     if p_len == 0 or prefix[0] not in ("m", "e", "a", "t", "s", "c"):
                         current_section = _SECTION_OTHER
-                        # Top-level scalars: each one's only value event is the one
-                        # that changes the prefix to it.
-                        if p_len == 4 and prefix == "uuid":
-                            state.uuid = value
-                        elif p_len == 2 and prefix == "id":
-                            state.sample_id = value
                     elif p_len < _MIN_SECTION_PREFIX_LEN:
                         # Short prefixes: "events" (6), "scores" (6), "target" (6)
                         if prefix == "scores":
@@ -458,8 +401,6 @@ async def _parse_and_filter(
                             state.events_seen = True
                             current_section = _SECTION_OTHER
                         else:
-                            if prefix == "epoch":
-                                state.epoch = value
                             current_section = _SECTION_OTHER
                     elif prefix[0] == "m":
                         # "messages" vs "metadata": both start "me", discriminate on 3rd char.
@@ -560,8 +501,6 @@ async def _parse_and_filter(
             if early_exit:
                 break
 
-    if on_identity is not None:
-        on_identity(SampleIdentity(state.uuid, state.sample_id, state.epoch))
     return (
         RawTranscript(
             id=t.transcript_id,
@@ -598,9 +537,7 @@ async def _parse_and_filter(
 
 
 def _resolve_attachments(
-    transcript: RawTranscript,
-    attachments: dict[str, str],
-    on_pools: Callable[[EventsData], None] | None = None,
+    transcript: RawTranscript, attachments: dict[str, str]
 ) -> Transcript:
     """
     Phase 2: Replace attachment references with actual values.
@@ -608,8 +545,6 @@ def _resolve_attachments(
     Args:
         transcript: Transcript with attachment references
         attachments: Dict mapping attachment IDs to their values
-        on_pools: Passed the message and call pools in place of expanding
-            the events' refs into them (see `load_filtered_transcript`)
 
     Returns:
         Transcript with resolved attachment references
@@ -679,27 +614,24 @@ def _resolve_attachments(
     # raw dicts first would validate (and attachment-walk) one copy per ref,
     # which is quadratic in conversation length. Pools are skipped when no
     # retained event references them (e.g. an events filter without "model").
-    # With `on_pools` they are not expanded at all: even sharing entries,
-    # the expanded inputs grow with the square of the sample.
     if (transcript.message_pool or transcript.call_pool) and any(
         event_has_pool_refs(event) for event in transcript.events
     ):
-        pools = EventsData(
-            messages=validate_chat_messages(
-                [
-                    _resolve_dict_attachments(message, resolve_string)
-                    for message in transcript.message_pool
-                ]
+        validated.events = expand_events(
+            validated.events,
+            EventsData(
+                messages=validate_chat_messages(
+                    [
+                        _resolve_dict_attachments(message, resolve_string)
+                        for message in transcript.message_pool
+                    ]
+                ),
+                calls=[
+                    _resolve_dict_attachments(call, resolve_string)
+                    for call in transcript.call_pool
+                ],
             ),
-            calls=[
-                _resolve_dict_attachments(call, resolve_string)
-                for call in transcript.call_pool
-            ],
         )
-        if on_pools is None:
-            validated.events = expand_events(validated.events, pools)
-        else:
-            on_pools(pools)
 
     # Resolve timelines with event UUID context (events must be validated first)
     if transcript.timelines:

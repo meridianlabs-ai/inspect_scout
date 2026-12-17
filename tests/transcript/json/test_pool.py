@@ -8,7 +8,6 @@ from typing import Any
 
 import pytest
 from inspect_ai.event import ModelEvent
-from inspect_ai.log import EventsData
 from inspect_scout._transcript.json.load_filtered import load_filtered_transcript
 from inspect_scout._transcript.json.reducer import (
     CALL_POOL_ITEM_PREFIX,
@@ -24,7 +23,6 @@ POOL = [
     {"id": "p1", "role": "user", "content": "Hello"},
     {"id": "p2", "role": "assistant", "content": "Hi there"},
 ]
-CALLS = [{"role": "user", "n": n} for n in range(3)]
 
 
 def _model_event(**fields: Any) -> dict[str, Any]:
@@ -48,22 +46,6 @@ async def _load(sample: dict[str, Any], raw: bytes | None = None) -> Transcript:
     return await load_filtered_transcript(
         io.BytesIO(data), TranscriptInfo(transcript_id="t1"), "all", "all"
     )
-
-
-async def _load_pooled(
-    sample: dict[str, Any], raw: bytes | None = None
-) -> tuple[Transcript, list[EventsData]]:
-    """Load with `on_pools`: the transcript, and the pools handed over."""
-    pools: list[EventsData] = []
-    data = raw if raw is not None else json.dumps(sample).encode()
-    transcript = await load_filtered_transcript(
-        io.BytesIO(data),
-        TranscriptInfo(transcript_id="t1"),
-        "all",
-        "all",
-        on_pools=pools.append,
-    )
-    return transcript, pools
 
 
 def _model_events(transcript: Transcript) -> list[ModelEvent]:
@@ -252,34 +234,3 @@ class TestPoolCoroutines:
         coro.send(("call_pool.item.content", "string", "hello"))
         coro.send(("call_pool.item", "end_map", None))
         assert state.call_pool == [{"role": "user", "content": "hello"}]
-
-
-def _call(refs: list[list[Any]], **fields: Any) -> dict[str, Any]:
-    return {"request": {"model": "m"}, "call_refs": refs, **fields}
-
-
-class TestLoadHandsPoolsOver:
-    @pytest.mark.asyncio
-    async def test_json5_fallback_hands_the_pools_over(self) -> None:
-        sample = {
-            "metadata": {"x": "NAN_PLACEHOLDER"},
-            "events": [
-                _model_event(input_refs=[[0, 2]], call=_call([[0, 1]])),
-                _model_event(input_refs=[[0, 3]], call=_call([[0, 2]])),
-            ],
-            "events_data": {"messages": POOL, "calls": CALLS[:2]},
-        }
-        # NaN is not JSON, which forces the non-streaming fallback.
-        raw = json.dumps(sample).replace('"NAN_PLACEHOLDER"', "NaN")
-
-        transcript, handed_over = await _load_pooled(sample, raw.encode())
-
-        first, second = _model_events(transcript)
-        assert (first.input, first.input_refs) == ([], [(0, 2)])
-        assert (second.input, second.input_refs) == ([], [(0, 3)])
-        assert second.call is not None
-        assert second.call.call_refs == [(0, 2)]
-        assert "messages" not in second.call.request
-        (data,) = handed_over
-        assert [m.id for m in data["messages"]] == ["p0", "p1", "p2"]
-        assert data["calls"] == CALLS[:2]

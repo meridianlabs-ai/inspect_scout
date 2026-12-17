@@ -28,13 +28,13 @@ def main() -> None:
     from inspect_ai.log import EventsData
     from inspect_scout._llm_scanner.params import LlmScannerParams
     from inspect_scout._scanner.types import ScannerInput, ScannerInputNames
-    from inspect_scout._transcript.reference import InputReferenceReason
     from inspect_scout._transcript.types import Transcript
     from inspect_scout._validation.types import ValidationCase
     from inspect_scout._view._api_v2 import v2_api_app
     from inspect_scout._view._api_v2_transcripts import (
         RawEncoding as _RawEncoding,
     )
+    from inspect_scout._view._input_reference import InputReferenceReason
     from inspect_scout._view.invalidationTopics import (
         InvalidationTopic as _InvalidationTopic,
     )

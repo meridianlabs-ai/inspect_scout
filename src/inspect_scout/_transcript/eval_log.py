@@ -3,6 +3,8 @@ import io
 import json
 import sqlite3
 import tempfile
+from collections.abc import AsyncIterable
+from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from logging import getLogger
 from os import PathLike
@@ -112,22 +114,27 @@ class _OwnedZipStreamContextManager:
     def __init__(
         self,
         fs: AsyncFilesystem,
-        inner_cm: Any,  # AbstractAsyncContextManager[AsyncIterable[bytes]]
+        inner_cm: AbstractAsyncContextManager[AsyncIterable[bytes]],
     ) -> None:
         self._fs = fs
         self._inner_cm = inner_cm
-        self._stream: AsyncIterator[bytes] | None = None
+        self._stream: AsyncIterable[bytes] | None = None
         self._closed = False
 
-    async def __aenter__(self) -> AsyncIterator[bytes]:
-        self._stream = cast(AsyncIterator[bytes], await self._inner_cm.__aenter__())
+    async def __aenter__(self) -> AsyncIterable[bytes]:
+        self._stream = await self._inner_cm.__aenter__()
         return self._stream
 
-    async def __aexit__(self, *exc_info: object) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         if self._closed:
             return
         self._closed = True
-        await self._inner_cm.__aexit__(*exc_info)
+        await self._inner_cm.__aexit__(exc_type, exc_val, exc_tb)
         await self._fs.close()
 
     async def aclose(self) -> None:

@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterable
 from dataclasses import dataclass, field
 from os import PathLike
 from typing import Any, Literal, Protocol, Sequence, TypeAlias, cast
@@ -26,7 +26,7 @@ MessageType = Literal["system", "user", "assistant", "tool"]
 class BytesStreamContextManager(Protocol):
     """Protocol for async context managers that yield byte streams with explicit cleanup."""
 
-    async def __aenter__(self) -> AsyncIterator[bytes]: ...
+    async def __aenter__(self) -> AsyncIterable[bytes]: ...
 
     async def __aexit__(
         self,

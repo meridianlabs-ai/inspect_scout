@@ -460,6 +460,36 @@ def test_resolve_round_trips_what_the_scanner_saw(tmp_path: Path) -> None:
     assert resolved.timelines == saw.timelines
 
 
+@scanner(name="message_count", messages="all")
+def _message_count_scanner() -> Scanner[Transcript]:
+    async def scan(transcript: Transcript) -> Result:
+        return Result(value=len(transcript.messages))
+
+    return scan
+
+
+def test_reference_rows_from_worker_processes_resolve(tmp_path: Path) -> None:
+    """A reference crosses the worker queue and resolves to what the scanner saw."""
+    from inspect_scout import resolve_input_reference, scan_results_df
+
+    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    status = scan(
+        scanners=[_message_count_scanner()],
+        transcripts=transcripts_from(logs_dir),
+        scans=str(tmp_path),
+        limit=4,
+        max_processes=2,
+        record_input="reference",
+        display="none",
+    )
+    assert status.complete
+    assert status.location is not None
+    df = scan_results_df(status.location).scanners["message_count"]
+    assert df["input_storage"].tolist() == ["reference"] * 4
+    for _, row in df.iterrows():
+        assert len(resolve_input_reference(row).messages) == row["value"]
+
+
 def test_bare_string_filter_beside_another_scanner_resolves_to_what_it_saw(
     tmp_path: Path,
 ) -> None:

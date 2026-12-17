@@ -71,6 +71,7 @@ Note that the heavy JSON columns (`input` and `scan_events`) are excluded by def
 | `input_ids` | list\[str\]<br/><small>JSON</small> | Unique ids of scanner input. |
 | `input` | ScannerInput<br/><small>JSON</small> | Scanner input value (excluded by default). NULL when `input_storage` is `reference` or `unavailable`. |
 | `input_storage` | inline \| reference \| unavailable | Whether `input` holds a copy of the scanner's input, the row refers to the source transcript instead, or the input is not recorded (see [Referenced Input](#referenced-input)). |
+| `input_content` | str | The scanner's content filters, as a JSON string, when `input_storage` is `reference`; NULL otherwise (see [Referenced Input](#referenced-input)). |
 | `uuid` | str | Globally unique id for scan result. |
 | `label` | str | Label for the origin of the result (optional). |
 | `value` | JsonValue<br/><small>JSON</small> | Value returned by scanner. |
@@ -132,4 +133,4 @@ If the scan read a transcript database, `transcript_source_uri` is each transcri
 
 A row is `unavailable` when the transcript that is too large was yielded by a custom `@loader`. The loader may have changed it, so the source would not reproduce it, and the row records no input.
 
-Result files written before these columns existed have neither of them, and a scan started then and resumed since has NULL in both for its earlier rows. Those rows are all copies.
+Result files written before these columns existed have neither of them. When a scan started then is resumed, a scanner's result file that gains rows has NULL in both for its earlier rows, and one that gains none stays without them. A row with no `input_storage` is a copy.

@@ -135,6 +135,11 @@ def test_publish_job_publishes_only_a_checked_release() -> None:
     }
     publish = next(s for s in steps if s.get("name") == "Publish to NPM")
     assert publish["if"] == "${{ steps.npm-version.outputs.published != 'true' }}"
+    assert publish["env"] == {
+        "TARBALL": "${{ steps.package.outputs.tarball }}",
+        "NAME": "${{ steps.package.outputs.name }}",
+        "VERSION": "${{ steps.package.outputs.version }}",
+    }
     assert "${{ inputs.prerelease && '--tag beta' || '' }}" in publish["run"]
 
 
@@ -314,24 +319,26 @@ def test_package_check_rejects_other_manifests_and_publish_settings(
 @pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
 @pytest.mark.parametrize("prerelease", [False, True])
 @pytest.mark.parametrize(
-    "name,version,exit_code,error",
+    "name,version_matches,exit_code",
     [
-        (PACKAGE_NAME, None, 0, None),
-        (PACKAGE_NAME, "0.6.1", 0, f"{PACKAGE_NAME}@0.6.1"),
-        ("@meridianlabs/other", None, 0, "@meridianlabs/other@"),
+        (PACKAGE_NAME, True, 0),
+        (PACKAGE_NAME, False, 0),
+        ("@meridianlabs/other", True, 0),
         # npm fails the dry-run (e.g. the version exists) after printing JSON.
-        (PACKAGE_NAME, None, 1, None),
+        (PACKAGE_NAME, True, 1),
     ],
 )
 def test_publish_checks_what_npm_reads_and_pins_the_registry(
     tmp_path: pathlib.Path,
     prerelease: bool,
     name: str,
-    version: str | None,
+    version_matches: bool,
     exit_code: int,
-    error: str | None,
 ) -> None:
     expected_version = "0.6.3-beta.1" if prerelease else "0.6.2"
+    # A well-formed beta with the same number still differs from the checked one.
+    other_version = "0.6.4-beta.1" if prerelease else "0.6.1"
+    reported_version = expected_version if version_matches else other_version
     stub = tmp_path / "npm"
     stub.write_text(
         '#!/bin/bash\nprintf "%q " "$@" >> calls; echo >> calls\n'
@@ -355,17 +362,18 @@ def test_publish_checks_what_npm_reads_and_pins_the_registry(
             "NAME": PACKAGE_NAME,
             "VERSION": expected_version,
             "REPORTED_NAME": name,
-            "REPORTED_VERSION": version or expected_version,
+            "REPORTED_VERSION": reported_version,
             "NPM_EXIT": str(exit_code),
         },
         capture_output=True,
         text=True,
         check=False,
     )
-    published = exit_code == 0 and error is None
+    mismatch = name != PACKAGE_NAME or not version_matches
+    published = exit_code == 0 and not mismatch
     assert (result.returncode == 0) is published, result.stdout + result.stderr
-    if error:
-        assert f"::error::npm reads '{error}" in result.stdout
+    if mismatch:
+        assert f"::error::npm reads '{name}@{reported_version}'" in result.stdout
     calls = [
         shlex.split(line) for line in (tmp_path / "calls").read_text().splitlines()
     ]

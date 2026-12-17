@@ -407,7 +407,7 @@ regions = span_messages(span, split_compactions=True)
 |  |  |
 |------------------------------------|------------------------------------|
 | `source` | A `Timeline`, `TimelineSpan`, or `list[Event]`. |
-| `compaction` | How to handle compaction boundaries: `"all"` (default) merges across boundaries; `"last"` uses only the final `ModelEvent`'s messages; an `int` keeps the last *N* compaction regions. |
+| `compaction` | How to handle compaction boundaries: `"all"` (default) merges across boundaries; `"last"` uses only the final `ModelEvent`'s messages; an `int` keeps the last *N* compaction regions. Summaries and trims start a region; an edit does only when `split_compactions` is `True`; a failed compaction never does. |
 | `split_compactions` | When `True`, returns `list[list[ChatMessage]]` with one inner list per compaction region instead of a flat merged list. |
 
 : {tbl-colwidths=\[25,75\]}

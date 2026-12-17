@@ -12,9 +12,10 @@ from typing import Any, Literal
 import duckdb
 import pandas as pd
 import pytest
-from inspect_ai.event import timeline_build
+from inspect_ai.event import ScoreEditEvent, timeline_build
 from inspect_ai.log import read_eval_log, write_eval_log
 from inspect_ai.model import ModelOutput
+from inspect_ai.scorer import ScoreEdit
 from inspect_scout import Loader, Scanner, llm_scanner, loader, scan, scanner
 from inspect_scout._concurrency.common import ScannerJob
 from inspect_scout._scan import _scan_one
@@ -512,9 +513,23 @@ def test_reference_rows_from_worker_processes_resolve(tmp_path: Path) -> None:
 def test_bare_string_filter_beside_another_scanner_resolves_to_what_it_saw(
     tmp_path: Path,
 ) -> None:
-    """A filter given as a bare string is one item of the scan's shared read."""
+    """A filter given as a bare string names one type, in the scan and on resolve."""
     from inspect_scout import resolve_input_reference
     from inspect_scout._scanner.scanner import SCANNER_CONTENT_ATTR
+
+    # "score" is a substring of "score_edit": the log holds an event of each.
+    examples = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    source = sorted(examples.glob("*.eval"))[0]
+    log = read_eval_log(str(source))
+    assert log.samples
+    log.samples = log.samples[:1]
+    log.samples[0].events.append(
+        ScoreEditEvent(score_name="match", edit=ScoreEdit(value=1))
+    )
+    assert {"score", "score_edit"} <= {e.event for e in log.samples[0].events}
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    write_eval_log(log, str(logs_dir / source.name))
 
     seen: list[Transcript] = []
 
@@ -525,7 +540,7 @@ def test_bare_string_filter_beside_another_scanner_resolves_to_what_it_saw(
             return Result(value=len(t.events))
 
         # What `llm_scanner(content=...)` does with its argument.
-        setattr(scan_fn, SCANNER_CONTENT_ATTR, TranscriptContent(events="model"))
+        setattr(scan_fn, SCANNER_CONTENT_ATTR, TranscriptContent(events="score_edit"))
         return scan_fn
 
     @scanner(name="tools", events=["tool"])
@@ -535,12 +550,10 @@ def test_bare_string_filter_beside_another_scanner_resolves_to_what_it_saw(
 
         return scan_fn
 
-    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
     status = scan(
         scanners=[bare(), tools()],
         transcripts=transcripts_from(logs_dir),
-        scans=str(tmp_path),
-        limit=1,
+        scans=str(tmp_path / "scans"),
         max_processes=1,
         record_input="reference",
         display="none",
@@ -563,7 +576,7 @@ def test_bare_string_filter_beside_another_scanner_resolves_to_what_it_saw(
     resolved = resolve_input_reference(dict(zip(columns, values, strict=True)))
 
     (saw,) = seen
-    assert saw.events
+    assert [e.event for e in saw.events] == ["score_edit"]
     assert resolved.events == saw.events
 
 

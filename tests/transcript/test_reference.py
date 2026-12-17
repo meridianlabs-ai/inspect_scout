@@ -140,6 +140,7 @@ async def test_epoch_stored_as_text_names_the_sample() -> None:
             "input_content": None,
         }
     )
+    assert ref.transcript_task_repeat == SAMPLE.epoch
     transcript = await read_referenced_transcript(str(EVAL_LOG), ref)
     assert transcript.transcript_id == SAMPLE_UUID
 

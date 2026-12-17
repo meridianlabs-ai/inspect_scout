@@ -102,11 +102,15 @@ class InputReference:
             raise InputReferenceUnavailable(
                 "unavailable", "The result row's content filters could not be read."
             ) from ex
+        # A results file can hold the epoch as text.
+        repeat = row.get("transcript_task_repeat")
+        if isinstance(repeat, str):
+            repeat = int(repeat) if repeat.isdecimal() else None
         return InputReference(
             transcript_id=str(transcript_id),
             transcript_source_uri=row.get("transcript_source_uri"),
             transcript_task_id=row.get("transcript_task_id"),
-            transcript_task_repeat=row.get("transcript_task_repeat"),
+            transcript_task_repeat=repeat,
             content=content,
         )
 
@@ -287,8 +291,7 @@ async def _is_referenced_sample(
     epoch: Any,
 ) -> bool:
     # The body must be the member's own sample, and that sample the row's.
-    # As text: a results file can hold either column as a string.
-    if str(body.id) != str(sample_id) or str(body.epoch) != str(epoch):
+    if str(body.id) != str(sample_id) or body.epoch != epoch:
         return False
     if body.uuid:
         return bool(body.uuid == transcript_id)

@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from functools import partial
 from logging import getLogger
 from typing import Any, Literal
 
@@ -19,6 +20,8 @@ from ._recorder.recorder import (
     ScanResultsDF,
     Status,
 )
+from ._scanner.filter import validate_events_filter, validate_messages_filter
+from ._transcript._interactive import run_sync
 from ._transcript.database.factory import transcripts_view
 from ._transcript.json.reducer import (
     ATTACHMENT_PREFIX,
@@ -36,6 +39,10 @@ def _cell(row: "Mapping[str, Any] | pd.Series[Any]", column: str) -> Any:
     """A row's value, reading the NA or NaN a DataFrame row holds for NULL as None."""
     value = row.get(column)
     return None if pd.api.types.is_scalar(value) and pd.isna(value) else value
+
+
+class _InvalidInputContent(ValueError):
+    """The reference row has malformed content filters."""
 
 
 class _InputReferenceNotFound(ValueError):
@@ -118,23 +125,45 @@ async def _read_input_reference(
         raise ValueError("reference row has no transcript_source_uri to resolve from")
     transcript_id = _cell(row, "transcript_id")
     content_json = _cell(row, "input_content")
-    content = (
-        TranscriptContent.from_json(content_json)
-        if content_json
-        else TranscriptContent(messages="all", events="all", timeline="all")
-    )
-    for name in ("messages", "events", "timeline"):
-        value = getattr(content, name)
-        if value is None or value == "all" or (name == "timeline" and value is True):
-            continue
-        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-            raise ValueError(f"invalid {name} filter in input_content")
-    if content.metadata is not None and not isinstance(content.metadata, bool):
-        raise ValueError("invalid metadata filter in input_content")
+    try:
+        content = (
+            TranscriptContent.from_json(content_json)
+            if content_json
+            else TranscriptContent(messages="all", events="all", timeline="all")
+        )
+        for name in ("messages", "events", "timeline"):
+            value = getattr(content, name)
+            if (
+                value is None
+                or value == "all"
+                or (name == "timeline" and value is True)
+            ):
+                continue
+            if not isinstance(value, list) or not all(
+                isinstance(v, str) for v in value
+            ):
+                raise ValueError(f"invalid {name} filter in input_content")
+            if name == "messages":
+                validate_messages_filter(value)
+            elif name == "timeline":
+                validate_events_filter(value, "timeline")
+            # EventFilter also accepts custom event names such as score_edit.
+            elif not value or "" in value or "all" in value:
+                raise ValueError("invalid events filter in input_content")
+        if content.metadata is not None and not isinstance(content.metadata, bool):
+            raise ValueError("invalid metadata filter in input_content")
+    except (TypeError, ValueError, RecursionError) as ex:
+        raise _InvalidInputContent("invalid input_content") from ex
     query = Query(where=[Column("transcript_id") == transcript_id])
-    async with transcripts_view(
-        str(source_uri), index_query=query, source_type=source_type
-    ) as view:
+    view = await run_sync(
+        partial(
+            transcripts_view,
+            str(source_uri),
+            index_query=query,
+            source_type=source_type,
+        )
+    )
+    async with view:
         # Read the index to its end: an index left open is closed later by
         # the garbage collector, in some other task.
         infos = [info async for info in view.select(query)]
@@ -146,7 +175,7 @@ async def _read_input_reference(
         # A read can return more than `content` asks for (an eval log's
         # stored timelines); the scan filtered that out.
         transcript = await view.read(infos[0], content, max_bytes=max_bytes)
-        return filter_transcript(transcript, content)
+        return await run_sync(filter_transcript, transcript, content)
 
 
 def scan_status(scan_location: str) -> Status:

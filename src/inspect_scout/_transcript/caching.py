@@ -13,8 +13,9 @@ from inspect_ai._util._async import run_coroutine, tg_collect
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.file import FileInfo, filesystem
 from inspect_ai._util.kvstore import KVStore, inspect_kvstore
-from inspect_ai.log._file import EvalLogInfo, log_files_from_ls
+from inspect_ai.log._file import EvalLogInfo, log_files_from_ls, log_files_from_ls_async
 
+from ._interactive import is_interactive, run_sync
 from .types import LogPaths
 
 DEFAULT_MAX_CACHE_ENTRIES = 5000
@@ -123,13 +124,14 @@ async def samples_df_with_caching_async(
 ) -> pd.DataFrame:
     """`samples_df_with_caching` for a caller with a running event loop.
 
-    Only the log expansion is awaited; the cached read stays synchronous and
-    blocks this thread exactly as the sync entry point does. See
-    `_resolve_logs_async` for why the expansion cannot nest.
+    Await log expansion on the caller's loop. For interactive reads, keep
+    the synchronous cache connection and all its work on a worker thread.
     """
     if not (paths_and_etags := await _resolve_logs_async(logs)):
         return pd.DataFrame()
-    return _samples_df_from_resolved(reader, paths_and_etags, cache_store, max_workers)
+    return await run_sync(
+        _samples_df_from_resolved, reader, paths_and_etags, cache_store, max_workers
+    )
 
 
 def _samples_df_from_resolved(
@@ -221,7 +223,8 @@ def _resolve_logs(logs: LogPaths) -> list[tuple[str, str]]:
     Returns:
         List of (path, etag) tuples where etag is either from filesystem or mtime:size fallback
     """
-    return _resolved_logs(run_coroutine(_expand_logs(_log_paths(logs))))
+    files = run_coroutine(_expand_logs(_log_paths(logs)))
+    return _resolved_logs(files, log_files_from_ls(files, sort=False))
 
 
 async def _resolve_logs_async(logs: LogPaths) -> list[tuple[str, str]]:
@@ -229,9 +232,10 @@ async def _resolve_logs_async(logs: LogPaths) -> list[tuple[str, str]]:
 
     `run_coroutine` nests `asyncio.run` inside the running loop, which can
     drain handles that loop's current iteration has already counted (#912).
-    An async caller awaits the expansion instead.
+    A renamed log can also require a header read during filename parsing.
     """
-    return _resolved_logs(await _expand_logs(_log_paths(logs)))
+    files = await _expand_logs(_log_paths(logs))
+    return _resolved_logs(files, await log_files_from_ls_async(files, sort=False))
 
 
 def _log_paths(logs: LogPaths) -> list[str]:
@@ -247,10 +251,11 @@ def _log_paths(logs: LogPaths) -> list[str]:
     ]
 
 
-def _resolved_logs(file_infos: list[FileInfo]) -> list[tuple[str, str]]:
+def _resolved_logs(
+    file_infos: list[FileInfo], eval_log_infos: list[EvalLogInfo]
+) -> list[tuple[str, str]]:
     """Expanded logs as (path, etag) pairs, etag falling back to mtime:size."""
     etag_map = {fi.name: fi.etag or f"{fi.mtime}:{fi.size}" for fi in file_infos}
-    eval_log_infos = log_files_from_ls(file_infos, sort=False)
     return [(log_file.name, etag_map[log_file.name]) for log_file in eval_log_infos]
 
 
@@ -273,13 +278,18 @@ async def _expand_log(fs: AsyncFilesystem, path: str) -> list[FileInfo]:
     try:
         info = await fs.info(path)
     except Exception:
+        if is_interactive():
+            # A row names one log. Listing its prefix can mask an access error.
+            raise
         # S3 has no directory objects, so info() raises for directory
         # prefixes; a path that lists as a non-empty directory is one.
         # Anything else (missing path, bad credentials) re-raises.
         if files := await list_files():
             return files
         raise
-    return await list_files() if info.type == "directory" else [info]
+    if info.type == "directory":
+        return [] if is_interactive() else await list_files()
+    return [info]
 
 
 def _get_cached_df(

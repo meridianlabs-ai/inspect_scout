@@ -237,14 +237,22 @@ def test_skip_resolution(
 @pytest.mark.parametrize(
     ("values", "reason"),
     [
-        ({"input_content": ""}, "unavailable"),
-        ({"input_content": "{"}, "unavailable"),
-        ({"input_content": "[1]"}, "unavailable"),
-        ({"input_content": '{"metadata":"false"}'}, "unavailable"),
-        ({"input_content": '{"messages":{"user":false}}'}, "unavailable"),
+        ({"input_content": ""}, "not_resolved"),
+        ({"input_content": "{"}, "not_resolved"),
+        ({"input_content": "[1]"}, "not_resolved"),
+        ({"input_content": '{"metadata":"false"}'}, "not_resolved"),
+        ({"input_content": '{"messages":{"user":false}}'}, "not_resolved"),
+        ({"input_content": '{"unknown":true}'}, "not_resolved"),
+        ({"input_content": '{"messages":["user","unknown"]}'}, "not_resolved"),
+        ({"input_content": '{"messages":["all"]}'}, "not_resolved"),
+        ({"input_content": '{"events":[""]}'}, "not_resolved"),
+        ({"input_content": '{"events":["all"]}'}, "not_resolved"),
+        ({"input_content": '{"events":[false]}'}, "not_resolved"),
+        ({"input_content": '{"events":[]}'}, "not_resolved"),
+        ({"input_content": '{"timeline":["unknown"]}'}, "not_resolved"),
         ({"transcript_id": None}, "not_found"),
         ({"transcript_source_uri": None}, "not_found"),
-        ({"transcript_source_uri": "private.json"}, "unavailable"),
+        ({"transcript_source_uri": "private.json"}, "not_resolved"),
         ({"transcript_id": "unknown"}, "not_found"),
     ],
 )
@@ -263,6 +271,19 @@ def test_standalone_unreadable_row(
     assert "private" not in body["input_error"]["message"]
 
 
+def test_standalone_legacy_filters(tmp_path: Path) -> None:
+    row = _scan(tmp_path, "reference")
+    _set_columns(
+        row,
+        input_content='{"messages":"user","events":["score_edit"],"timeline":true}',
+    )
+    body = _get(
+        TestClient(v2_api_app(input_reference_resolver=resolve_standalone_input)),
+        row.url(),
+    )
+    assert [message["role"] for message in body["input"]["messages"]] == ["user"]
+
+
 def test_standalone_source_limit(
     reference_row: ScanRow, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -275,6 +296,8 @@ def test_standalone_source_limit(
     body = _get(client, reference_row.url())
     assert body["input"] is None and body["input_data"] is None
     assert body["input_error"]["reason"] == "too_large"
+    assert "whole uncompressed .eval sample" in body["input_error"]["message"]
+    assert "before filtering" in body["input_error"]["message"]
     assert body["scan_events"] is not None
 
 

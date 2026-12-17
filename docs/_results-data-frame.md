@@ -135,7 +135,11 @@ If the scan read a transcript database, `transcript_source_uri` is each transcri
 
 When you open a result in `scout view`, Scout uses the scanner's filters to read the input from the recorded `.eval` log or from the transcript database named in the scan. Only open trusted scans this way. Scout reads these locations with the viewer server's filesystem credentials.
 
-The standalone viewer limits each read to 8 MiB of uncompressed sample data in an `.eval` file or stored content in a transcript database. A test sample containing many short messages used about 235 MiB of additional memory at that limit. Actual memory use depends on the content, including how much data is shared between events. If the source is missing, too large or unsupported (including a JSON log), the result stays visible with an explanation in place of the input.
+The standalone viewer checks the 8 MiB limit **before** applying the scanner's filters. It checks the whole uncompressed sample in an `.eval` log or the transcript's stored content in a database. For example, a messages-only scanner cannot show the input from a 40 MiB sample even if the messages alone would fit.
+
+For a remote `.eval` log, the viewer reads the ZIP directory and the requested member in place, skipping the scan's whole-file cache. The limit covers the sample. Reading the index and ZIP directory can transfer additional data.
+
+A test sample containing many short messages used about 235 MiB of additional memory at that limit. Actual memory use depends on the content, including how much data is shared between events. If the source is missing, too large or unsupported (including a JSON log), the result stays visible with an explanation in place of the input.
 
 An embedded viewer only resolves references when its host supplies a resolver. Offline bundles include the result and an explanation for reference rows. They never read or include the referenced input.
 

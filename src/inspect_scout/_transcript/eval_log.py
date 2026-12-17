@@ -3,12 +3,13 @@ import io
 import json
 import sqlite3
 import tempfile
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Iterator
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from logging import getLogger
 from os import PathLike
 from pathlib import Path
+from threading import Lock
 from types import TracebackType
 from typing import (
     Any,
@@ -67,6 +68,7 @@ from .._transcript.transcripts import Transcripts
 from .._util import constants as constants_mod
 from .._util.caching_async_zip import CachingAsyncZipReader
 from .._util.constants import TRANSCRIPT_SOURCE_EVAL_LOG
+from ._interactive import ReadFilesystem, is_interactive, run_sync, select_rows
 from .caching import samples_df_with_caching, samples_df_with_caching_async
 from .database.database import TranscriptsView
 from .database.schema import reserved_columns
@@ -87,7 +89,7 @@ from .types import (
     TranscriptMessagesAndEvents,
     TranscriptTooLargeError,
 )
-from .util import LazyJSONDict
+from .util import LazyJSONDict, resolve_timelines_and_filter_events
 
 logger = getLogger(__name__)
 
@@ -100,6 +102,7 @@ Logs: TypeAlias = (
 
 # Cache for named in-memory sqlite databases (sentinel connections keep dbs alive)
 _sqlite_cache: dict[str, sqlite3.Connection] = {}
+_sqlite_cache_lock = Lock()
 
 
 class _OwnedZipStreamContextManager:
@@ -303,7 +306,7 @@ class EvalLogTranscriptsView(TranscriptsView):
         self,
         logs: Logs | pd.DataFrame,
     ):
-        self._files_cache = init_task_files_cache()
+        self._files_cache = None if is_interactive() else init_task_files_cache()
 
         # pandas required
         verify_df_prerequisites()
@@ -332,38 +335,42 @@ class EvalLogTranscriptsView(TranscriptsView):
         if self._conn is not None:
             return
 
-        if self._cache_key and self._cache_key in _sqlite_cache:
-            # L2 cache hit - connect to existing named in-memory db
-            self._conn = sqlite3.connect(
-                f"file:{self._cache_key}?mode=memory&cache=shared", uri=True
+        # Keep the database alive across the worker handoff even if a viewer
+        # notification clears the cache before the new connection opens.
+        cached = _sqlite_cache.get(self._cache_key) if self._cache_key else None
+        df = None
+        if cached is None:
+            df = (
+                self._logs_input
+                if isinstance(self._logs_input, pd.DataFrame)
+                else await _index_logs_async(self._logs_input)
             )
+        await run_sync(self._connect_sqlite, df)
+
+    def _connect_sqlite(self, df: pd.DataFrame | None) -> None:
+        # A request owns its connection. Successive operations may run on
+        # different workers, but never concurrently on the same connection.
+        same_thread = not is_interactive()
+        if df is not None and df.columns.empty:
+            self._is_empty = True
+            self._conn = sqlite3.connect(":memory:", check_same_thread=same_thread)
+            return
+
+        if self._cache_key:
+            uri = f"file:{self._cache_key}?mode=memory&cache=shared"
+            self._conn = sqlite3.connect(uri, uri=True, check_same_thread=same_thread)
+            if df is not None:
+                # Two cold readers can finish indexing the same log together.
+                # Publish the sentinel only after the table is ready.
+                with _sqlite_cache_lock:
+                    if self._cache_key not in _sqlite_cache:
+                        df.to_sql(
+                            TRANSCRIPTS, self._conn, index=False, if_exists="replace"
+                        )
+                        _sqlite_cache[self._cache_key] = sqlite3.connect(uri, uri=True)
         else:
-            # Cache miss - build DataFrame and populate SQLite
-            if isinstance(self._logs_input, pd.DataFrame):
-                df = self._logs_input
-            else:
-                df = await _index_logs_async(self._logs_input)
-
-            # Guard: zero-column DataFrames produce invalid SQL
-            # (e.g. eval logs with no samples). Set the empty flag and
-            # open a no-op connection so connect() is idempotent.
-            if df.columns.empty:
-                self._is_empty = True
-                self._conn = sqlite3.connect(":memory:")
-                return
-
-            if self._cache_key:
-                self._conn = sqlite3.connect(
-                    f"file:{self._cache_key}?mode=memory&cache=shared", uri=True
-                )
-                # Keep sentinel connection to prevent db from being destroyed
-                _sqlite_cache[self._cache_key] = sqlite3.connect(
-                    f"file:{self._cache_key}?mode=memory&cache=shared", uri=True
-                )
-            else:
-                # No cache key (DataFrame input) - use anonymous memory db
-                self._conn = sqlite3.connect(":memory:")
-
+            assert df is not None
+            self._conn = sqlite3.connect(":memory:", check_same_thread=same_thread)
             df.to_sql(TRANSCRIPTS, self._conn, index=False, if_exists="replace")
 
         self._columns = {
@@ -375,6 +382,10 @@ class EvalLogTranscriptsView(TranscriptsView):
 
     @override
     async def select(self, query: Query | None = None) -> AsyncIterator[TranscriptInfo]:
+        for info in await select_rows(self._select(query)):
+            yield info
+
+    def _select(self, query: Query | None) -> Iterator[TranscriptInfo]:
         assert self._conn is not None
         if self._is_empty:
             return
@@ -612,7 +623,7 @@ class EvalLogTranscriptsView(TranscriptsView):
                     metadata=content.metadata is not False,
                 )
 
-        return _resolve_timelines_and_filter_events(transcript, content)
+        return await run_sync(resolve_timelines_and_filter_events, transcript, content)
 
     @override
     async def open(
@@ -739,7 +750,7 @@ class EvalLogTranscriptsView(TranscriptsView):
 
     async def disconnect(self) -> None:
         if self._conn is not None:
-            self._conn.close()
+            await run_sync(self._conn.close)
             self._conn = None
             self._columns = set()
 
@@ -763,11 +774,11 @@ class EvalLogTranscriptsView(TranscriptsView):
         self, t: TranscriptInfo
     ) -> tuple[CachingAsyncZipReader, ZipEntry]:
         """Get ZIP reader and entry for transcript's sample file."""
-        id_, epoch = self._get_sample_id_and_epoch(t)
+        id_, epoch = await run_sync(self._get_sample_id_and_epoch, t)
         sample_file_name = f"samples/{id_}_epoch_{epoch}.json"
 
         if not self._fs:
-            self._fs = AsyncFilesystem()
+            self._fs = ReadFilesystem()
 
         assert t.source_uri  # validated by callers
         source_uri = (
@@ -781,37 +792,6 @@ class EvalLogTranscriptsView(TranscriptsView):
         zip_reader = CachingAsyncZipReader(self._fs, source_uri)
         entry = await zip_reader.get_member_entry(sample_file_name)
         return zip_reader, entry
-
-
-def _resolve_timelines_and_filter_events(
-    transcript: Transcript, content: TranscriptContent
-) -> Transcript:
-    """Post-process a loaded transcript for timeline requests."""
-    # Fallback: older eval logs don't store timelines, so build
-    # from events.
-    if content.timeline is not None and not transcript.timelines and transcript.events:
-        from inspect_ai.event import timeline_build
-
-        from .util import filter_timelines
-
-        raw_timeline = timeline_build(transcript.events)
-        timelines = filter_timelines([raw_timeline], content.timeline)
-        transcript = transcript.model_copy(update={"timelines": timelines})
-
-    # Filter events back down to what the scanner requested
-    # (we loaded "all" above only for timeline resolution).
-    if (
-        content.timeline is not None
-        and content.events is not None
-        and content.events != "all"
-    ):
-        from .util import filter_list
-
-        transcript = transcript.model_copy(
-            update={"events": filter_list(transcript.events, content.events)}
-        )
-
-    return transcript
 
 
 def transcripts_from_logs(logs: Logs) -> Transcripts:

@@ -5,11 +5,17 @@ from logging import getLogger
 from typing import Any, Literal, NamedTuple
 
 import anyio
+import duckdb
 from starlette.requests import Request
 
 from .._scanner.result import _serialize_input
-from .._scanresults import _InputReferenceNotFound, _read_input_reference
+from .._scanresults import (
+    _InputReferenceNotFound,
+    _InvalidInputContent,
+    _read_input_reference,
+)
 from .._scanspec import ScanTranscripts
+from .._transcript._interactive import interactive_read
 from .._transcript.types import Transcript, TranscriptTooLargeError
 
 logger = getLogger(__name__)
@@ -78,36 +84,64 @@ async def resolve_standalone_input(
         # The JSON log reader loads the sample before checking its size.
         if not isinstance(uri, str) or not uri.endswith(".eval"):
             raise InputReferenceUnavailable(
-                "unavailable",
+                "not_resolved",
                 "The viewer can only read references to .eval logs or transcript databases.",
             )
 
-    content = row.get("input_content")
-    if content is not None and (not isinstance(content, str) or not content):
-        raise InputReferenceUnavailable(
-            "unavailable", "The result row's content filters could not be read."
-        )
     try:
-        transcript = await _read_input_reference(
-            row,
-            transcripts=location,
-            max_bytes=MAX_INPUT_BYTES,
-            source_type=source.type if source else None,
-        )
+        content = row.get("input_content")
+        if content is not None and (not isinstance(content, str) or not content):
+            raise _InvalidInputContent("expected nonempty JSON in input_content")
+        async with interactive_read():
+            transcript = await _read_input_reference(
+                row,
+                transcripts=location,
+                max_bytes=MAX_INPUT_BYTES,
+                source_type="database" if location else "eval_log",
+            )
         return await anyio.to_thread.run_sync(_serialize_transcript, transcript)
+    except _InvalidInputContent as ex:
+        raise InputReferenceUnavailable(
+            "not_resolved", "The result row's content filters could not be read."
+        ) from ex
     except (FileNotFoundError, _InputReferenceNotFound) as ex:
         raise InputReferenceUnavailable(
             "not_found", "The source transcript could not be found."
         ) from ex
     except TranscriptTooLargeError as ex:
+        subject = (
+            "stored database content" if location else "whole uncompressed .eval sample"
+        )
         raise InputReferenceUnavailable(
-            "too_large", "The source transcript exceeds the viewer's size limit."
+            "too_large",
+            f"The {subject} exceeds the viewer's {ex.max_size / (1024 * 1024):g} MiB "
+            "limit before filtering.",
         ) from ex
     except Exception as ex:
+        if _permission_denied(ex):
+            raise InputReferenceUnavailable(
+                "forbidden", "The viewer does not have permission to read this input."
+            ) from ex
         logger.warning("Could not resolve a scan input", exc_info=True)
         raise InputReferenceUnavailable(
             "unavailable", "The referenced input could not be read."
         ) from ex
+
+
+def _permission_denied(error: Exception) -> bool:
+    if isinstance(error, (PermissionError, duckdb.PermissionException)):
+        return True
+    if isinstance(error, duckdb.HTTPException):
+        return getattr(error, "status_code", None) in (401, 403)
+    # S3 HeadObject can return just the HTTP code instead of AccessDenied.
+    response = getattr(error, "response", None)
+    if isinstance(response, dict):
+        return response.get("Error", {}).get("Code") in (
+            "403",
+            "AccessDenied",
+            "Forbidden",
+        )
+    return False
 
 
 def _serialize_transcript(transcript: Transcript) -> ResolvedInput:

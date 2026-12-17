@@ -3,11 +3,16 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import duckdb
+import pyarrow as pa
 
 from .._query.sql import quote_identifier
+
+DUCKDB_VERSION = tuple(int(part) for part in duckdb.__version__.split(".")[:2])
+"""Installed DuckDB (major, minor) version."""
 
 
 def generated_identifier(prefix: str) -> str:
@@ -93,6 +98,38 @@ def parquet_view(
         yield view_name
     finally:
         drop_view(conn, view_name)
+
+
+def fetch_one(
+    conn: duckdb.DuckDBPyConnection,
+    sql: str,
+    params: Sequence[object] | None = None,
+) -> tuple[Any, ...] | None:
+    """Run a query and return its first row, or None if it has no rows.
+
+    Reads the whole result: DuckDB 2 refuses other work on a connection
+    (relation reads, registering functions) while an `execute()` result is
+    unfinished, and `fetchone()` leaves it unfinished.
+    """
+    rows = conn.execute(sql, params).fetchall()
+    return rows[0] if rows else None
+
+
+def to_arrow_table(conn: duckdb.DuckDBPyConnection, sql: str) -> pa.Table:
+    """Run a query and return its rows as an Arrow table."""
+    table: pa.Table = conn.sql(sql).to_arrow_table()
+    return table
+
+
+def to_arrow_reader(conn: duckdb.DuckDBPyConnection, sql: str) -> pa.RecordBatchReader:
+    """Run a query and stream its rows as an Arrow record batch reader."""
+    relation = conn.sql(sql)
+    # DuckDB before 1.5 has only fetch_arrow_reader(), which 1.5+ deprecates
+    if DUCKDB_VERSION >= (1, 5):
+        reader: pa.RecordBatchReader = relation.to_arrow_reader()
+    else:
+        reader = relation.fetch_arrow_reader()
+    return reader
 
 
 def relation_columns(

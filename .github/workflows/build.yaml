@@ -36,7 +36,7 @@ jobs:
         with:
           persist-credentials: false
       # Ruff only reads the source, so the project itself does not install.
-      - uses: meridianlabs-ai/actions/install-python-dependencies@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
+      - uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: locked
           python-version: "3.11"
@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: meridianlabs-ai/actions/install-python-dependencies@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
+      - uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: locked
           python-version: ${{ matrix.python-version }}
@@ -94,11 +94,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: meridianlabs-ai/actions/install-python-dependencies@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
+      - uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: locked
           python-version: ${{ matrix.python-version }}
           extras: dev
+      - name: Run tests
+        run: uv run --no-sync pytest
+      - name: Minimize uv cache
+        if: ${{ !cancelled() }}
+        run: uv cache prune --ci
+
+  # The lock resolves DuckDB 2.x, which py-test covers. DuckDB 1.4.0 is the
+  # supported floor, so run the suite against it too.
+  py-test-duckdb-1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
+        with:
+          versions: locked
+          python-version: "3.11"
+          extras: dev
+      - name: Install DuckDB 1.4.0
+        run: uv pip install --no-deps --only-binary duckdb "duckdb==1.4.0"
       - name: Run tests
         run: uv run --no-sync pytest
       - name: Minimize uv cache
@@ -117,7 +139,7 @@ jobs:
           persist-credentials: false
       # The project's locked dependencies, not the project itself: the step
       # after the build installs the wheel.
-      - uses: meridianlabs-ai/actions/install-python-dependencies@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
+      - uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: locked
           python-version: ${{ matrix.python-version }}
@@ -151,7 +173,7 @@ jobs:
           persist-credentials: false
           submodules: true
 
-      - uses: meridianlabs-ai/actions/install-python-dependencies@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main
+      - uses: meridianlabs-ai/actions/install-python-dependencies@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
         with:
           versions: locked
           python-version: "3.11"
@@ -160,7 +182,7 @@ jobs:
         with:
           package_json_file: src/inspect_scout/_view/ts-mono/package.json
       - name: Install Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -255,7 +277,7 @@ jobs:
           package_json_file: src/inspect_scout/_view/ts-mono/package.json
 
       - name: Install Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -287,7 +309,7 @@ jobs:
           package_json_file: src/inspect_scout/_view/ts-mono/package.json
 
       - name: Install Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm

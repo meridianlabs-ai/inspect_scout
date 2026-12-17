@@ -1,14 +1,14 @@
 import abc
 from collections.abc import AsyncIterator, Iterator
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Mapping, Sequence
 
 import duckdb
 import pandas as pd
 import pyarrow as pa
-from pydantic import JsonValue
+from pydantic import Field, JsonValue
 
 if TYPE_CHECKING:
     from pyarrow import Scalar
@@ -17,7 +17,7 @@ from .._query.sql import quote_identifier
 from .._scanner.result import Error, ResultReport
 from .._scanspec import ScanSpec, ScanTranscripts
 from .._transcript.types import TranscriptInfo
-from .._util.duckdb import generated_identifier
+from .._util.duckdb import DUCKDB_VERSION, generated_identifier, to_arrow_reader
 from .summary import Summary
 
 HEAVY_COLUMNS: tuple[str, ...] = ("input", "input_data", "scan_events")
@@ -58,6 +58,15 @@ class Status:
 
     errors: list[Error]
     """Errors during last scan attempt."""
+
+    interrupted: Annotated[bool, Field(exclude=True)] = field(
+        default=False, kw_only=True
+    )
+    """Did the scan stop early on an exception or cancellation. Includes a scan that
+    could not start scanning (e.g. no transcripts to scan) and a failure after all
+    results were saved; the saved scan is then incomplete too, and a resume completes
+    it. Only set on the status a scan call returns; not saved with the scan or in API
+    responses."""
 
 
 @dataclass
@@ -150,8 +159,12 @@ class ScanResultsDF(Status):
         summary: Summary,
         errors: list[Error],
         scanners: Mapping[str, pd.DataFrame],
+        *,
+        interrupted: bool = False,
     ) -> None:
-        super().__init__(complete, spec, location, summary, errors)
+        super().__init__(
+            complete, spec, location, summary, errors, interrupted=interrupted
+        )
         self.scanners = scanners
 
 
@@ -211,6 +224,10 @@ class ScanResultsDB(Status):
             FileExistsError: If the file exists and overwrite is False
 
         Note:
+            On DuckDB 2, this first runs any `execute()` result left open on
+            `conn` to its end, so rows not yet fetched from it are lost. On
+            DuckDB 1.x that result stays readable.
+
             Cloud storage requires the httpfs extension (autoloaded on first use)
             and appropriate credentials:
             - S3: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY environment variables
@@ -227,6 +244,12 @@ class ScanResultsDB(Status):
                 f"Use overwrite=True to replace it."
             )
 
+        # DuckDB 2 refuses relation reads while an execute() result the caller
+        # left open on self.conn is unfinished. A cursor can't stand in: the
+        # views read session variables that only self.conn has.
+        if DUCKDB_VERSION >= (2, 0):
+            self.conn.complete()
+
         # If overwriting, delete the existing file
         if path.exists() and overwrite:
             path.unlink()
@@ -237,13 +260,12 @@ class ScanResultsDB(Status):
         try:
             # Materialize each logical scanner relation into the file database
             for scanner_name, table_name in self.scanner_tables.items():
-                # Read the data from the in-memory connection into a DataFrame
-                df = self.conn.execute(
-                    f"SELECT * FROM {quote_identifier(table_name)}"
-                ).fetchdf()
+                reader = to_arrow_reader(
+                    self.conn, f"SELECT * FROM {quote_identifier(table_name)}"
+                )
 
                 registered_name = generated_identifier("export")
-                file_conn.register(registered_name, df)
+                file_conn.register(registered_name, reader)
                 try:
                     file_conn.execute(
                         f"CREATE TABLE {quote_identifier(scanner_name)} AS "

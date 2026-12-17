@@ -1,7 +1,7 @@
 import json
 import os
 import traceback
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from functools import partial
 from logging import getLogger
 from pathlib import Path
@@ -12,7 +12,9 @@ from typing import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Iterator,
     Mapping,
+    NamedTuple,
     Sequence,
     cast,
 )
@@ -36,9 +38,13 @@ from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model import (
     Model,
     ModelRoles,
+    init_model_roles,
     init_model_usage,
     resolve_models,
+    role_usage_context_var,
+    sample_role_usage_context_var,
 )
+from inspect_ai.model._model import model_roles as active_model_roles
 from inspect_ai.model._model_config import (
     ModelConfig,
     model_config_to_model,
@@ -54,7 +60,7 @@ from typing_extensions import Unpack
 
 from inspect_scout._concurrency._mp_common import set_log_level
 from inspect_scout._project import read_project
-from inspect_scout._scanjob import merge_project_into_scanjob
+from inspect_scout._scanjob import merge_project_into_scanjob, project_model_roles
 from inspect_scout._scanner.metrics import metrics_accumulators
 from inspect_scout._transcript.local_files_cache import (
     cleanup_task_files_cache,
@@ -63,7 +69,7 @@ from inspect_scout._transcript.local_files_cache import (
 from inspect_scout._util.attachments import resolve_event_attachments
 from inspect_scout._util.refusal import RefusalError
 from inspect_scout._validation.predicates import PredicateFn
-from inspect_scout._validation.types import ValidationSet
+from inspect_scout._validation.types import ValidationCase, ValidationSet
 from inspect_scout._validation.validate import validate
 from inspect_scout._view.notify import view_notify_scan
 
@@ -366,28 +372,33 @@ async def scan_async(
     if scanjob._generate_config.max_connections is None:
         scanjob._generate_config.max_connections = scanjob._max_transcripts
 
-    # initialize runtime context
-    resolved_model, resolved_model_args, resolved_model_roles = init_scan_model_context(
+    # initialize runtime context; the effective roles are local to this call
+    with scan_model_context(
         model=model or scanjob._model,
         model_config=scanjob._generate_config,
         model_base_url=model_base_url or scanjob._model_base_url,
         model_args=model_args or scanjob._model_args,
-        model_roles=model_roles or scanjob._model_roles,
-    )
-    # only set the scanjob model if we have one
-    if str(resolved_model) != "none/none":
-        scanjob._model = resolved_model
-    scanjob._model_args = resolved_model_args
-    scanjob._model_roles = resolved_model_roles
+        model_roles=model_roles
+        if model_roles is not None
+        else scanjob._model_roles
+        if scanjob._model_roles is not None
+        else project_model_roles(project),
+    ) as (resolved_model, resolved_model_args, resolved_model_roles):
+        # only set the scanjob model if we have one
+        if str(resolved_model) != "none/none":
+            scanjob._model = resolved_model
+        scanjob._model_args = resolved_model_args
 
-    scan = await create_scan(scanjob)
-    if dry_run:
-        return await _scan_dry_run(scan)
+        scan = await create_scan(scanjob, resolved_model_roles)
+        if dry_run:
+            return await _scan_dry_run(scan)
 
-    recorder = scan_recorder_for_location(scanjob._scans)
-    await recorder.init(scan.spec, scanjob._scans)
+        recorder = scan_recorder_for_location(scanjob._scans)
+        await recorder.init(scan.spec, scanjob._scans)
 
-    return await _scan_async(scan=scan, recorder=recorder, fail_on_error=fail_on_error)
+        return await _scan_async(
+            scan=scan, recorder=recorder, fail_on_error=fail_on_error
+        )
 
 
 def scan_resume(
@@ -499,16 +510,17 @@ async def scan_resume_async(
     generate_config = models.generate_config
     if generate_config is None and models.model is not None:
         generate_config = models.model.config
-    init_scan_model_context(
+    with scan_model_context(
         model=model_config_to_model(models.model) if models.model else None,
         model_config=generate_config,
         model_roles=model_roles_config_to_model_roles(models.model_roles),
-    )
-
-    # create recorder and scan
-    recorder = scan_recorder_for_location(scan_location)
-    await recorder.resume(scan_location)
-    return await _scan_async(scan=scan, recorder=recorder, fail_on_error=fail_on_error)
+    ):
+        # create recorder and scan
+        recorder = scan_recorder_for_location(scan_location)
+        await recorder.resume(scan_location)
+        return await _scan_async(
+            scan=scan, recorder=recorder, fail_on_error=fail_on_error
+        )
 
 
 def scan_complete(
@@ -1002,6 +1014,36 @@ def init_environment() -> None:
 _initialized_environment: bool = False
 
 
+@contextmanager
+def scan_model_context(
+    model: str | Model | None = None,
+    model_config: GenerateConfig | None = None,
+    model_base_url: str | None = None,
+    model_args: dict[str, Any] | str | None = None,
+    model_roles: ModelRoles | None = None,
+) -> Iterator[tuple[Model, dict[str, Any], dict[str, Model | list[Model]] | None]]:
+    """Bind the scan's model context, restoring the caller's on exit.
+
+    The scan's role usage is counted in fresh dicts, so it neither adds to the
+    caller's role usage nor reaches a later eval in the same task.
+    """
+    caller_model_roles = active_model_roles()
+    role_usage = role_usage_context_var.set({})
+    sample_role_usage = sample_role_usage_context_var.set({})
+    try:
+        yield init_scan_model_context(
+            model=model,
+            model_config=model_config,
+            model_base_url=model_base_url,
+            model_args=model_args,
+            model_roles=model_roles,
+        )
+    finally:
+        sample_role_usage_context_var.reset(sample_role_usage)
+        role_usage_context_var.reset(role_usage)
+        init_model_roles(caller_model_roles)
+
+
 def init_scan_model_context(
     model: str | Model | None = None,
     model_config: GenerateConfig | None = None,
@@ -1413,6 +1455,13 @@ async def _scan_item(
             traceback=traceback.format_exc(),
             refusal=isinstance(ex, RefusalError),
         )
+        # A labelled case whose scan raised is still a validation
+        # case: record it as errored so the metrics count it instead
+        # of scoring only the cases that happened to succeed.
+        if validation and job.scanner_name in validation and type_and_ids is not None:
+            validation_result = _errored_validation(
+                validation[job.scanner_name], type_and_ids[1]
+            )
 
     # Materialize a streamed handle for the record. Results must be
     # self-contained (readable without the original logs), and a
@@ -1627,28 +1676,65 @@ def _resolve_validation(
         }
 
 
+class _FoundCase(NamedTuple):
+    case: ValidationCase
+    predicate: str | None
+    """Effective predicate name for storage (None if callable)."""
+
+
+def _validation_case_for(
+    validation_set: ValidationSet, scan_ids: str | list[str]
+) -> _FoundCase | None:
+    """The validation case for `scan_ids` and its predicate name, if there is one."""
+    # normalize scan_ids to str for single-element lists
+    scan_ids = scan_ids[0] if len(scan_ids) == 1 else scan_ids
+
+    v_case = next(
+        (c for c in validation_set.cases if c.id == scan_ids),
+        None,
+    )
+    if v_case is None:
+        return None
+
+    # Determine effective predicate (per-case overrides global, default to "eq")
+    effective_predicate = v_case.predicate or validation_set.predicate or "eq"
+    # Convert to string for storage (None if callable)
+    predicate_str = (
+        effective_predicate if isinstance(effective_predicate, str) else None
+    )
+    return _FoundCase(case=v_case, predicate=predicate_str)
+
+
+def _errored_validation(
+    validation_set: ValidationSet, scan_ids: str | list[str]
+) -> ResultValidation | None:
+    """Validation record for a case whose scan raised before it was validated."""
+    found = _validation_case_for(validation_set, scan_ids)
+    if found is None:
+        return None
+    return ResultValidation(
+        target=(
+            cast(JsonValue, found.case.labels)
+            if found.case.labels is not None
+            else found.case.target
+        ),
+        valid=False,
+        predicate=found.predicate,
+        split=found.case.split,
+        errored=True,
+    )
+
+
 async def _validate_scan(
     validation_set: ValidationSet,
     scan_ids: str | list[str],
     scan_result: Result,
 ) -> ResultValidation | None:
-    # normalize scan_ids to str for single-element lists
-    scan_ids = scan_ids[0] if len(scan_ids) == 1 else scan_ids
+    found = _validation_case_for(validation_set, scan_ids)
 
-    # is there a validation case for the scan_ids?
-    v_case = next(
-        (c for c in validation_set.cases if c.id == scan_ids),
-        None,
-    )
-
-    # if so then perform the validation and return it
-    if v_case:
-        # Determine effective predicate (per-case overrides global, default to "eq")
-        effective_predicate = v_case.predicate or validation_set.predicate or "eq"
-        # Convert to string for storage (None if callable)
-        predicate_str = (
-            effective_predicate if isinstance(effective_predicate, str) else None
-        )
+    # if there is a case then perform the validation and return it
+    if found:
+        v_case, predicate_str = found.case, found.predicate
 
         async with span("validation"):
             # Handle label-based validation for resultsets

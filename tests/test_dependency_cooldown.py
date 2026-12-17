@@ -27,6 +27,7 @@ LOCKED_JOBS = {
     "py-ruff": {"python-version": "3.11", "project-install": "skip", "extras": "dev"},
     "py-mypy": {"python-version": MATRIX_PYTHON, "extras": "dev"},
     "py-test": {"python-version": MATRIX_PYTHON, "extras": "dev"},
+    "py-test-duckdb-1": {"python-version": "3.11", "extras": "dev"},
     "py-build": {"python-version": MATRIX_PYTHON, "project-install": "skip"},
     "check-schema-and-types": {"python-version": "3.11"},
 }

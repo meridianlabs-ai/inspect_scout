@@ -1,5 +1,6 @@
+import json
 from collections.abc import AsyncIterable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from os import PathLike
 from typing import Any, Literal, Protocol, Sequence, TypeAlias, cast
 
@@ -48,6 +49,15 @@ class TranscriptTooLargeError(Exception):
         self.size = size
         self.max_size = max_size
         super().__init__(f"Transcript {transcript_id}: {size} bytes exceeds {max_size}")
+
+
+class TranscriptTooLargeToRecordError(Exception):
+    """A serialized input cell is too big for a parquet cell; the row degrades to a reference."""
+
+    def __init__(self, cell: str, size: int):
+        super().__init__(cell, size)
+        self.cell = cell
+        self.size = size
 
 
 EventType = Literal[
@@ -104,6 +114,11 @@ class TranscriptContent:
     honored when every scanner in the scan declines; a scanner sharing a
     read with one that wants metadata receives it anyway.
     """
+
+    def to_json(self) -> str:
+        """Filters as JSON, for the results `input_content` column."""
+        # A filter may be any Sequence; json only encodes list and tuple.
+        return json.dumps(asdict(self), default=list)
 
 
 class BytesContextManager:

@@ -2,6 +2,7 @@ import json
 import os
 import traceback
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import replace
 from functools import partial
 from logging import getLogger
 from pathlib import Path
@@ -103,9 +104,11 @@ from ._scanjob import (
     Scanners,
 )
 from ._scanjob_config import ScanJobConfig
+from ._scanner._loaders import is_identity_loader
 from ._scanner.loader import config_for_loader
 from ._scanner.result import (
     Error,
+    ReferenceTranscript,
     ReportInput,
     Result,
     ResultReport,
@@ -130,6 +133,7 @@ from ._transcript.types import (
     Transcript,
     TranscriptContent,
     TranscriptInfo,
+    TranscriptTooLargeToRecordError,
 )
 from ._transcript.util import union_transcript_contents
 from ._util.constants import DEFAULT_MAX_TRANSCRIPTS
@@ -763,6 +767,7 @@ async def _scan_async_inner(
                                 scanner_name=scanner_names_list[idx],
                                 followers=followers,
                                 on_complete=on_complete,
+                                union_metadata=union_content.metadata,
                             )
 
                         # Run the first scanner alone for each transcript;
@@ -1221,6 +1226,15 @@ async def _transcript_for_record(handle: TranscriptHandle) -> ReportInput:
     return await handle.load()
 
 
+def _reference_for_record(job: ScannerJob) -> ReferenceTranscript:
+    # The scanner's own message, event and timeline filters, not the shared
+    # read's union, so resolving the reference reproduces what this scanner
+    # was given. `metadata` is the shared read's: a scanner that declined it
+    # is given what the read loaded for a sibling.
+    content = replace(_content_for_scanner(job.scanner), metadata=job.union_metadata)
+    return ReferenceTranscript(content_json=content.to_json())
+
+
 def _stream_error_report(job: ScannerJob, ex: Exception) -> ResultReport:
     """Error report for an exception raised lazily during iteration.
 
@@ -1239,6 +1253,7 @@ def _stream_error_report(job: ScannerJob, ex: Exception) -> ResultReport:
         input_type="transcript",
         input_ids=[job.transcript_info.transcript_id],
         input=report_input,
+        input_reference=_reference_for_record(job),
         result=None,
         validation=None,
         error=Error(
@@ -1463,8 +1478,23 @@ async def _scan_item(
                 validation[job.scanner_name], type_and_ids[1]
             )
 
-    # Materialize a streamed handle for the record. Results must be
-    # self-contained (readable without the original logs), and a
+    # What a row records when it cannot hold its transcript: the scanner's
+    # filters, which read the input back from the source. A custom loader
+    # may change the transcript, which re-reading the source would not
+    # reproduce, so its output has none.
+    reference = (
+        _reference_for_record(job)
+        if handle_input is not None
+        or (
+            isinstance(loader_input, Transcript)
+            and is_identity_loader(config_for_scanner(job.scanner).loader)
+        )
+        else None
+    )
+
+    # Materialize a streamed handle for the record. Results are
+    # self-contained (readable without the original logs) except where
+    # the handlers below degrade a row to a reference, and a
     # parquet cell is an atomic value, so the transcript has to exist
     # in full at write time. Doing it here -- after the scan, success
     # or error -- keeps it out of memory for the scan itself.
@@ -1473,17 +1503,30 @@ async def _scan_item(
             report_input = await _transcript_for_record(handle_input)
         except PrerequisiteError:
             raise
+        except TranscriptTooLargeToRecordError as ex:
+            # A storage limit, not a scan failure, so fail_on_error does
+            # not apply (the parent-side backstop in
+            # `ResultReport.to_df_columns` cannot raise either).
+            logger.warning(
+                "Transcript %s: serialized '%s' is %d bytes, over the "
+                "parquet cell cap; recording a reference to the source "
+                "instead.",
+                job.transcript_info.transcript_id,
+                ex.cell,
+                ex.size,
+            )
+            report_input = _reference_for_record(job)
         except Exception as ex:  # pylint: disable=W0718
             if fail_on_error:
                 raise
             # The scan ran, but its transcript can't be read back for
             # the record. Keep whatever the scan produced and surface
             # the read failure as this row's error -- never a clean
-            # result over an info-only placeholder.
-            report_input = _info_placeholder_transcript(handle_input.info)
+            # result over a reference to unreadable content.
+            report_input = _reference_for_record(job)
             logger.warning(
                 "Unable to read transcript %s for the result record; "
-                "recording metadata only.",
+                "recording a reference to the source instead.",
                 job.transcript_info.transcript_id,
                 exc_info=True,
             )
@@ -1505,6 +1548,7 @@ async def _scan_item(
         input_type=type_and_ids[0],
         input_ids=type_and_ids[1],
         input=report_input,
+        input_reference=reference,
         result=final_result,
         validation=validation_result,
         error=error,

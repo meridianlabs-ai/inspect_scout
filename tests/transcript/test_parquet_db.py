@@ -2326,3 +2326,21 @@ async def test_pool_dedup_content_size_includes_pools(
     assert size >= streamed_size * 0.9, (
         f"Content size {size} omits pool data (streamed {streamed_size} bytes)"
     )
+
+
+@pytest.mark.asyncio
+async def test_stream_external_messages_only(tmp_path: Path) -> None:
+    import pyarrow.parquet as pq
+
+    messages = '[{"role":"user","content":"こんにちは"}]'
+    pq.write_table(
+        pa.table({"transcript_id": ["one"], "messages": [messages]}),
+        tmp_path / "external.parquet",
+    )
+    async with ParquetTranscriptsDB(str(tmp_path), read_only=True) as db:
+        [info] = [item async for item in db.select()]
+        content = await db.read_messages_events(info)
+    assert content.uncompressed_size == len(messages.encode())
+    result = await _consume_messages_events(content)
+    assert result["messages"] == json.loads(messages)
+    assert result["events"] == []

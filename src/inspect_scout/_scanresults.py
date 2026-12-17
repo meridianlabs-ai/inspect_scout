@@ -101,6 +101,16 @@ async def resolve_input_reference_async(
             from, or its source does not hold the transcript.
         TranscriptTooLargeError: If the source exceeds `max_bytes`.
     """
+    return await _read_input_reference(row, transcripts, max_bytes=max_bytes)
+
+
+async def _read_input_reference(
+    row: "Mapping[str, Any] | pd.Series[Any]",
+    transcripts: str | None,
+    *,
+    max_bytes: int | None,
+    source_type: Literal["database", "eval_log"] | None = None,
+) -> Transcript:
     if _cell(row, "input_storage") != "reference":
         raise ValueError("row is not a reference (input_storage != 'reference')")
     source_uri = transcripts or _cell(row, "transcript_source_uri")
@@ -113,8 +123,18 @@ async def resolve_input_reference_async(
         if content_json
         else TranscriptContent(messages="all", events="all", timeline="all")
     )
+    for name in ("messages", "events", "timeline"):
+        value = getattr(content, name)
+        if value is None or value == "all" or (name == "timeline" and value is True):
+            continue
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ValueError(f"invalid {name} filter in input_content")
+    if content.metadata is not None and not isinstance(content.metadata, bool):
+        raise ValueError("invalid metadata filter in input_content")
     query = Query(where=[Column("transcript_id") == transcript_id])
-    async with transcripts_view(str(source_uri), index_query=query) as view:
+    async with transcripts_view(
+        str(source_uri), index_query=query, source_type=source_type
+    ) as view:
         # Read the index to its end: an index left open is closed later by
         # the garbage collector, in some other task.
         infos = [info async for info in view.select(query)]

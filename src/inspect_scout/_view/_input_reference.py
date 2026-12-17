@@ -8,7 +8,7 @@ import anyio
 from starlette.requests import Request
 
 from .._scanner.result import _serialize_input
-from .._scanresults import _InputReferenceNotFound, resolve_input_reference_async
+from .._scanresults import _InputReferenceNotFound, _read_input_reference
 from .._scanspec import ScanTranscripts
 from .._transcript.types import Transcript, TranscriptTooLargeError
 
@@ -88,8 +88,11 @@ async def resolve_standalone_input(
             "unavailable", "The result row's content filters could not be read."
         )
     try:
-        transcript = await resolve_input_reference_async(
-            row, transcripts=location, max_bytes=MAX_INPUT_BYTES
+        transcript = await _read_input_reference(
+            row,
+            transcripts=location,
+            max_bytes=MAX_INPUT_BYTES,
+            source_type=source.type if source else None,
         )
         return await anyio.to_thread.run_sync(_serialize_transcript, transcript)
     except (FileNotFoundError, _InputReferenceNotFound) as ex:

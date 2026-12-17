@@ -240,6 +240,8 @@ def test_skip_resolution(
         ({"input_content": ""}, "unavailable"),
         ({"input_content": "{"}, "unavailable"),
         ({"input_content": "[1]"}, "unavailable"),
+        ({"input_content": '{"metadata":"false"}'}, "unavailable"),
+        ({"input_content": '{"messages":{"user":false}}'}, "unavailable"),
         ({"transcript_id": None}, "not_found"),
         ({"transcript_source_uri": None}, "not_found"),
         ({"transcript_source_uri": "private.json"}, "unavailable"),
@@ -304,7 +306,10 @@ async def test_standalone_database_source(tmp_path: Path) -> None:
         return str(body["input"]["messages"][0]["content"])
 
     assert contents() == "from the database"
-    log.unlink()
+    # Adding the original log below the database must not change the source.
+    log.rename(location / log.name)
+    assert contents() == "from the database"
+    (location / log.name).unlink()
     assert contents() == "from the database"
 
 

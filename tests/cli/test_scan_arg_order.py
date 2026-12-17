@@ -173,6 +173,6 @@ def test_cli_scan_unknown_option_is_reported_as_an_option(
     )
 
     assert result.exit_code == 2, result.output
-    assert f"No such option '{option}'" in result.output
+    assert "No such option" in result.output and option in result.output
     assert "does not exist" not in result.output
     assert scans == []

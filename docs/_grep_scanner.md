@@ -4,7 +4,7 @@ Using an LLM to search transcripts is often required for more nuanced judgements
 ```python
 from inspect_scout import Transcript, grep_scanner, scanner
 
-@scanner(messages=["assistant"])
+@scanner(messages=["assistant"], metadata=False)
 def secrets() -> Scanner[Transcript]:
     return grep_scanner(["password", "secret", "token"])
 ```

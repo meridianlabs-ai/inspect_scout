@@ -38,10 +38,12 @@ from ...._util.duckdb import (
     create_parquet_view,
     drop_view,
     escape_duckdb_glob,
+    fetch_one,
     generated_identifier,
     parquet_view,
     relation_columns,
     restrict_external_access,
+    to_arrow_table,
 )
 from ...json.load_filtered import load_filtered_transcript
 from ...transcripts import (
@@ -133,10 +135,11 @@ class _ParquetStreamContextManager:
                 " FROM read_parquet(?, union_by_name=true)"
                 " WHERE transcript_id = ?"
             )
-            result = self._conn.execute(
+            result = fetch_one(
+                self._conn,
                 sql,
                 [escape_duckdb_glob(self._parquet_path), self._transcript_id],
-            ).fetchone()
+            )
         except duckdb.BinderException:
             # Old file missing events_data/timelines columns — retry without
             try:
@@ -145,10 +148,11 @@ class _ParquetStreamContextManager:
                     " FROM read_parquet(?, union_by_name=true)"
                     " WHERE transcript_id = ?"
                 )
-                result = self._conn.execute(
+                result = fetch_one(
+                    self._conn,
                     sql,
                     [escape_duckdb_glob(self._parquet_path), self._transcript_id],
-                ).fetchone()
+                )
             except duckdb.BinderException:
                 try:
                     sql = (
@@ -156,13 +160,14 @@ class _ParquetStreamContextManager:
                         " FROM read_parquet(?, union_by_name=true)"
                         " WHERE transcript_id = ?"
                     )
-                    result = self._conn.execute(
+                    result = fetch_one(
+                        self._conn,
                         sql,
                         [
                             escape_duckdb_glob(self._parquet_path),
                             self._transcript_id,
                         ],
-                    ).fetchone()
+                    )
                 except duckdb.BinderException:
                     result = None
 
@@ -577,7 +582,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
         count_query = Query(where=query.where)
         suffix, params, _ = count_query.to_sql_suffix("duckdb")
         sql = f"SELECT COUNT(*) FROM transcripts{suffix}"
-        result = self._conn.execute(sql, params).fetchone()
+        result = fetch_one(self._conn, sql, params)
         assert result is not None
         return int(result[0])
 
@@ -651,22 +656,24 @@ class ParquetTranscriptsDB(TranscriptsDB):
         """Get decompressed size of messages+events+events_data columns for a transcript."""
         assert self._conn is not None
         try:
-            result = self._conn.execute(
+            result = fetch_one(
+                self._conn,
                 """
                 SELECT COALESCE(LENGTH(messages), 0) + COALESCE(LENGTH(events), 0)
                      + COALESCE(LENGTH(events_data), 0)
                 FROM read_parquet(?) WHERE transcript_id = ?
                 """,
                 [escape_duckdb_glob(full_path), transcript_id],
-            ).fetchone()
+            )
         except duckdb.BinderException:
-            result = self._conn.execute(
+            result = fetch_one(
+                self._conn,
                 """
                 SELECT COALESCE(LENGTH(messages), 0) + COALESCE(LENGTH(events), 0)
                 FROM read_parquet(?) WHERE transcript_id = ?
                 """,
                 [escape_duckdb_glob(full_path), transcript_id],
-            ).fetchone()
+            )
         return result[0] if result else 0
 
     @override
@@ -742,10 +749,11 @@ class ParquetTranscriptsDB(TranscriptsDB):
                 columns.append("events_data")
 
             # First, get the filename from the index table (fast indexed lookup)
-            filename_result = self._conn.execute(
+            filename_result = fetch_one(
+                self._conn,
                 "SELECT filename FROM transcript_index WHERE transcript_id = ?",
                 [t.transcript_id],
-            ).fetchone()
+            )
 
             if not filename_result:
                 # Transcript not found in metadata table - use model_construct to preserve LazyJSONDict
@@ -773,9 +781,9 @@ class ParquetTranscriptsDB(TranscriptsDB):
                     + " FROM read_parquet(?, union_by_name=true) "
                     "WHERE transcript_id = ?"
                 )
-                result = self._conn.execute(
-                    sql, [escape_duckdb_glob(full_path), t.transcript_id]
-                ).fetchone()
+                result = fetch_one(
+                    self._conn, sql, [escape_duckdb_glob(full_path), t.transcript_id]
+                )
                 columns_read = columns  # All requested columns were available
             except duckdb.BinderException:
                 # Column doesn't exist - check which ones are available (cached)
@@ -793,9 +801,9 @@ class ParquetTranscriptsDB(TranscriptsDB):
                     + " FROM read_parquet(?, union_by_name=true) "
                     "WHERE transcript_id = ?"
                 )
-                result = self._conn.execute(
-                    sql, [escape_duckdb_glob(full_path), t.transcript_id]
-                ).fetchone()
+                result = fetch_one(
+                    self._conn, sql, [escape_duckdb_glob(full_path), t.transcript_id]
+                )
 
             if not result:
                 # Transcript not found - use model_construct to preserve LazyJSONDict
@@ -907,10 +915,11 @@ class ParquetTranscriptsDB(TranscriptsDB):
         assert self._conn is not None
 
         # Get filename from index (must happen now while connection is open)
-        filename_result = self._conn.execute(
+        filename_result = fetch_one(
+            self._conn,
             "SELECT filename FROM transcript_index WHERE transcript_id = ?",
             [t.transcript_id],
-        ).fetchone()
+        )
 
         if not filename_result:
             empty_json = b'{"messages": [], "events": []}'
@@ -2083,9 +2092,9 @@ class ParquetTranscriptsDB(TranscriptsDB):
             with parquet_view(
                 self._conn, session_files, union_by_name=True
             ) as source_view:
-                table = self._conn.execute(
-                    f"SELECT * FROM {quote_identifier(source_view)}"
-                ).fetch_arrow_table()
+                table = to_arrow_table(
+                    self._conn, f"SELECT * FROM {quote_identifier(source_view)}"
+                )
 
             # 3. Write to new file(s) WITHOUT session_id using existing logic
             # Fetch batches manually since we need to write in batches
@@ -2247,10 +2256,17 @@ class ParquetTranscriptsDB(TranscriptsDB):
         # Backward compat: check if filename already starts with location prefix
         # (handles databases created before the fix where full path was stored)
         location_prefix = location + "/"
-        if filename.startswith(location_prefix):
-            return filename
-
-        return f"{location}/{filename}"
+        full_path = (
+            filename
+            if filename.startswith(location_prefix)
+            else f"{location}/{filename}"
+        )
+        if "://" in full_path:
+            return full_path
+        # Normalize as discovery does (~, file:, relative paths) so the path
+        # matches the read-only allowlist; this keeps "..", unlike abspath.
+        # The location picks the filesystem: a file name may contain "::".
+        return str(filesystem(location).fs._strip_protocol(full_path))
 
     def _to_relative_filename(self, absolute_path: str) -> str:
         """Convert absolute path to filename relative to database location.

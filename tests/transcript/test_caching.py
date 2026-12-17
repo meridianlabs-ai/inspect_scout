@@ -11,7 +11,10 @@ from inspect_ai._util.file import FileInfo
 from inspect_ai._util.kvstore import KVStore
 from inspect_ai.analysis import samples_df
 from inspect_ai.log._file import EvalLogInfo
-from inspect_scout._transcript.caching import samples_df_with_caching
+from inspect_scout._transcript.caching import (
+    samples_df_with_caching,
+    samples_df_with_caching_async,
+)
 from inspect_scout._transcript.eval_log import TranscriptColumns
 
 LOGS_DIR = Path(__file__).parent.parent / "recorder" / "logs"
@@ -521,3 +524,36 @@ def test_dataframe_cache_roundtrip(mock_filesystem: Mock) -> None:
     assert reader.call_count == 1
     pd.testing.assert_frame_equal(first, fresh, check_dtype=False)
     pd.testing.assert_frame_equal(second, fresh, check_dtype=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "logs_input,expected_paths,expected_rows",
+    [
+        ("s3://bucket/log.json", 1, 1),
+        (["s3://bucket/log1.json", "s3://bucket/log2.json"], 2, 2),
+        ([create_evalloginfo("s3://bucket/log.json"), "s3://bucket/log2.json"], 2, 2),
+    ],
+)
+async def test_samples_df_with_caching_async_reads_and_concatenates(
+    mock_kvstore: Mock,
+    mock_filesystem: Mock,
+    mock_reader: Mock,
+    logs_input: Any,
+    expected_paths: int,
+    expected_rows: int,
+) -> None:
+    """The async entry point normalises and reads the same inputs as the sync one."""
+    result = await samples_df_with_caching_async(mock_reader, logs_input)
+    assert len(_paths_read(mock_reader)) == expected_paths
+    assert len(result) == expected_rows
+
+
+@pytest.mark.asyncio
+async def test_samples_df_with_caching_async_empty_input(
+    mock_kvstore: Mock, mock_filesystem: Mock, mock_reader: Mock
+) -> None:
+    """Empty input short circuits before any read, as in the sync entry point."""
+    result = await samples_df_with_caching_async(mock_reader, [])
+    assert mock_reader.call_count == 0
+    assert result.empty

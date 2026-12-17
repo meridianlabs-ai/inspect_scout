@@ -14,6 +14,7 @@ from typing import (
     Awaitable,
     Callable,
     Iterator,
+    Literal,
     Mapping,
     NamedTuple,
     Sequence,
@@ -168,6 +169,7 @@ def scan(
     log_level: str | None = None,
     fail_on_error: bool = False,
     dry_run: bool = False,
+    record_input: Literal["copy", "reference"] = "copy",
     **deprecated: Unpack[ScanDeprecatedArgs],
 ) -> Status:
     """Scan transcripts.
@@ -204,6 +206,7 @@ def scan(
             "info", "warning", "error", "critical", or "notset" (defaults to "warning")
         fail_on_error: Re-raise exceptions instead of capturing them in results. Defaults to False.
         dry_run: Don't actually run the scan, just print the spec and return the status. Defaults to False.
+        record_input: How a transcript input is recorded in results: a self-contained copy (default), or a reference to the source transcript, which `resolve_input_reference()` reads back. Inputs other than a transcript, and a transcript yielded by a custom loader, are copied in either mode.
         deprecated: Deprecated arguments.
 
     Returns:
@@ -233,6 +236,7 @@ def scan(
             log_level=log_level,
             fail_on_error=fail_on_error,
             dry_run=dry_run,
+            record_input=record_input,
             **deprecated,
         )
     )
@@ -259,6 +263,7 @@ async def scan_async(
     log_level: str | None = None,
     fail_on_error: bool = False,
     dry_run: bool = False,
+    record_input: Literal["copy", "reference"] = "copy",
     **deprecated: Unpack[ScanDeprecatedArgs],
 ) -> Status:
     """Scan transcripts.
@@ -294,6 +299,7 @@ async def scan_async(
             "info", "warning", "error", "critical", or "notset" (defaults to "warning")
         fail_on_error: Re-raise exceptions instead of capturing them in results. Defaults to False.
         dry_run: Don't actually run the scan, just print the spec and return the status. Defaults to False.
+        record_input: How a transcript input is recorded in results: a self-contained copy (default), or a reference to the source transcript, which `resolve_input_reference()` reads back. Inputs other than a transcript, and a transcript yielded by a custom loader, are copied in either mode.
         deprecated: Deprecated arguments.
 
     Returns:
@@ -393,7 +399,9 @@ async def scan_async(
             scanjob._model = resolved_model
         scanjob._model_args = resolved_model_args
 
-        scan = await create_scan(scanjob, resolved_model_roles)
+        scan = await create_scan(
+            scanjob, resolved_model_roles, record_input=record_input
+        )
         if dry_run:
             return await _scan_dry_run(scan)
 
@@ -793,6 +801,7 @@ async def _scan_async_inner(
                         job,
                         validation=scan.validation,
                         fail_on_error=fail_on_error,
+                        record_input=scan.spec.options.record_input,
                     )
 
                 prefetch_multiple = 1.0
@@ -1235,14 +1244,18 @@ def _reference_for_record(job: ScannerJob) -> ReferenceTranscript:
     return ReferenceTranscript(content_json=content.to_json())
 
 
-def _stream_error_report(job: ScannerJob, ex: Exception) -> ResultReport:
+def _stream_error_report(
+    job: ScannerJob, ex: Exception, record_input: Literal["copy", "reference"]
+) -> ResultReport:
     """Error report for an exception raised lazily during iteration.
 
     Call it inside the `except`, so that the traceback is the current one.
     """
     union = job.union_transcript
     report_input: ReportInput
-    if isinstance(union, Transcript):
+    if record_input == "reference":
+        report_input = _reference_for_record(job)
+    elif isinstance(union, Transcript):
         report_input = union
     else:
         # The stream raised, so the content is unreadable; record an
@@ -1272,9 +1285,12 @@ async def _ready_report(report: ResultReport) -> ResultReport:
     return report
 
 
-def _error_item(job: ScannerJob, ex: Exception) -> LoaderItemJob:
+def _error_item(
+    job: ScannerJob, ex: Exception, record_input: Literal["copy", "reference"]
+) -> LoaderItemJob:
     """An item whose scan returns the error report for `ex`."""
-    return LoaderItemJob(job, partial(_ready_report, _stream_error_report(job, ex)))
+    report = _stream_error_report(job, ex, record_input)
+    return LoaderItemJob(job, partial(_ready_report, report))
 
 
 def _init_item_context() -> tuple["InspectTranscript", dict[str, ModelUsage]]:
@@ -1301,6 +1317,7 @@ async def _scan_one(
     *,
     validation: dict[str, ValidationSet] | None = None,
     fail_on_error: bool = False,
+    record_input: Literal["copy", "reference"] = "copy",
 ) -> AsyncGenerator[LoaderItemJob, None]:
     """Pull the items of a single scanner's loader over a single transcript.
 
@@ -1315,6 +1332,10 @@ async def _scan_one(
     handle-capable scanner (no materialization); errors raised lazily during
     iteration are contained per-transcript as Error reports. The strategy,
     not this generator, awaits `job.on_complete`.
+
+    `record_input="reference"` records transcript inputs (handle or
+    materialized) as references without serializing them, except a custom
+    loader's `Transcript`, which is recorded inline.
     """
     # the code below might get called many times (e.g. if the scanner
     # task message or event or list[message], list[event] or if it has
@@ -1345,7 +1366,7 @@ async def _scan_one(
             except Exception as ex:  # pylint: disable=W0718
                 if fail_on_error:
                     raise
-                yield _error_item(job, ex)
+                yield _error_item(job, ex, record_input)
                 return
             loader_iterations = loader(transcript)
 
@@ -1364,7 +1385,7 @@ async def _scan_one(
             except Exception as ex:  # pylint: disable=W0718
                 if fail_on_error:
                     raise
-                yield _error_item(job, ex)
+                yield _error_item(job, ex, record_input)
                 return
 
             yield LoaderItemJob(
@@ -1377,6 +1398,7 @@ async def _scan_one(
                     usage,
                     validation=validation,
                     fail_on_error=fail_on_error,
+                    record_input=record_input,
                 ),
             )
     finally:
@@ -1394,6 +1416,7 @@ async def _scan_item(
     *,
     validation: dict[str, ValidationSet] | None,
     fail_on_error: bool,
+    record_input: Literal["copy", "reference"],
 ) -> ResultReport | None:
     """Scan one loader item and build its report. None if it has no input ids.
 
@@ -1498,7 +1521,10 @@ async def _scan_item(
     # parquet cell is an atomic value, so the transcript has to exist
     # in full at write time. Doing it here -- after the scan, success
     # or error -- keeps it out of memory for the scan itself.
-    if handle_input is not None:
+    # `record_input="reference"` skips all of that.
+    if record_input == "reference" and reference is not None:
+        report_input = reference
+    elif handle_input is not None:
         try:
             report_input = await _transcript_for_record(handle_input)
         except PrerequisiteError:

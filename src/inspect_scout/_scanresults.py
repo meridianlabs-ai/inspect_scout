@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from logging import getLogger
 from typing import Any, Literal
 
@@ -10,6 +10,7 @@ from inspect_ai._util.json import to_json_str_safe
 from inspect_ai.log import expand_events
 from upath import UPath
 
+from ._query import Column
 from ._recorder.factory import scan_recorder_type_for_location
 from ._recorder.file import LazyScannerMapping, _cast_value_column
 from ._recorder.recorder import (
@@ -18,14 +19,97 @@ from ._recorder.recorder import (
     ScanResultsDF,
     Status,
 )
+from ._transcript.factory import transcripts_from
 from ._transcript.json.reducer import (
     ATTACHMENT_PREFIX,
     ATTACHMENT_PREFIX_LEN,
     ATTACHMENT_REF_LEN,
 )
+from ._transcript.types import Transcript, TranscriptContent
+from ._transcript.util import filter_transcript
 from ._validation.validate import is_positive_value
 
 logger = getLogger(__name__)
+
+
+def _cell(row: "Mapping[str, Any] | pd.Series[Any]", column: str) -> Any:
+    """A row's value, reading the NA or NaN a DataFrame row holds for NULL as None."""
+    value = row.get(column)
+    return None if pd.api.types.is_scalar(value) and pd.isna(value) else value
+
+
+def resolve_input_reference(
+    row: "Mapping[str, Any] | pd.Series[Any]", transcripts: str | None = None
+) -> Transcript:
+    """Read back the transcript that a reference result row refers to.
+
+    Reads transcript `transcript_id` from `transcript_source_uri` with the
+    content filters in `input_content`, as the source stores it now. A row
+    with no `input_content` reads the full transcript.
+
+    Args:
+        row: A result row: a mapping of column name to value, or a row of a
+            data frame.
+        transcripts: Location to read from instead of the row's
+            `transcript_source_uri`. Pass the scan's transcript database when
+            the scan read one: there `transcript_source_uri` is the
+            transcript's original source.
+
+    Raises:
+        ValueError: If `row` is not a reference row, names no source to read
+            from, or its source does not hold the transcript.
+    """
+    return run_coroutine(resolve_input_reference_async(row, transcripts))
+
+
+async def resolve_input_reference_async(
+    row: "Mapping[str, Any] | pd.Series[Any]", transcripts: str | None = None
+) -> Transcript:
+    """Read back the transcript that a reference result row refers to.
+
+    Reads transcript `transcript_id` from `transcript_source_uri` with the
+    content filters in `input_content`, as the source stores it now. A row
+    with no `input_content` reads the full transcript.
+
+    Args:
+        row: A result row: a mapping of column name to value, or a row of a
+            data frame.
+        transcripts: Location to read from instead of the row's
+            `transcript_source_uri`. Pass the scan's transcript database when
+            the scan read one: there `transcript_source_uri` is the
+            transcript's original source.
+
+    Raises:
+        ValueError: If `row` is not a reference row, names no source to read
+            from, or its source does not hold the transcript.
+    """
+    if _cell(row, "input_storage") != "reference":
+        raise ValueError("row is not a reference (input_storage != 'reference')")
+    source_uri = transcripts or _cell(row, "transcript_source_uri")
+    if not source_uri:
+        raise ValueError("reference row has no transcript_source_uri to resolve from")
+    transcript_id = _cell(row, "transcript_id")
+    content_json = _cell(row, "input_content")
+    content = (
+        TranscriptContent.from_json(content_json)
+        if content_json
+        else TranscriptContent(messages="all", events="all", timeline="all")
+    )
+    source = transcripts_from(str(source_uri)).where(
+        Column("transcript_id") == transcript_id
+    )
+    async with source.reader() as reader:
+        # Read the index to its end: an index left open is closed later by
+        # the garbage collector, in some other task.
+        infos = [info async for info in reader.index()]
+        if not infos:
+            raise ValueError(
+                f"transcript {transcript_id} not found in {source_uri} "
+                "(the source may have been replaced)"
+            )
+        # A read can return more than `content` asks for (an eval log's
+        # stored timelines); the scan filtered that out.
+        return filter_transcript(await reader.read(infos[0], content), content)
 
 
 def scan_status(scan_location: str) -> Status:

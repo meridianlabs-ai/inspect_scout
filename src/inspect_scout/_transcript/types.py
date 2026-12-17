@@ -115,10 +115,23 @@ class TranscriptContent:
     read with one that wants metadata receives it anyway.
     """
 
+    def __post_init__(self) -> None:
+        # A bare string names one type. Left as a string it would be matched
+        # by substring ("score" is in "score_edit") and unioned by character.
+        for name in ("messages", "events", "timeline"):
+            value = getattr(self, name)
+            if isinstance(value, str) and value != "all":
+                setattr(self, name, [value])
+
     def to_json(self) -> str:
         """Filters as JSON, for the results `input_content` column."""
         # A filter may be any Sequence; json only encodes list and tuple.
         return json.dumps(asdict(self), default=list)
+
+    @classmethod
+    def from_json(cls, s: str) -> "TranscriptContent":
+        """Filters from the JSON that `to_json` writes."""
+        return cls(**json.loads(s))
 
 
 class BytesContextManager:

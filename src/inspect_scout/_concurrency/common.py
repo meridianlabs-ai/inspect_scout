@@ -116,9 +116,16 @@ class ScannerJob(NamedTuple):
 
     @property
     def transcript_info(self) -> TranscriptInfo:
-        """Metadata for the union transcript; a `Transcript` is itself one."""
+        """Info for the union transcript, without its content.
+
+        A worker process sends it to the parent with each job's results.
+        """
         union = self.union_transcript
-        return union if isinstance(union, Transcript) else union.info
+        if isinstance(union, Transcript):
+            return TranscriptInfo.model_construct(
+                **{name: getattr(union, name) for name in TranscriptInfo.model_fields}
+            )
+        return union.info
 
 
 class LoaderItemJob(NamedTuple):

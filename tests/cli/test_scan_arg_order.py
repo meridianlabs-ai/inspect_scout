@@ -138,7 +138,7 @@ def test_cli_scan_subcommand_help_after_group_flag() -> None:
         pytest.param(["--limt", "2", "FILE", "-T", "LOGS"], "--limt", id="before-file"),
         pytest.param(["FILE", "-T", "LOGS", "--limt=2"], "--limt", id="equals-value"),
         pytest.param(
-            ["FILE", "-T", "LOGS", "--seed", "42"], "--seed", id="unsupported"
+            ["FILE", "-T", "LOGS", "--seedd", "42"], "--seedd", id="unsupported"
         ),
         pytest.param(["FILE", "-T", "LOGS", "--verbose"], "--verbose", id="no-value"),
         pytest.param(["FILE", "-T", "LOGS", "-x"], "-x", id="short"),

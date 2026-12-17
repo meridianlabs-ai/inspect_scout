@@ -167,8 +167,8 @@
       "undescribed": 2
     },
     "type: ignore[misc]": {
-      "count": 2,
-      "undescribed": 2
+      "count": 1,
+      "undescribed": 1
     },
     "type: ignore[unused-ignore]": {
       "count": 1,

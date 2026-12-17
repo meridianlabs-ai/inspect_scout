@@ -12,6 +12,7 @@ from urllib.parse import quote, unquote
 
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
+import pyarrow.parquet as pq
 import pytest
 import zstandard
 from inspect_ai._util.path import chdir
@@ -482,6 +483,61 @@ def _key(relative: str) -> str:
 
 
 class TestScans:
+    @pytest.mark.asyncio
+    async def test_reference_detail_explains_missing_input(
+        self, tmp_path: Path, recorded_scan: Path
+    ) -> None:
+        project = _scan_project(tmp_path, recorded_scan)
+        scan_dir = project / "scans" / "group" / recorded_scan.name
+        parquet = scan_dir / "bundle_test_scanner.parquet"
+        table = pq.read_table(parquet, partitioning=None)
+        ref, copied, _ = table.column("uuid").to_pylist()
+
+        async def details(output: str) -> Path:
+            with chdir(str(project)):
+                await bundle_view(
+                    config=ViewConfig(
+                        transcripts_cli="./transcripts", scans_cli="./scans"
+                    ),
+                    output_dir=tmp_path / output,
+                )
+            return (
+                tmp_path
+                / output
+                / "api"
+                / "scans"
+                / "items"
+                / _key(f"group/{recorded_scan.name}")
+                / "details"
+                / "bundle_test_scanner"
+            )
+
+        before = await details("before")
+        for name, value in (
+            ("input_storage", "reference"),
+            ("transcript_source_uri", str(tmp_path / "missing.eval")),
+        ):
+            index = table.schema.get_field_index(name)
+            assert index >= 0
+            column = table.column(name).to_pylist()
+            column[0] = value
+            table = table.set_column(
+                index, name, pa.array(column, type=table.schema.field(index).type)
+            )
+        pq.write_table(table, parquet)
+        after = await details("after")
+        assert (before / f"{copied}.json.zst").read_bytes() == (
+            after / f"{copied}.json.zst"
+        ).read_bytes()
+        detail = json.loads(_decompress(after / f"{ref}.json.zst"))
+        assert detail["input_storage"] == "reference"
+        assert detail["input"] is None and detail["input_data"] is None
+        assert detail["input_error"] == {
+            "reason": "not_resolved",
+            "message": "This bundle does not include the referenced input.",
+        }
+        assert isinstance(detail["scan_events"], list)
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("spelling", ["relative", "absolute"])
     async def test_nested_scans_are_keyed_by_path_relative_to_scans_dir(

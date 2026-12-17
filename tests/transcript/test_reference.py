@@ -572,6 +572,11 @@ def test_from_row(row: dict[str, Any], expected: InputReference) -> None:
             id="not-filters",
         ),
         pytest.param(
+            {"transcript_id": "t1", "input_content": "[" * 100_000 + "]" * 100_000},
+            "unavailable",
+            id="nested-too-deep",
+        ),
+        pytest.param(
             {"transcript_id": "t1", "input_content": ""},
             "unavailable",
             id="empty-content",

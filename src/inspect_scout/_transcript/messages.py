@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Literal, overload
 
 import anyio
@@ -194,7 +195,7 @@ async def segment_messages(
 
     chunk_texts = ["\n".join(text for _, text in chunk) for chunk in chunks]
     token_counts = await tg_collect(
-        [lambda t=text: count_chunk(t) for text in chunk_texts]  # type: ignore[misc]
+        [partial(count_chunk, text) for text in chunk_texts]
     )
 
     # Pass 3: Segment based on accumulated chunk token counts

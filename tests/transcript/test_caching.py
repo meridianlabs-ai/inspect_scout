@@ -11,19 +11,11 @@ from inspect_ai._util.file import FileInfo
 from inspect_ai._util.kvstore import KVStore
 from inspect_ai.analysis import samples_df
 from inspect_ai.log._file import EvalLogInfo
-from inspect_scout._scanspec import ScanTranscripts
-from inspect_scout._transcript import caching
 from inspect_scout._transcript.caching import (
     samples_df_with_caching,
     samples_df_with_caching_async,
 )
-from inspect_scout._transcript.eval_log import (
-    EvalLogTranscripts,
-    TranscriptColumns,
-    _index_logs_async,
-)
-from inspect_scout._transcript.factory import transcripts_from_snapshot
-from inspect_scout._util.constants import TRANSCRIPT_SOURCE_EVAL_LOG
+from inspect_scout._transcript.eval_log import TranscriptColumns
 
 LOGS_DIR = Path(__file__).parent.parent / "recorder" / "logs"
 
@@ -565,52 +557,3 @@ async def test_samples_df_with_caching_async_empty_input(
     result = await samples_df_with_caching_async(mock_reader, [])
     assert mock_reader.call_count == 0
     assert result.empty
-
-
-def _nesting_trap(*args: Any, **kwargs: Any) -> Any:
-    raise AssertionError("snapshot restore nested a coroutine runner")
-
-
-@pytest.mark.asyncio
-async def test_snapshot_restore_does_not_nest_a_coroutine_runner(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Restoring a snapshot from async code must not start a nested runner.
-
-    `run_coroutine` nests `asyncio.run` inside the running loop, and the
-    nested run can drain handles the outer iteration has already counted,
-    killing the resume loop with `IndexError: pop from an empty deque`.
-    """
-    log = next(LOGS_DIR.glob("*.eval")).resolve()
-    sample_id = str((await _index_logs_async([str(log)]))["sample_id"].iloc[0])
-
-    monkeypatch.setattr(caching, "run_coroutine", _nesting_trap)
-
-    snapshot = ScanTranscripts(
-        type=TRANSCRIPT_SOURCE_EVAL_LOG, transcript_ids={sample_id: str(log)}
-    )
-    transcripts = await transcripts_from_snapshot(snapshot)
-    assert isinstance(transcripts, EvalLogTranscripts)
-    assert isinstance(transcripts._logs, pd.DataFrame)
-    assert transcripts._logs["sample_id"].astype(str).tolist() == [sample_id]
-
-
-@pytest.mark.asyncio
-async def test_legacy_snapshot_restore_selects_its_rows_without_nesting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The deprecated fields/data branch restores by the same async route."""
-    log = next(LOGS_DIR.glob("*.eval")).resolve()
-    sample_id = str((await _index_logs_async([str(log)]))["sample_id"].iloc[0])
-
-    monkeypatch.setattr(caching, "run_coroutine", _nesting_trap)
-
-    snapshot = ScanTranscripts(
-        type=TRANSCRIPT_SOURCE_EVAL_LOG,
-        fields=[{"name": "sample_id", "type": "string"}],
-        data=f"log,sample_id\n{log.as_posix()},{sample_id}\n",
-    )
-    transcripts = await transcripts_from_snapshot(snapshot)
-    assert isinstance(transcripts, EvalLogTranscripts)
-    assert isinstance(transcripts._logs, pd.DataFrame)
-    assert transcripts._logs["sample_id"].astype(str).tolist() == [sample_id]

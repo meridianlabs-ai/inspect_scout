@@ -173,9 +173,7 @@ class RecorderBuffer:
         transcript_score_explanation = resolve_metadata_var(
             transcript.score_explanation, "score_explanation", m
         )
-        transcript_success = resolve_success_value(
-            transcript.success, cast(JsonValue | None, transcript_score)
-        )
+        transcript_success = resolve_success_value(transcript.success, transcript_score)
         transcript_message_count = resolve_metadata_var(
             transcript.message_count, "message_count", m
         )
@@ -428,7 +426,7 @@ def resolve_metadata_var(
         return value
 
 
-def resolve_success_value(value: bool | None, score: JsonValue | None) -> bool | None:
+def resolve_success_value(value: bool | None, score: object) -> bool | None:
     if value is not None:
         return value  # Use explicit value when provided
     else:

@@ -120,7 +120,7 @@ class _OwnedZipStreamContextManager:
         self._closed = False
 
     async def __aenter__(self) -> AsyncIterator[bytes]:
-        self._stream = await self._inner_cm.__aenter__()
+        self._stream = cast(AsyncIterator[bytes], await self._inner_cm.__aenter__())
         return self._stream
 
     async def __aexit__(self, *exc_info: object) -> None:

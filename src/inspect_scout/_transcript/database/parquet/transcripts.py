@@ -1891,13 +1891,12 @@ class ParquetTranscriptsDB(TranscriptsDB):
         """
         assert self._location is not None
 
-        # Only writers need a local directory to exist. Remote backends
-        # do not pre-create directories and listing errors propagate.
-        if not (self._is_s3() or self._is_hf()):
+        # Let the listing resolve read-only paths, including "~/" and file URIs.
+        # Only local writers need to create a missing directory.
+        if not self._read_only and not (self._is_s3() or self._is_hf()):
             location_path = UPath(self._location)
-            if not await run_sync(location_path.exists):
-                if not self._read_only:
-                    location_path.mkdir(parents=True, exist_ok=True)
+            if not location_path.exists():
+                location_path.mkdir(parents=True, exist_ok=True)
                 return []
 
         return await matching_files(
@@ -2226,41 +2225,6 @@ class ParquetTranscriptsDB(TranscriptsDB):
         # The location picks the filesystem: a file name may contain "::".
         return str(filesystem(location).fs._strip_protocol(full_path))
 
-    def _to_relative_filename(self, absolute_path: str) -> str:
-        """Convert absolute path to filename relative to database location.
-
-        Inverse of _full_parquet_path(). Used for comparing discovered parquet
-        files against filenames stored in the index.
-
-        Args:
-            absolute_path: Full path (e.g., '/path/to/db/file.parquet' or
-                          's3://bucket/db/file.parquet')
-
-        Returns:
-            Relative filename (e.g., 'file.parquet')
-        """
-        if self._location is None:
-            return absolute_path
-
-        # For local paths, resolve to absolute so a relative `self._location`
-        # (e.g. passed via `-T transcripts`) still matches the absolute paths
-        # that fsspec returns from `iter_files`. The view server also sends
-        # `file://` URIs as the location, so strip that scheme first. S3/HF
-        # locations are URIs and must not be touched by Path().
-        if self._is_s3() or self._is_hf():
-            location_str = str(UPath(self._location))
-        else:
-            loc = self._location
-            if loc.startswith("file://"):
-                loc = loc[len("file://") :]
-            location_str = str(Path(loc).absolute())
-        location_prefix = location_str + "/"
-        if absolute_path.startswith(location_prefix):
-            return absolute_path[len(location_prefix) :]
-
-        # Already relative or different prefix - return as-is
-        return absolute_path
-
     async def _check_index_coverage(self) -> None:
         """Warn if parquet files exist that aren't in the index.
 
@@ -2280,7 +2244,15 @@ class ParquetTranscriptsDB(TranscriptsDB):
         ).fetchall()
         indexed_filenames = {row[0] for row in result}
 
-        actual_filenames = {self._to_relative_filename(f) for f in actual_files}
+        # Match the paths returned by fsspec discovery, including "~/"
+        # and "file:" locations. Resolve the directory once per listing.
+        location = self._location
+        if self._is_s3() or self._is_hf():
+            directory = str(UPath(location))
+        else:
+            directory = str(filesystem(location).fs._strip_protocol(location))
+        prefix = directory.rstrip("/") + "/"
+        actual_filenames = {path.removeprefix(prefix) for path in actual_files}
 
         # Check for unindexed files
         unindexed = actual_filenames - indexed_filenames

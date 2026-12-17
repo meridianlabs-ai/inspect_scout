@@ -1142,10 +1142,15 @@ async def test_indexed_database_isolation(test_location: Path) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("form", ["file:///", "file:/", "~/"])
 async def test_file_uri_discovery(
-    test_location: Path, monkeypatch: pytest.MonkeyPatch, form: str
+    test_location: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    form: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Parquet files are discovered and read when the location is a URI or ~ path."""
     monkeypatch.setenv("HOME", str(test_location.parent))
+    # A literal "~" directory left in the working tree can mask a failed lookup.
+    monkeypatch.chdir(test_location.parent)
     # Create and populate database using regular path
     db = ParquetTranscriptsDB(str(test_location))
     await db.connect()
@@ -1164,6 +1169,8 @@ async def test_file_uri_discovery(
     await db_uri.connect()
 
     try:
+        assert not (test_location.parent / "~").exists()
+        assert "Index is stale" not in caplog.text
         # Should discover and read all transcripts
         transcript_ids = await db_uri.transcript_ids(Query())
         assert len(transcript_ids) == 3

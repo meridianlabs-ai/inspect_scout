@@ -2,20 +2,24 @@ import io
 
 import pandas as pd
 
-from inspect_scout._query import Column
+from inspect_scout._query import Column, Query
 from inspect_scout._scanspec import ScanTranscripts
 from inspect_scout._transcript.database.database import TranscriptsDB, TranscriptsView
 from inspect_scout._transcript.transcripts import Transcripts
 from inspect_scout._util.constants import TRANSCRIPT_SOURCE_DATABASE
 
 
-def transcripts_view(location: str) -> TranscriptsView:
+def transcripts_view(
+    location: str, *, index_query: Query | None = None
+) -> TranscriptsView:
     """Read-only interface to transcripts.
 
     Supports both parquet databases and eval logs.
 
     Args:
         location: Transcripts location (database directory or eval logs path).
+        index_query: Optional filter to limit the Parquet index at connect time.
+            Also pass the query to select() for sources without an index filter.
 
     Returns:
         Read-only view for querying transcripts.
@@ -28,7 +32,7 @@ def transcripts_view(location: str) -> TranscriptsView:
     init_environment()
     match _location_type(location):
         case "database":
-            return ParquetTranscriptsDB(location, read_only=True)
+            return ParquetTranscriptsDB(location, read_only=True, query=index_query)
         case "eval_log":
             return EvalLogTranscriptsView(location)
 

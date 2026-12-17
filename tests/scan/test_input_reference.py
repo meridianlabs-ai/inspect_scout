@@ -865,3 +865,24 @@ async def test_capped_reference_uses_transcript_database(tmp_path: Path) -> None
         row, transcripts=location, max_bytes=4096
     )
     assert [message.content for message in result.messages] == ["second"]
+
+
+@pytest.mark.asyncio
+async def test_capped_reference_external_parquet(tmp_path: Path) -> None:
+    """An external database can have only messages and no event columns."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from inspect_scout._transcript.types import TranscriptTooLargeError
+    from inspect_scout.aio import resolve_input_reference_async
+
+    messages = '[{"role":"user","content":"こんにちは"}]'
+    pq.write_table(
+        pa.table({"transcript_id": ["first", "second"], "messages": ["[]", messages]}),
+        tmp_path / "samples.parquet",
+    )
+    row = {"input_storage": "reference", "transcript_id": "second"}
+    size = len(messages.encode())
+    transcript = await resolve_input_reference_async(row, str(tmp_path), max_bytes=size)
+    assert [message.content for message in transcript.messages] == ["こんにちは"]
+    with pytest.raises(TranscriptTooLargeError):
+        await resolve_input_reference_async(row, str(tmp_path), max_bytes=size - 1)

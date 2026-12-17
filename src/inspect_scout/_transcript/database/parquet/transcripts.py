@@ -653,27 +653,22 @@ class ParquetTranscriptsDB(TranscriptsDB):
             return transcript_ids
 
     def _get_content_size(self, full_path: str, transcript_id: str) -> int:
-        """Get decompressed size of messages+events+events_data columns for a transcript."""
+        """Count UTF-8 bytes across the transcript's stored content columns."""
         assert self._conn is not None
-        try:
-            result = fetch_one(
-                self._conn,
-                """
-                SELECT COALESCE(LENGTH(messages), 0) + COALESCE(LENGTH(events), 0)
-                     + COALESCE(LENGTH(events_data), 0)
-                FROM read_parquet(?) WHERE transcript_id = ?
-                """,
-                [escape_duckdb_glob(full_path), transcript_id],
-            )
-        except duckdb.BinderException:
-            result = fetch_one(
-                self._conn,
-                """
-                SELECT COALESCE(LENGTH(messages), 0) + COALESCE(LENGTH(events), 0)
-                FROM read_parquet(?) WHERE transcript_id = ?
-                """,
-                [escape_duckdb_glob(full_path), transcript_id],
-            )
+        columns = CONTENT_COLUMNS.intersection(
+            self._get_available_content_columns(full_path)
+        )
+        if not columns:
+            return 0
+        size = " + ".join(
+            f"COALESCE(strlen({quote_identifier(column)}), 0)"
+            for column in sorted(columns)
+        )
+        result = fetch_one(
+            self._conn,
+            f"SELECT {size} FROM read_parquet(?) WHERE transcript_id = ?",
+            [escape_duckdb_glob(full_path), transcript_id],
+        )
         return result[0] if result else 0
 
     @override

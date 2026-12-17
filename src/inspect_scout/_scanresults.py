@@ -113,8 +113,8 @@ async def resolve_input_reference_async(
         if content_json
         else TranscriptContent(messages="all", events="all", timeline="all")
     )
-    async with transcripts_view(str(source_uri)) as view:
-        query = Query(where=[Column("transcript_id") == transcript_id])
+    query = Query(where=[Column("transcript_id") == transcript_id])
+    async with transcripts_view(str(source_uri), index_query=query) as view:
         # Read the index to its end: an index left open is closed later by
         # the garbage collector, in some other task.
         infos = [info async for info in view.select(query)]

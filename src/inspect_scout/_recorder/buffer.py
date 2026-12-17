@@ -186,7 +186,9 @@ class RecorderBuffer:
         transcript_error = resolve_metadata_var(transcript.error, "error", m)
         transcript_limit = resolve_metadata_var(transcript.limit, "limit", m)
 
-        transcript_metadata = _transcript_metadata_column(transcript)
+        transcript_metadata = _transcript_metadata_column(
+            transcript, thin=self._spec.options.record_input == "reference"
+        )
         records = [
             cast(
                 dict[str, str | bool | int | float | None],
@@ -683,7 +685,13 @@ _SERIALIZED_INPUT_COLUMNS = frozenset({"input", "input_data"})
 """Columns `ResultReport.to_df_columns` fills with pre-serialized UTF-8 JSON."""
 
 
-def _transcript_metadata_column(transcript: TranscriptInfo) -> Any:
+def _transcript_metadata_column(transcript: TranscriptInfo, *, thin: bool) -> Any:
+    if thin:
+        # A reference scan: the source transcript holds the full metadata, so skip
+        # serializing it at all (it can be gigabytes).
+        return _normalize_scalar(
+            "transcript_metadata", _thin_metadata(transcript.metadata)
+        )
     serialized = _normalize_scalar("transcript_metadata", transcript.metadata)
     # Sample metadata can embed whole files; parquet strings must stay under 2 GiB.
     if isinstance(serialized, str) and len(serialized) > TRANSCRIPT_METADATA_MAX_CHARS:
@@ -714,6 +722,9 @@ def _thin_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
         # `thin_metadata` walks `.items()`, which yields an unread JSON value as
         # its raw text, so the object would be recorded as a (truncated) string.
         # Resolve those first; one that cannot fit is dropped without parsing.
+        # In a copy: the next scanner's row reads the same metadata, and a
+        # value that failed to parse here would read as plain text there.
+        metadata = metadata.copy()
         resolved: dict[str, Any] = {}
         for key in metadata:
             raw = metadata.unread_json(key)
@@ -722,9 +733,22 @@ def _thin_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
                 and len(raw) - sum(map(raw.count, " \t\n\r"))
                 > _JSON_MAX_SHRINK * _THIN_MAX_JSON_CHARS
             )
-            resolved[key] = _THIN_REMOVED if too_big else metadata[key]
+            try:
+                resolved[key] = _THIN_REMOVED if too_big else metadata[key]
+            except RecursionError:
+                # Nested past the JSON decoder's limit (about 1,000 levels on
+                # Python 3.11), so its brackets alone are over 1 KB.
+                resolved[key] = _THIN_REMOVED
         metadata = resolved
-    return thin_metadata(metadata)
+    thinned: dict[str, Any] = {}
+    for key, value in metadata.items():
+        try:
+            thinned.update(thin_metadata({key: value}))
+        except ValueError:
+            # Nested past the JSON serializer's limit (255 levels), so it
+            # cannot be measured; indented, as it is measured, it is over 1 KB.
+            thinned[key] = _THIN_REMOVED
+    return thinned
 
 
 def _normalize_scalar(key: str, v: Any) -> Any:

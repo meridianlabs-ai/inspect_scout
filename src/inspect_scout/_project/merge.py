@@ -39,14 +39,17 @@ def merge_configs(base: ConfigT, override: ScanJobConfig) -> ConfigT:
     Returns:
         A new config object with merged values, same type as base.
     """
-    # Use exclude_unset=True to only include fields that were explicitly set,
-    # not fields that just have their default values
-    result = _merge_config_dicts(
-        base.model_dump(exclude_unset=True),
-        override.model_dump(exclude_unset=True),
-    )
+    result = _merge_config_dicts(_set_fields(base), _set_fields(override))
     # Return same type as base (supports ProjectConfig subclass)
     return type(base).model_validate(result)
+
+
+def _set_fields(config: ScanJobConfig) -> dict[str, Any]:
+    """The explicitly set fields of a config, as values rather than a dump.
+
+    `model_dump()` would redact credentials in `ModelConfig` model roles.
+    """
+    return {field: getattr(config, field) for field in config.model_fields_set}
 
 
 def _merge_config_dicts(

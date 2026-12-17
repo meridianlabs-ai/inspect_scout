@@ -21,4 +21,4 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: meridianlabs-ai/actions/policy-text-check@54daa6f9f06da8dbc33d2b2b0efe70014a79c369 # main
+      - uses: meridianlabs-ai/actions/policy-text-check@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main

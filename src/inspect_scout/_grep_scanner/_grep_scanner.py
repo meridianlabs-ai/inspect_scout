@@ -11,7 +11,7 @@ from ._match import (
 )
 
 
-@scanner(messages="all")
+@scanner(messages="all", metadata=False)
 def grep_scanner(
     pattern: str | list[str] | dict[str, str | list[str]],
     *,
@@ -30,6 +30,7 @@ def grep_scanner(
     - Messages are searched if `transcript.messages` is populated
     - Events are searched if `transcript.events` is populated
     - Control population via `@scanner(messages=..., events=...)`
+    - Sample metadata is never searched; pass `metadata=False` to a wrapping `@scanner`
 
     Args:
         pattern: Pattern(s) to search for. Can be:
@@ -70,7 +71,7 @@ def grep_scanner(
             grep_scanner(r"https?://\S+", regex=True)
 
         Search both messages and events:
-            @scanner(messages="all", events=["tool", "error"])
+            @scanner(messages="all", events=["tool", "error"], metadata=False)
             def find_errors() -> Scanner[Transcript]:
                 return grep_scanner("error")
     """

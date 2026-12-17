@@ -17,6 +17,7 @@ from inspect_scout._display.util import (
 )
 from inspect_scout._recorder.recorder import Status
 from inspect_scout._recorder.summary import Summary
+from inspect_scout._recorder.validation import ValidationEntry, ValidationResults
 from inspect_scout._scanspec import ScannerSpec, ScanOptions, ScanSpec
 from rich.console import Console
 
@@ -250,3 +251,31 @@ def test_scan_config_shows_record_input_only_when_set(
     )
     assert ("record_input: reference" in scan_config_str(spec)) is shown
     assert "record_input: copy" not in scan_config_str(spec)
+
+
+def test_scanners_table_shows_errored_validation_cases() -> None:
+    """The validation cell names the cases whose scan errored, if any."""
+    spec = ScanSpec(
+        scan_name="scan",
+        scan_args={},
+        scanners={"s": ScannerSpec(name="s")},
+        transcripts=None,
+    )
+    summary = Summary(scanners=["s"])
+    summary["s"].validation = ValidationResults.from_entries(
+        [
+            ValidationEntry(id="t1", target=True, valid=True),
+            ValidationEntry(id="t2", target=False, valid=True),
+        ]
+    )
+    assert "errored" not in _render(scanners_table(spec, summary))
+
+    summary["s"].validation = ValidationResults.from_entries(
+        [
+            ValidationEntry(id="t1", target=True, valid=True),
+            ValidationEntry(id="t2", target=False, valid=True),
+            ValidationEntry(id="t3", target=True, valid=False, errored=True),
+        ]
+    )
+    rendered = _render(scanners_table(spec, summary))
+    assert "1.00 (1 errored)" in rendered

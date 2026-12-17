@@ -10,7 +10,9 @@ Features:
 
 from __future__ import annotations
 
-from typing import Any, Literal, overload
+import functools
+import threading
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 from .condition import Condition, LogicalOperator, Operator
 from .sql import (
@@ -19,6 +21,9 @@ from .sql import (
     format_sql_value,
     quote_identifier,
 )
+
+if TYPE_CHECKING:
+    import duckdb
 
 
 class ConditionSQLError(ValueError):
@@ -821,9 +826,11 @@ def condition_from_sql(sql: str) -> Condition:
     try:
         # Wrap in SELECT statement to parse as expression
         full_sql = f"SELECT * FROM __t WHERE {processed_sql}"
-        result = duckdb.execute(
-            f"SELECT json_serialize_sql('{_escape_sql_string(full_sql)}')"
-        ).fetchone()
+        result = (
+            _parser_cursor()
+            .execute("SELECT json_serialize_sql(?)", [full_sql])
+            .fetchone()
+        )
         if result is None:
             raise ConditionSQLSyntaxError("Failed to parse SQL", sql)
 
@@ -846,9 +853,27 @@ def condition_from_sql(sql: str) -> Condition:
         raise ConditionSQLSyntaxError("DuckDB parse error", sql, str(e)) from e
 
 
-def _escape_sql_string(s: str) -> str:
-    """Escape a string for use inside SQL single quotes."""
-    return s.replace("'", "''")
+_parser = threading.local()
+
+
+@functools.cache
+def _parser_database() -> duckdb.DuckDBPyConnection:
+    import duckdb
+
+    return duckdb.connect(":memory:")
+
+
+def _parser_cursor() -> duckdb.DuckDBPyConnection:
+    """Return the calling thread's DuckDB cursor for parsing filters.
+
+    A DuckDB connection refuses a call from one thread while another thread is
+    using it, so each thread parses on its own cursor of a shared database.
+    """
+    cursor: duckdb.DuckDBPyConnection | None = getattr(_parser, "cursor", None)
+    if cursor is None:
+        cursor = _parser_database().cursor()
+        _parser.cursor = cursor
+    return cursor
 
 
 def _preprocess_json_paths(sql: str) -> str:

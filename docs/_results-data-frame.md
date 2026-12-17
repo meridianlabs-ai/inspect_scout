@@ -69,7 +69,7 @@ Note that the heavy JSON columns (`input` and `scan_events`) are excluded by def
 | `scanner_params` | dict<br/><small>JSON</small> | Params used to create scanner. |
 | `input_type` | transcript \| message \| messages \| event \| events | Input type received by scanner. |
 | `input_ids` | list\[str\]<br/><small>JSON</small> | Unique ids of scanner input. |
-| `input` | ScannerInput<br/><small>JSON</small> | Scanner input value (excluded by default). |
+| `input` | ScannerInput<br/><small>JSON</small> | Scanner input value (excluded by default). NULL when `input_storage` is `reference` or `unavailable`. |
 | `input_storage` | inline \| reference \| unavailable | Whether `input` holds a copy of the scanner's input, the row refers to the source transcript instead, or the input is not recorded (see [Referenced Input](#referenced-input)). |
 | `uuid` | str | Globally unique id for scan result. |
 | `label` | str | Label for the origin of the result (optional). |
@@ -100,10 +100,9 @@ A result row holds a self-contained copy of the scanner's input, with two except
 | Column | `inline` | `reference` | `unavailable` |
 |---|---|---|---|
 | `input` | Serialized scanner input | NULL | NULL |
-| `input_data` | Pools/attachments, or NULL | NULL | NULL |
 | `input_content` | NULL | The scanner's content filters, as one JSON string (e.g. `{"messages": "all", "events": ["model"], "timeline": null, "metadata": null}`) | NULL |
 
-A row is a `reference` when its input is a transcript whose serialized form is too large to store in a parquet cell: Scout records where to read it rather than failing the scan. It does the same when the transcript can't be read back for the record, with the failure as the row's error if the scanner raised none, unless the scan runs with `fail_on_error=True`, which raises the failure.
+A row is a `reference` when its input is a transcript whose serialized form is too large to store in a parquet cell: Scout records where to read it rather than failing the scan. It does the same when the transcript can't be read back for the record, with the failure as the row's error if the scanner raised none, unless the scan runs with `fail_on_error=True`, which stops the scan on that failure.
 
 A scan can also record every transcript input that way, which keeps result files small when scanning large transcripts. Pass `record_input="reference"` to `scan()`:
 
@@ -117,7 +116,7 @@ status = scan(
 
 Reference mode covers scanners whose input is a transcript. A message, event or timeline input, and a transcript yielded by a custom `@loader` (which may change it), are copied in either mode. When a loader raises, the error row's input is the transcript being loaded, which reference mode records as a reference.
 
-The input of a reference row is the transcript `transcript_id` in `transcript_source_uri`, read with the filters in `input_content`. It can be recovered for as long as the source holds that transcript, and as the source stores it, without any change a scanner made to it in memory. The message, event and timeline filters are the scanner's own. `metadata` is `false` only when every scanner in the scan declined metadata: a transcript is read once for all scanners, so a scanner that declined it receives it when another wants it.
+The input of a reference row is the transcript `transcript_id`, read with the filters in `input_content` from the source the scan read: the log at `transcript_source_uri` or, for a scan over a transcript database, that database (there `transcript_source_uri` is where the transcript first came from, and can be empty). It can be recovered for as long as the source holds that transcript, and as the source stores it, without any change a scanner made to it in memory. The message, event and timeline filters are the scanner's own. `metadata` is `false` only when every scanner in the scan declined metadata: a transcript is read once for all scanners, so a scanner that declined it receives it when another wants it.
 
 `resolve_input_reference()` reads it back. It accepts any mapping of column name to value — for example a row of a data frame returned by `scan_results_df()`, or one from a record batch returned by `scan_results_arrow()`:
 
@@ -135,4 +134,4 @@ The Scout viewer (`scout view`) resolves reference rows when you open a result: 
 
 A row is `unavailable` when the transcript that is too large was yielded by a custom `@loader`. The loader may have changed it, so the source would not reproduce it, and the row records no input.
 
-Result files written before these columns existed have neither of them; their rows are all copies.
+Result files written before these columns existed have neither of them, and a scan started then and resumed since has NULL in both for its earlier rows. Those rows are all copies.

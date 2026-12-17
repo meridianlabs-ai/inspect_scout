@@ -8,7 +8,7 @@ from inspect_scout._transcript.types import Transcript
 # =============================================================================
 
 
-@scanner(messages=["assistant"])
+@scanner(messages=["assistant"], metadata=False)
 def error_keywords() -> Scanner[Transcript]:
     """Find common error-related keywords in assistant messages.
 
@@ -21,7 +21,7 @@ def error_keywords() -> Scanner[Transcript]:
     )
 
 
-@scanner(messages="all")
+@scanner(messages="all", metadata=False)
 def url_references() -> Scanner[Transcript]:
     """Find URL references in transcript messages.
 
@@ -34,7 +34,7 @@ def url_references() -> Scanner[Transcript]:
     )
 
 
-@scanner(messages=["assistant"])
+@scanner(messages=["assistant"], metadata=False)
 def content_categories() -> Scanner[Transcript]:
     """Categorize content in assistant messages.
 
@@ -60,7 +60,7 @@ def content_categories() -> Scanner[Transcript]:
     )
 
 
-@scanner(messages=["assistant"])
+@scanner(messages=["assistant"], metadata=False)
 def sensitive_content() -> Scanner[Transcript]:
     """Detect potentially sensitive content patterns.
 
@@ -89,7 +89,7 @@ def sensitive_content() -> Scanner[Transcript]:
 # =============================================================================
 
 
-@scanner(events=["tool"])
+@scanner(events=["tool"], metadata=False)
 def tool_errors() -> Scanner[Transcript]:
     """Find errors in tool execution results.
 
@@ -102,7 +102,7 @@ def tool_errors() -> Scanner[Transcript]:
     )
 
 
-@scanner(events=["error"])
+@scanner(events=["error"], metadata=False)
 def runtime_errors() -> Scanner[Transcript]:
     """Find specific runtime error types in error events.
 
@@ -123,7 +123,7 @@ def runtime_errors() -> Scanner[Transcript]:
 # =============================================================================
 
 
-@scanner(messages="all", events=["tool", "error"])
+@scanner(messages="all", events=["tool", "error"], metadata=False)
 def comprehensive_error_scan() -> Scanner[Transcript]:
     """Search both messages and events for error indicators.
 

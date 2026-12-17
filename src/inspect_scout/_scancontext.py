@@ -15,6 +15,7 @@ from inspect_ai._util.registry import (
     registry_package_name,
     registry_params,
 )
+from inspect_ai.model import Model
 from inspect_ai.model._model_config import (
     model_roles_to_model_roles_config,
     model_to_model_config,
@@ -69,7 +70,9 @@ class ScanContext:
 
 
 async def create_scan(
-    scanjob: ScanJob, record_input: Literal["copy", "reference"] = "copy"
+    scanjob: ScanJob,
+    model_roles: dict[str, Model | list[Model]] | None,
+    record_input: Literal["copy", "reference"] = "copy",
 ) -> ScanContext:
     if scanjob.transcripts is None:
         raise PrerequisiteError("No transcripts specified for scan.")
@@ -110,7 +113,7 @@ async def create_scan(
         metadata=scanjob.metadata,
         model=model_to_model_config(model) if model is not None else None,
         generate_config=scanjob.generate_config,
-        model_roles=model_roles_to_model_roles_config(scanjob.model_roles),
+        model_roles=model_roles_to_model_roles_config(model_roles),
         revision=revision,
         packages=packages,
     )

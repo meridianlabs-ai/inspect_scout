@@ -151,18 +151,30 @@ def _first_message_loader() -> Loader[Transcript]:
     return load
 
 
+@loader(name="raising_loader", messages=["user"])
+def _raising_loader() -> Loader[Transcript]:
+    async def load(transcript: Transcript) -> AsyncIterator[Transcript]:
+        raise RuntimeError("boom")
+        yield transcript
+
+    return load
+
+
 @pytest.mark.parametrize(
-    ("custom_loader", "storage", "content"),
+    ("scanner_name", "storage", "content"),
     [
-        (False, "reference", TranscriptContent(messages=["assistant"]).to_json()),
+        ("plain", "reference", TranscriptContent(messages=["assistant"]).to_json()),
         # The loader may change the transcript, so the source is not its copy.
-        (True, "unavailable", None),
+        ("loaded", "unavailable", None),
+        # A loader that raised yielded nothing: the error row's input is the
+        # transcript as read from the source.
+        ("raising", "reference", TranscriptContent(messages=["user"]).to_json()),
     ],
 )
 def test_oversized_materialized_transcript_records_what_can_be_read_back(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    custom_loader: bool,
+    scanner_name: str,
     storage: str,
     content: str | None,
 ) -> None:
@@ -179,16 +191,23 @@ def test_oversized_materialized_transcript_records_what_can_be_read_back(
     def loaded() -> Scanner[Transcript]:
         return scan_fn
 
+    @scanner(name="raising", loader=_raising_loader())
+    def raising() -> Scanner[Transcript]:
+        return scan_fn
+
     logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
     status = scan(
-        scanners=[loaded() if custom_loader else plain()],
+        scanners=[
+            {"plain": plain, "loaded": loaded, "raising": raising}[scanner_name]()
+        ],
         transcripts=transcripts_from(logs_dir),
         scans=str(tmp_path),
         limit=1,
         max_processes=1,  # in-process so the monkeypatched constant applies
         display="none",
     )
-    assert status.complete
+    # An error row leaves the scan incomplete.
+    assert status.complete is (scanner_name != "raising")
     (file,) = Path(status.location).rglob("*.parquet")
     (row,) = (
         duckdb.connect()
@@ -458,6 +477,36 @@ def test_resolve_round_trips_what_the_scanner_saw(tmp_path: Path) -> None:
     assert resolved.messages == saw.messages
     assert resolved.events == saw.events
     assert resolved.timelines == saw.timelines
+
+
+@scanner(name="message_count", messages="all")
+def _message_count_scanner() -> Scanner[Transcript]:
+    async def scan(transcript: Transcript) -> Result:
+        return Result(value=len(transcript.messages))
+
+    return scan
+
+
+def test_reference_rows_from_worker_processes_resolve(tmp_path: Path) -> None:
+    """A reference crosses the worker queue and resolves to what the scanner saw."""
+    from inspect_scout import resolve_input_reference, scan_results_df
+
+    logs_dir = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+    status = scan(
+        scanners=[_message_count_scanner()],
+        transcripts=transcripts_from(logs_dir),
+        scans=str(tmp_path),
+        limit=4,
+        max_processes=2,
+        record_input="reference",
+        display="none",
+    )
+    assert status.complete
+    assert status.location is not None
+    df = scan_results_df(status.location).scanners["message_count"]
+    assert df["input_storage"].tolist() == ["reference"] * 4
+    for _, row in df.iterrows():
+        assert len(resolve_input_reference(row).messages) == row["value"]
 
 
 def test_bare_string_filter_beside_another_scanner_resolves_to_what_it_saw(

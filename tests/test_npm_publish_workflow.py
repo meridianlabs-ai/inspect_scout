@@ -387,6 +387,14 @@ def test_package_check_rejects_anything_but_one_viewer_tarball(
 
 
 @pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+def test_package_check_rejects_a_tarball_not_named_tgz(tmp_path: pathlib.Path) -> None:
+    check = run_package_check(tmp_path, "0.6.2", "0.6.2", tarball_name="pkg{i}.tar.gz")
+    assert check.returncode != 0
+    assert "::error::Expected one package tarball, found 0" in check.stdout
+    assert check.outputs == {}
+
+
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
 @pytest.mark.parametrize(
     "manifest,members,error",
     [

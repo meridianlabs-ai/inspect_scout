@@ -15,7 +15,7 @@ from inspect_scout._llm_scanner._reducer import (
     reduce_timeline_results,
 )
 from inspect_scout._llm_scanner.types import AnswerMultiLabel, AnswerStructured
-from inspect_scout._scanner.result import Reference, Result
+from inspect_scout._scanner.result import Reference, Result, as_resultset
 from pydantic import BaseModel, JsonValue
 
 # ---------------------------------------------------------------------------
@@ -883,42 +883,42 @@ class TestAggregateResults:
         assert [e["value"] for e in entries] == [True, False]
 
     @pytest.mark.anyio
-    async def test_resultset_answer_returns_as_resultset(self) -> None:
-        """Resultset-shaped answer keeps each segment as its own entry."""
-        r1 = Result(value=[{"label": "a"}], answer="a")
-        r2 = Result(value=[{"label": "b"}], answer="b")
-        answer = AnswerStructured(type=list[_Finding])
+    @pytest.mark.parametrize(
+        ("timeline", "span_ids"),
+        [(False, [None, None, None]), (True, ["span-a", "span-a", "span-b"])],
+    )
+    async def test_resultset_answer_joins_segment_findings(
+        self, timeline: bool, span_ids: list[str | None]
+    ) -> None:
+        """Each segment's findings join one single-level resultset, unreduced."""
+        cite = Reference(type="message", cite="[M1]", id="m1")
+        segments = [
+            as_resultset(
+                [
+                    Result(value=True, label="a", explanation="x", references=[cite]),
+                    Result(value=False, label="b"),
+                ]
+            ),
+            as_resultset([]),
+            as_resultset([Result(value=True, label="a")]),
+        ]
 
         out = await aggregate_results(
-            results=[(None, r1), (None, r2)],
-            timeline=False,
-            answer=answer,
+            results=list(zip(span_ids, segments, strict=True)),
+            timeline=timeline,
+            answer=AnswerStructured(type=list[_Finding]),
             reducer=None,
         )
 
         assert out.type == "resultset"
-        assert isinstance(out.value, list)
-        assert len(out.value) == 2
-
-    @pytest.mark.anyio
-    async def test_timeline_resultset_answer_stays_disaggregated(self) -> None:
-        """Timeline + resultset answer: still as_resultset; no within-span reduction."""
-        r1 = Result(value=[{"label": "a"}], answer="a")
-        r2 = Result(value=[{"label": "b"}], answer="b")
-        answer = AnswerStructured(type=list[_Finding])
-
-        # Two chunks of the SAME span — they should NOT be reduced (because
-        # the answer is a list[Model]) and the resultset keeps both entries.
-        out = await aggregate_results(
-            results=[("span-a", r1), ("span-a", r2)],
-            timeline=True,
-            answer=answer,
-            reducer=None,
-        )
-
-        assert out.type == "resultset"
-        assert isinstance(out.value, list)
-        assert len(out.value) == 2
+        entries = [Result.model_validate(e) for e in cast(list[Any], out.value)]
+        assert [(e.label, e.value, e.type) for e in entries] == [
+            ("a", True, None),
+            ("b", False, None),
+            ("a", True, None),
+        ]
+        assert entries[0].explanation == "x"
+        assert entries[0].references == [cite]
 
     @pytest.mark.anyio
     async def test_plain_multi_segment_uses_reducer(self) -> None:

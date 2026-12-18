@@ -460,6 +460,13 @@ async def reduce_timeline_results(
     return as_resultset(per_span)
 
 
+def _resultset_entries(result: Result) -> list[Result]:
+    """The findings in one segment's result: its entries if it is a resultset."""
+    if result.type == "resultset" and isinstance(result.value, list):
+        return [Result.model_validate(entry) for entry in result.value]
+    return [result]
+
+
 async def aggregate_results(
     *,
     results: list[tuple[str | None, Result]],
@@ -477,7 +484,8 @@ async def aggregate_results(
       chunks by span and reduce within span; wrap multiple spans in a
       resultset.
     - ``(_,     True)``        → :func:`as_resultset`: the answer is
-      inherently a list of findings, so each segment stays an entry.
+      inherently a list of findings, so the segments' findings are joined
+      into one single-level resultset.
     - ``(False, False)``       → collapse all segments to one Result via
       ``reducer or default_reducer(answer)``.
 
@@ -504,7 +512,7 @@ async def aggregate_results(
         )
 
     if is_resultset_answer(answer):
-        return as_resultset(flat)
+        return as_resultset([entry for r in flat for entry in _resultset_entries(r)])
 
     effective_reducer = reducer or default_reducer(answer, cache)
     return await effective_reducer(flat)

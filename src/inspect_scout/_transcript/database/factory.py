@@ -1,15 +1,20 @@
 import io
+from typing import TYPE_CHECKING
 
 import pandas as pd
 
 from inspect_scout._query import Column
 from inspect_scout._scanspec import ScanTranscripts
-from inspect_scout._transcript.database.database import TranscriptsDB, TranscriptsView
+from inspect_scout._transcript.database.database import TranscriptsDB
 from inspect_scout._transcript.transcripts import Transcripts
 from inspect_scout._util.constants import TRANSCRIPT_SOURCE_DATABASE
 
+if TYPE_CHECKING:
+    from inspect_scout._transcript.database.parquet import ParquetTranscriptsDB
+    from inspect_scout._transcript.eval_log import EvalLogTranscriptsView
 
-def transcripts_view(location: str) -> TranscriptsView:
+
+def transcripts_view(location: str) -> "ParquetTranscriptsDB | EvalLogTranscriptsView":
     """Read-only interface to transcripts.
 
     Supports both parquet databases and eval logs.

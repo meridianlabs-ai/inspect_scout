@@ -68,7 +68,7 @@ from .._util import constants as constants_mod
 from .._util.caching_async_zip import CachingAsyncZipReader
 from .._util.constants import TRANSCRIPT_SOURCE_EVAL_LOG
 from .caching import samples_df_with_caching, samples_df_with_caching_async
-from .database.database import TranscriptsView
+from .database.database import TranscriptsView, _TranscriptRow
 from .database.schema import reserved_columns
 from .handle import (
     MaterializedTranscriptHandle,
@@ -375,6 +375,10 @@ class EvalLogTranscriptsView(TranscriptsView):
 
     @override
     async def select(self, query: Query | None = None) -> AsyncIterator[TranscriptInfo]:
+        async for row in self._select_rows(query):
+            yield row.info
+
+    async def _select_rows(self, query: Query | None) -> AsyncIterator[_TranscriptRow]:
         assert self._conn is not None
         if self._is_empty:
             return
@@ -481,7 +485,7 @@ class EvalLogTranscriptsView(TranscriptsView):
                 metadata={},
             )
             object.__setattr__(info, "metadata", lazy_metadata)
-            yield info
+            yield _TranscriptRow(info=info, stored_score=row_dict.get("score"))
 
     @override
     async def count(self, query: Query | None = None) -> int:

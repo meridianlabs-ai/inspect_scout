@@ -720,12 +720,14 @@ def _expand_resultset_rows(
             if col == "value" or col.startswith("value.")
         ]
     )
+    values = [
+        result.get("value") if isinstance(result, dict) else None
+        for result in expanded["value"]
+    ]
+    # Object dtype keeps None as None (not NaN beside numbers); string-only
+    # values keep pandas' string dtype.
     result_fields["value"] = pd.Series(
-        [
-            result.get("value") if isinstance(result, dict) else None
-            for result in expanded["value"]
-        ],
-        dtype=object,
+        values, dtype=None if all(isinstance(v, str) for v in values) else object
     )
 
     # Drop the old result-related columns from expanded dataframe
@@ -893,6 +895,9 @@ def _concat_aligned(frames: list[pd.DataFrame]) -> pd.DataFrame:
             elif df_aligned[col].isna().all() and col in column_dtypes:
                 # All-NA pyarrow column → non-nullable numpy numeric fails on
                 # int(pd.NA); fall back to object so concat can handle it.
+                # Casting nulls to bool would make them False, so keep them.
+                if pd.api.types.is_bool_dtype(column_dtypes[col]):
+                    continue
                 try:
                     df_aligned[col] = df_aligned[col].astype(column_dtypes[col])
                 except (TypeError, ValueError):

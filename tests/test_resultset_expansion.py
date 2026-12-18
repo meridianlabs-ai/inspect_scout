@@ -834,3 +834,44 @@ def test_resultset_expansion_keeps_value_column(
 
     assert expanded["value"].tolist() == values
     assert expanded["value_type"].tolist() == value_types
+
+
+def test_resultset_expansion_keeps_null_beside_synthetic_label_row() -> None:
+    """A null finding stays null when an absent label adds a False row."""
+    df = pd.DataFrame(
+        [
+            {
+                "transcript_id": "t1",
+                "value": json.dumps([{"label": "a"}]),
+                "value_type": "resultset",
+                "validation_target": json.dumps({"a": False, "b": False}),
+                "validation_result": json.dumps({"a": True, "b": True}),
+            }
+        ]
+    )
+
+    expanded = _expand_resultset_rows(df)
+
+    assert expanded[["label", "value", "value_type"]].to_dict("records") == [
+        {"label": "a", "value": None, "value_type": "null"},
+        {"label": "b", "value": False, "value_type": "boolean"},
+    ]
+
+
+def test_resultset_expansion_keeps_string_dtype() -> None:
+    """String-only finding values keep pandas' string dtype."""
+    df = pd.DataFrame(
+        [
+            {
+                "transcript_id": "t1",
+                "value": json.dumps(
+                    [{"label": "a", "value": "x"}, {"label": "b", "value": "y"}]
+                ),
+                "value_type": "resultset",
+            }
+        ]
+    )
+
+    expanded = _expand_resultset_rows(df)
+
+    assert "value" in expanded.select_dtypes(include="str").columns

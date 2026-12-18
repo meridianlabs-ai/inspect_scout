@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import pytest
 from inspect_ai.event import CompactionEvent, Event, ModelEvent, ToolEvent
@@ -544,6 +544,180 @@ def test_span_conversation_records_source_events(
     result = span_conversation(events, compaction=compaction)
 
     assert [e.uuid for e in result.model_events] == expected
+
+
+# -- failed compactions --
+
+
+def _make_failed_compaction_event(
+    type: Literal["summary", "trim", "edit"],
+) -> CompactionEvent:
+    """A compaction that failed, as inspect_ai's compaction handler logs it.
+
+    The shape (UKGovernmentBEIS/inspect_ai#6939) was captured from a trim
+    whose count of the trimmed input failed and a summary whose model call
+    failed. The handler's input, and so the next model call's, is unchanged.
+    """
+    strategies = {
+        "summary": "CompactionSummary",
+        "trim": "CompactionTrim",
+        "edit": "CompactionEdit",
+    }
+    metadata: dict[str, Any] = {
+        "strategy": strategies[type],
+        "messages_before": 13,
+        "trigger": "forced",
+        "error": "RuntimeError('token-count backend unavailable')",
+    }
+    if type == "summary":
+        metadata["error"] = "RuntimeError('summary model failed')"
+        metadata["model_events"] = ["summary-call"]
+    return CompactionEvent.model_validate(
+        {
+            "event": "compaction",
+            "timestamp": "2024-01-01T00:00:00",
+            "type": type,
+            "source": "inspect",
+            "tokens_before": 1336,
+            "tokens_after": None,
+            "metadata": metadata,
+        }
+    )
+
+
+def test_failed_trim_that_ends_the_span_keeps_the_conversation() -> None:
+    """A trim that failed after trimming is not a boundary: the conversation stays."""
+    events: list[Event] = [
+        _make_model_event([_user1], output_content="Hi there", uuid="m1"),
+        _make_failed_compaction_event("trim"),
+    ]
+
+    assert [m.text for m in span_messages(events)] == ["Hello", "Hi there"]
+    assert span_messages(events, split_compactions=True) == [span_messages(events)]
+
+
+@pytest.mark.parametrize("type", ["summary", "trim", "edit"])
+def test_failed_compaction_does_not_split_the_conversation(
+    type: Literal["summary", "trim", "edit"],
+) -> None:
+    """The calls on both sides of a failed compaction are one region."""
+    events: list[Event] = [
+        _make_model_event([_user1], output_content="Hi there", uuid="m1"),
+        _make_failed_compaction_event(type),
+        _make_model_event([_user1, _asst1, _user2], output_content="More", uuid="m2"),
+    ]
+    conversation = ["Hello", "Hi there", "Continue", "More"]
+
+    assert [m.text for m in span_messages(events)] == conversation
+    (region,) = span_messages(events, split_compactions=True)
+    assert [m.text for m in region] == conversation
+
+
+def test_failed_compaction_does_not_count_as_a_region() -> None:
+    """compaction=N counts only the compactions that happened."""
+    events: list[Event] = [
+        _make_model_event([_user1], output_content="Seg 0", uuid="m1"),
+        _make_compaction_event(type="summary"),
+        _make_model_event([_user2], output_content="Seg 1", uuid="m2"),
+        _make_failed_compaction_event("summary"),
+        _make_model_event([_user2, _asst2, _user3], output_content="Seg 2", uuid="m3"),
+    ]
+
+    result = span_messages(events, compaction=2)
+
+    assert [m.text for m in result] == [
+        "Hello",
+        "Seg 0",
+        "Continue",
+        "Here is more",
+        "Elaborate",
+        "Seg 2",
+    ]
+    assert result == span_messages(events, compaction="all")
+
+
+def test_edit_does_not_count_as_a_region_when_merging() -> None:
+    """compaction=N counts the boundaries the merge uses: an edit is transparent.
+
+    Split regions are still separated at an edit.
+    """
+    events: list[Event] = [
+        _make_model_event([_user1], output_content="Seg 0", uuid="m1"),
+        _make_compaction_event(type="summary"),
+        _make_model_event([_user2], output_content="Seg 1", uuid="m2"),
+        _make_compaction_event(type="edit"),
+        _make_model_event([_user2, _asst2, _user3], output_content="Seg 2", uuid="m3"),
+    ]
+
+    result = span_messages(events, compaction=2)
+
+    assert [m.text for m in result] == [
+        "Hello",
+        "Seg 0",
+        "Continue",
+        "Here is more",
+        "Elaborate",
+        "Seg 2",
+    ]
+    assert result == span_messages(events, compaction="all")
+    split = span_messages(events, compaction=2, split_compactions=True)
+    assert [[m.text for m in region] for region in split] == [
+        ["Continue", "Seg 1"],
+        ["Continue", "Here is more", "Elaborate", "Seg 2"],
+    ]
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        pytest.param(
+            [
+                _make_model_event([_user1], uuid="m1"),
+                _make_failed_compaction_event("trim"),
+            ],
+            id="failed_trim_at_end",
+        ),
+        pytest.param(
+            [
+                _make_model_event([_user1], uuid="m1"),
+                _make_failed_compaction_event("summary"),
+                _make_model_event([_user1, _asst1, _user2], uuid="m2"),
+            ],
+            id="failed_summary",
+        ),
+        pytest.param(
+            [
+                _make_model_event([_user1], uuid="m1"),
+                _make_compaction_event(type="summary"),
+                _make_model_event([_user2], uuid="m2"),
+                _make_failed_compaction_event("trim"),
+                _make_model_event([_user2, _asst2, _user3], uuid="m3"),
+            ],
+            id="failed_trim_between_regions",
+        ),
+        pytest.param(
+            [
+                _make_model_event([_user1], uuid="m1"),
+                _make_compaction_event(type="summary"),
+                _make_model_event([_user2], uuid="m2"),
+                _make_compaction_event(type="edit"),
+                _make_model_event([_user2, _asst2, _user3], uuid="m3"),
+            ],
+            id="edit_between_regions",
+        ),
+    ],
+)
+@pytest.mark.parametrize("compaction", ["all", "last", 2])
+def test_selective_loader_reads_the_events_the_merge_uses(
+    events: list[Event], compaction: Literal["all", "last"] | int
+) -> None:
+    """The streaming path loads exactly the model calls `span_messages` reads."""
+    from inspect_scout._transcript.timeline_stream import _needed_uuids_for_span
+
+    used = span_conversation(events, compaction=compaction).model_events
+    needed = _needed_uuids_for_span(events, compaction=compaction)
+
+    assert needed == {e.uuid for e in used}
 
 
 def _tool(name: str, description: str = "") -> ToolInfo:

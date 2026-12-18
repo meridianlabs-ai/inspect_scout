@@ -116,11 +116,15 @@ class SampleMetadata:
     def target(self) -> list[str]:
         """Sample target value(s). Derived from EvalSampleSummary.target.
 
-        Stored as comma-separated string; parsed back to list.
+        Stored in the index as a comma-separated string, which is parsed
+        back to a list. A transcript read with its metadata holds the
+        sample's own target, which may already be a list.
         """
         target = self._metadata["target"]
         if not target:
             return []
+        if isinstance(target, list):
+            return [str(t) for t in target]
         return [t.strip() for t in target.split(",") if t.strip()]
 
     @property

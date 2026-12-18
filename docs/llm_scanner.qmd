@@ -409,7 +409,7 @@ Use the `context_window` option of `llm_scanner()` to set a custom threshold (ag
 
 ### Compaction
 
-During long-running agent tasks, the agent framework may _compact_ the conversation history—summarizing, trimming, or editing it—to stay within the model's context window. These compaction events create natural boundaries in the message history.
+During long-running agent tasks, the agent framework may _compact_ the conversation history—summarizing, trimming, or editing it—to stay within the model's context window. Summaries and trims create natural boundaries in the message history; edits and failed compactions do not.
 
 The `compaction` parameter controls how `llm_scanner()` handles these boundaries when extracting messages to scan:
 

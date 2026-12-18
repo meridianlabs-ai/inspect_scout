@@ -25,15 +25,10 @@ MAX_INPUT_BYTES = 8 * 1024 * 1024
 InputReferenceReason = Literal[
     "not_resolved", "forbidden", "not_found", "too_large", "unavailable"
 ]
-"""Why a reference row's input could not be shown."""
 
 
 class InputReferenceUnavailable(Exception):
-    """A reference row's input can't be resolved.
-
-    `message` is shown to the viewer's user, so it must not name URIs,
-    buckets or keys.
-    """
+    """A refusal shown to users. Keep URIs, buckets and keys out of the message."""
 
     def __init__(self, reason: InputReferenceReason, message: str) -> None:
         super().__init__(message)
@@ -51,11 +46,8 @@ class ResolvedInput(NamedTuple):
 InputReferenceResolver = Callable[
     [Request, Mapping[str, Any], ScanTranscripts | None], Awaitable[ResolvedInput]
 ]
-"""Resolve the reference columns of a result row using the scan's transcript source.
-
-The host must authorize the source before reading it. Raise
-`InputReferenceUnavailable` for a user-visible refusal. Other exceptions
-propagate to the server's error handling.
+"""Authorize the source before reading. Raise `InputReferenceUnavailable` for
+user-visible refusals. Other exceptions propagate to the server.
 """
 
 

@@ -54,27 +54,19 @@ def resolve_input_reference(
     max_bytes: int | None = None,
     source_type: Literal["database", "eval_log"] | None = None,
 ) -> Transcript:
-    """Read back the transcript that a reference result row refers to.
-
-    Reads transcript `transcript_id` from `transcript_source_uri` with the
-    content filters in `input_content`, as the source stores it now. A row
-    with no `input_content` reads the full transcript.
+    """Resolve a reference row against the current contents of its source.
 
     Args:
-        row: A result row: a mapping of column name to value, or a row of a
-            data frame.
-        transcripts: Location to read from instead of the row's
-            `transcript_source_uri`. Pass the scan's transcript database when
-            the scan read one: there `transcript_source_uri` is the
-            transcript's original source.
-        max_bytes: Optional size limit for the source reader. For .eval logs
-            this checks the uncompressed sample size before parsing.
-        source_type: Recorded source type, if known. Otherwise infer it from
-            the location.
+        row: Scan result with the transcript ID and optional `input_content`
+            filters. Without filters, read the full transcript.
+        transcripts: Override `transcript_source_uri`. For database scans pass
+            the database location, since the URI names the original log.
+        max_bytes: Limit the stored content before filtering. For .eval logs
+            this is the uncompressed sample size.
+        source_type: Source type, inferred from the location if omitted.
 
     Raises:
-        ValueError: If `row` is not a reference row, names no source to read
-            from, or its source does not hold the transcript.
+        ValueError: If the reference is invalid or the transcript is missing.
         TranscriptTooLargeError: If the source exceeds `max_bytes`.
     """
     return run_coroutine(
@@ -91,42 +83,36 @@ async def resolve_input_reference_async(
     max_bytes: int | None = None,
     source_type: Literal["database", "eval_log"] | None = None,
 ) -> Transcript:
-    """Read back the transcript that a reference result row refers to.
-
-    Reads transcript `transcript_id` from `transcript_source_uri` with the
-    content filters in `input_content`, as the source stores it now. A row
-    with no `input_content` reads the full transcript.
-
-    Args:
-        row: A result row: a mapping of column name to value, or a row of a
-            data frame.
-        transcripts: Location to read from instead of the row's
-            `transcript_source_uri`. Pass the scan's transcript database when
-            the scan read one: there `transcript_source_uri` is the
-            transcript's original source.
-        max_bytes: Optional size limit for the source reader. For .eval logs
-            this checks the uncompressed sample size before parsing.
-        source_type: Recorded source type, if known. Otherwise infer it from
-            the location.
-
-    Raises:
-        ValueError: If `row` is not a reference row, names no source to read
-            from, or its source does not hold the transcript.
-        TranscriptTooLargeError: If the source exceeds `max_bytes`.
-    """
+    """Asynchronous version of `resolve_input_reference()`."""
     if _cell(row, "input_storage") != "reference":
         raise ValueError("row is not a reference (input_storage != 'reference')")
     source_uri = transcripts or _cell(row, "transcript_source_uri")
     if not source_uri:
         raise ValueError("reference row has no transcript_source_uri to resolve from")
     transcript_id = _cell(row, "transcript_id")
-    content_json = _cell(row, "input_content")
+    content = _reference_content(_cell(row, "input_content"))
+    query = Query(where=[Column("transcript_id") == transcript_id])
+    async with transcripts_view(
+        str(source_uri), index_query=query, source_type=source_type
+    ) as view:
+        # Exhaust the index so it closes in this task, before the view.
+        infos = [info async for info in view.select(query)]
+        if not infos:
+            raise _InputReferenceNotFound(
+                f"transcript {transcript_id} not found in {source_uri} "
+                "(the source may have been replaced)"
+            )
+        transcript = await view.read(infos[0], content, max_bytes=max_bytes)
+        # The source may include stored timelines the scanner did not see.
+        return filter_transcript(transcript, content)
+
+
+def _reference_content(content_json: str | None) -> TranscriptContent:
+    if not content_json:
+        return TranscriptContent(messages="all", events="all", timeline="all")
+
     try:
-        content = (
-            TranscriptContent.from_json(content_json)
-            if content_json
-            else TranscriptContent(messages="all", events="all", timeline="all")
-        )
+        content = TranscriptContent.from_json(content_json)
         for name in ("messages", "events", "timeline"):
             value = getattr(content, name)
             if (
@@ -150,22 +136,7 @@ async def resolve_input_reference_async(
             raise ValueError("invalid metadata filter in input_content")
     except (TypeError, ValueError, RecursionError) as ex:
         raise _InvalidInputContent(f"invalid input_content: {ex}") from ex
-    query = Query(where=[Column("transcript_id") == transcript_id])
-    async with transcripts_view(
-        str(source_uri), index_query=query, source_type=source_type
-    ) as view:
-        # Read the index to its end: an index left open is closed later by
-        # the garbage collector, in some other task.
-        infos = [info async for info in view.select(query)]
-        if not infos:
-            raise _InputReferenceNotFound(
-                f"transcript {transcript_id} not found in {source_uri} "
-                "(the source may have been replaced)"
-            )
-        # A read can return more than `content` asks for (an eval log's
-        # stored timelines); the scan filtered that out.
-        transcript = await view.read(infos[0], content, max_bytes=max_bytes)
-        return filter_transcript(transcript, content)
+    return content
 
 
 def scan_status(scan_location: str) -> Status:

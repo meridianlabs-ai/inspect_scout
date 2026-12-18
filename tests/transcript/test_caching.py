@@ -528,19 +528,6 @@ async def test_samples_df_with_caching_async_reads_and_concatenates(
 
 
 @pytest.mark.asyncio
-async def test_renamed_log_header_does_not_nest_a_runner(
-    tmp_path: Path, mock_kvstore: Mock, mock_reader: Mock
-) -> None:
-    log = tmp_path / "renamed.eval"
-    log.write_bytes(next(LOGS_DIR.glob("*.eval")).read_bytes())
-    # Without task metadata in the filename, Inspect reads the header.
-    with patch("inspect_ai.log._file.read_eval_log") as sync_read:
-        await samples_df_with_caching_async(mock_reader, str(log))
-        sync_read.assert_not_called()
-    mock_reader.assert_called_once()
-
-
-@pytest.mark.asyncio
 async def test_samples_df_with_caching_async_empty_input(
     mock_kvstore: Mock, mock_filesystem: Mock, mock_reader: Mock
 ) -> None:

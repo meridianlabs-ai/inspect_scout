@@ -31,14 +31,8 @@ def v2_api_app(
     WARNING: This is an ALPHA API. Expect breaking changes without notice.
     Do not depend on this API for production use.
 
-    Args:
-        view_config: Viewer configuration.
-        streaming_batch_size: Batch size for Arrow IPC streaming.
-        dist_path: Directory of the built viewer.
-        input_reference_resolver: Optional callback for reference-mode inputs.
-            Without one the server leaves the input empty and reports
-            `not_resolved`. A host serving other users' scans must authorize
-            every source it reads.
+    Without `input_reference_resolver`, reference inputs stay empty with a
+    `not_resolved` error. Hosts must authorize each source before reading it.
     """
     view_config = view_config or ViewConfig()
 

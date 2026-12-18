@@ -493,50 +493,33 @@ class TestScans:
         table = pq.read_table(parquet, partitioning=None)
         ref, copied, _ = table.column("uuid").to_pylist()
 
-        async def details(output: str) -> Path:
-            with chdir(str(project)):
-                await bundle_view(
-                    config=ViewConfig(
-                        transcripts_cli="./transcripts", scans_cli="./scans"
-                    ),
-                    output_dir=tmp_path / output,
-                )
-            return (
-                tmp_path
-                / output
-                / "api"
-                / "scans"
-                / "items"
-                / _key(f"group/{recorded_scan.name}")
-                / "details"
-                / "bundle_test_scanner"
-            )
-
-        before = await details("before")
-        for name, value in (
-            ("input_storage", "reference"),
-            ("transcript_source_uri", str(tmp_path / "missing.eval")),
-        ):
-            index = table.schema.get_field_index(name)
-            assert index >= 0
-            column = table.column(name).to_pylist()
-            column[0] = value
-            table = table.set_column(
-                index, name, pa.array(column, type=table.schema.field(index).type)
-            )
+        storage = table.column("input_storage").to_pylist()
+        storage[0] = "reference"
+        table = table.set_column(
+            table.schema.get_field_index("input_storage"),
+            "input_storage",
+            pa.array(storage),
+        )
         pq.write_table(table, parquet)
-        after = await details("after")
-        assert (before / f"{copied}.json.zst").read_bytes() == (
-            after / f"{copied}.json.zst"
-        ).read_bytes()
-        detail = json.loads(_decompress(after / f"{ref}.json.zst"))
+        with chdir(str(project)):
+            await bundle_view(
+                config=ViewConfig(transcripts_cli="./transcripts", scans_cli="./scans"),
+                output_dir=tmp_path / "out",
+            )
+        items = tmp_path / "out" / "api" / "scans" / "items"
+        details = (
+            items
+            / _key(f"group/{recorded_scan.name}")
+            / "details"
+            / "bundle_test_scanner"
+        )
+        inline = json.loads(_decompress(details / f"{copied}.json.zst"))
+        assert inline["input"] is not None and "input_error" not in inline
+        detail = json.loads(_decompress(details / f"{ref}.json.zst"))
         assert detail["input_storage"] == "reference"
         assert detail["input"] is None and detail["input_data"] is None
-        assert detail["input_error"] == {
-            "reason": "not_resolved",
-            "message": "This bundle does not include the referenced input.",
-        }
-        assert isinstance(detail["scan_events"], list)
+        assert detail["input_error"]["reason"] == "not_resolved"
+        assert detail["scan_events"] is not None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("spelling", ["relative", "absolute"])

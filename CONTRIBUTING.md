@@ -123,6 +123,10 @@ merged commit types, opens a release PR that updates the changelog and version, 
 merging that PR tags the release; the publishes (PyPI and the npm viewer lib) then
 run once a maintainer approves each deployment.
 
+The npm publish job refuses a tarball with a member outside `package/`, a `..`
+component, a duplicate member or a second `package.json`, and a manifest that sets
+`publishConfig` or `tag`; it always passes the npm registry to `npm publish`.
+
 Choose the type deliberately — `feat:` and `fix:` drive the version bump and
 headline the release notes:
 

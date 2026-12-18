@@ -69,7 +69,9 @@ Note that the heavy JSON columns (`input` and `scan_events`) are excluded by def
 | `scanner_params` | dict<br/><small>JSON</small> | Params used to create scanner. |
 | `input_type` | transcript \| message \| messages \| event \| events | Input type received by scanner. |
 | `input_ids` | list\[str\]<br/><small>JSON</small> | Unique ids of scanner input. |
-| `input` | ScannerInput<br/><small>JSON</small> | Scanner input value (excluded by default). |
+| `input` | ScannerInput<br/><small>JSON</small> | Scanner input value (excluded by default). NULL when `input_storage` is `reference` or `unavailable`. |
+| `input_storage` | inline \| reference \| unavailable | Whether `input` holds a copy of the scanner's input, the row refers to the source transcript instead, or the input is not recorded (see [Referenced Input](#referenced-input)). |
+| `input_content` | str | The scanner's content filters, as a JSON string, when `input_storage` is `reference`; NULL otherwise (see [Referenced Input](#referenced-input)). |
 | `uuid` | str | Globally unique id for scan result. |
 | `label` | str | Label for the origin of the result (optional). |
 | `value` | JsonValue<br/><small>JSON</small> | Value returned by scanner. |
@@ -91,3 +93,46 @@ Note that the heavy JSON columns (`input` and `scan_events`) are excluded by def
 | `scan_model_usage` | dict \[str, ModelUsage\]<br/><small>JSON</small> | Token usage by model for scan (only included when `rows = "transcripts"`). |
 
 : {tbl-colwidths=\[20,20,60\]}
+
+#### Referenced Input
+
+A result row holds a self-contained copy of the scanner's input, with two exceptions. The `input_storage` column says which kind a row is, and the other input columns are populated accordingly:
+
+| Column | `inline` | `reference` | `unavailable` |
+|---|---|---|---|
+| `input` | Serialized scanner input | NULL | NULL |
+| `input_content` | NULL | The scanner's content filters, as one JSON string (e.g. `{"messages": "all", "events": ["model"], "timeline": null, "metadata": null}`) | NULL |
+
+A row is a `reference` when its input is a transcript whose serialized form is too large to store in a parquet cell: Scout records where to read it rather than failing the scan. It does the same when the transcript can't be read back for the record, with the failure as the row's error if the scanner raised none, unless the scan runs with `fail_on_error=True`, which stops the scan on that failure.
+
+A scan can also record every transcript input that way, which keeps result files small when scanning large transcripts. Pass `record_input="reference"` to `scan()`:
+
+``` python
+status = scan(
+    transcripts=transcripts_from("./logs"),
+    scanners=[ctf_environment(), java_tool_calls()],
+    record_input="reference",
+)
+```
+
+Reference mode covers scanners whose input is a transcript. A message, event or timeline input, and a transcript yielded by a custom `@loader` (which may change it), are copied in either mode. When a loader raises, the error row's input is the transcript being loaded, which reference mode records as a reference.
+
+A `record_input="reference"` scan also records `transcript_metadata` thinned, since a sample's metadata can be as large as its transcript: whitespace in strings is collapsed and long strings are shortened, and any other value over 1 KB as JSON is removed. This is the thinning eval log summaries use, applied to the top-level values of `transcript_metadata`, so for an eval log the sample's own metadata (the `sample_metadata` value) is removed whole once it is over 1 KB rather than thinned key by key. The thinning applies to every row of the scan, including rows whose message or event input is recorded inline. Resolving a reference row returns the full metadata unless every scanner in the scan declined sample metadata; for those rows, and for `inline` and `unavailable` ones, read the sample from its source with `transcripts_from()`.
+
+The input of a reference row is the transcript `transcript_id`, read with the filters in `input_content` from the source the scan read: the log at `transcript_source_uri` or, for a scan over a transcript database, that database (there `transcript_source_uri` is where the transcript first came from, and can be empty). It can be recovered for as long as the source holds that transcript, and as the source stores it, without any change a scanner made to it in memory. The message, event and timeline filters are the scanner's own. `metadata` is `false` only when every scanner in the scan declined metadata: a transcript is read once for all scanners, so a scanner that declined it receives it when another wants it.
+
+`resolve_input_reference()` reads it back. It accepts any mapping of column name to value — for example a row of a data frame returned by `scan_results_df()`, or one from a record batch returned by `scan_results_arrow()`:
+
+``` python
+from inspect_scout import resolve_input_reference
+
+transcript = resolve_input_reference(row)
+```
+
+In async code, use `resolve_input_reference_async()` from `inspect_scout.aio`. A row that is not a reference raises a `ValueError`. A remote log is first copied whole to a local temporary directory, as a scan copies it, and the copy is removed when the process exits; set `SCOUT_DISABLE_REMOTE_FILE_CACHE=1` to read the log in place.
+
+If the scan read a transcript database, `transcript_source_uri` is each transcript's original source (e.g. the `.eval` it was imported from) rather than the database. Pass the database location instead with `resolve_input_reference(row, transcripts="<database location>")`.
+
+A row is `unavailable` when the transcript that is too large was yielded by a custom `@loader`. The loader may have changed it, so the source would not reproduce it, and the row records no input.
+
+Result files written before these columns existed have neither of them. When a scan started then is resumed, a scanner's result file that gains rows has NULL in both for its earlier rows, and one that gains none stays without them. A row with no `input_storage` is a copy.

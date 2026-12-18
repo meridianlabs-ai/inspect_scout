@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai.model import ModelConfig
 from inspect_scout._project import (
     ProjectConfig,
     create_default_project,
@@ -308,6 +309,33 @@ model: openai/gpt-3.5-turbo
 
         assert config.model == "openai/gpt-3.5-turbo"
         assert config.model_base_url is None  # Not inherited from base
+
+    def test_local_merge_keeps_model_role_credentials(self, tmp_path: Path) -> None:
+        """Merging scout.local.yaml should not redact credentials in model roles."""
+        project_file = tmp_path / "scout.yaml"
+        local_file = tmp_path / "scout.local.yaml"
+
+        project_file.write_text("""
+model_roles:
+  grader:
+    model: mockllm/grader
+    base_url: https://user:password@example.com/v1
+    config:
+      extra_headers:
+        X-Api-Key: header-secret
+    args:
+      api_key: args-secret
+""")
+        local_file.write_text("log_level: debug")
+
+        config = load_project_config(project_file)
+
+        assert config.model_roles is not None
+        grader = config.model_roles["grader"]
+        assert isinstance(grader, ModelConfig)
+        assert grader.base_url == "https://user:password@example.com/v1"
+        assert grader.config.extra_headers == {"X-Api-Key": "header-secret"}
+        assert grader.args == {"api_key": "args-secret"}
 
     def test_local_validation_errors_reported(self, tmp_path: Path) -> None:
         """Should report validation errors from scout.local.yaml."""

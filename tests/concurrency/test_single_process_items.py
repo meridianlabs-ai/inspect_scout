@@ -6,6 +6,7 @@ barriers, not wall-clock limits. Every run is bounded by `_TIMEOUT`, so a
 barrier that cannot open fails the test and does not hang it.
 """
 
+import pickle
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -15,6 +16,7 @@ from typing import cast
 
 import anyio
 import pytest
+from inspect_ai.model import ChatMessageUser
 from inspect_scout import scanner
 from inspect_scout._concurrency.common import (
     LoaderItemJob,
@@ -351,3 +353,24 @@ async def test_bare_cancelled_error_from_a_scanner_is_not_a_success() -> None:
         )
     assert run.records == {}
     assert run.on_complete_calls == {"t": 1}
+
+
+def test_job_transcript_info_has_no_transcript_content() -> None:
+    """A worker process pickles it to the parent with each job's results."""
+    transcript = Transcript(
+        transcript_id="t1",
+        source_uri="file:///log.eval",
+        metadata={"key": "value"},
+        messages=[ChatMessageUser(content="MESSAGE CONTENT")],
+    )
+    job = ScannerJob(
+        union_transcript=transcript, scanner=_noop_scanner(), scanner_name="s"
+    )
+    info = job.transcript_info
+    assert b"MESSAGE CONTENT" not in pickle.dumps(info)
+    assert (
+        info.model_dump()
+        == TranscriptInfo(
+            transcript_id="t1", source_uri="file:///log.eval", metadata={"key": "value"}
+        ).model_dump()
+    )

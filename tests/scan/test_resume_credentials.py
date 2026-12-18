@@ -137,20 +137,18 @@ class Scan:
 
     def model(self, name: str, **model_args: Any) -> Model:
         """A model with credentials; by default the ones the scan was run with."""
+        args: dict[str, Any] = {
+            "record_to": str(self.requests_file),
+            "auth_token": ARG,
+            "region": "eu",
+        } | model_args
         return get_model(
             f"records_requests/{name}",
             config=GenerateConfig(
                 extra_headers={"Authorization": HEADER, "X-Trace": "kept"}
             ),
             memoize=False,
-            **(
-                {
-                    "record_to": str(self.requests_file),
-                    "auth_token": ARG,
-                    "region": "eu",
-                }
-                | model_args
-            ),
+            **args,
         )
 
     def resume(self, **credentials: Any) -> Status:
@@ -519,24 +517,32 @@ def test_resume_role_without_credentials_is_refused_without_its_value(
     assert interrupted.requests() == []
 
 
+@pytest.mark.parametrize(
+    "before",
+    [
+        pytest.param(("-M", f"auth_token={ARG}"), id="model-arg"),
+        pytest.param(
+            ("--extra-headers", f"{{Authorization: {HEADER}}}"), id="extra-headers"
+        ),
+    ],
+)
 def test_resume_command_refuses_credential_options_before_resume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: tuple[str, str]
 ) -> None:
     interrupted = Scan(tmp_path, monkeypatch)
-    result = resume_command(interrupted, before=("-M", f"auth_token={ARG}"))
+    result = resume_command(interrupted, before=before)
     assert result.exit_code == 2
     assert "after `resume`" in result.output
+    assert before[1] not in result.output
 
 
 def test_scan_command_rejects_unknown_option_without_its_value(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # `scout scan` has no --extra-headers: given before `resume`, it must not
-    # be taken as the scan file, whose error would show the value
+    # `scout scan` has no --api-key: given before `resume`, it must not be
+    # taken as the scan file, whose error would show the value
     interrupted = Scan(tmp_path, monkeypatch)
-    result = resume_command(
-        interrupted, before=(f"--extra-headers={{Authorization: {HEADER}}}",)
-    )
+    result = resume_command(interrupted, before=(f"--api-key={HEADER}",))
     assert result.exit_code == 2
-    assert "No such option" in result.output and "--extra-headers" in result.output
+    assert "No such option" in result.output and "--api-key" in result.output
     assert HEADER not in result.output and HEADER not in str(result.exception)

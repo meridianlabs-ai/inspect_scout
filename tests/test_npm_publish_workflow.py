@@ -78,7 +78,10 @@ def test_npm_upgrade_is_pinned_without_install_scripts() -> None:
 
 def test_only_the_publish_job_holds_the_id_token() -> None:
     assert workflow()["permissions"] == {}
-    assert job("npm-approval-ping")["permissions"] == {}
+    ping = job("npm-approval-ping")
+    assert ping["permissions"] == {}
+    # pinged only once the package is built and the publish job will wait
+    assert ping["needs"] == ["release-please", "npm-build"]
 
     build = job("npm-build")
     assert build["permissions"] == {"contents": "read"}

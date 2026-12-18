@@ -35,8 +35,9 @@ jobs:
 
   # Both builds check out this run's commit, so the release tag must point at
   # it. It does when this run was started by the merge of the release PR. A
-  # release created by a later run fails here, and a maintainer publishes it
-  # by hand.
+  # release created by another run fails here, and a maintainer publishes it
+  # by hand. The PyPI jobs and the docs run only for a tag on main; a release
+  # from a maintenance branch goes to PyPI by hand.
   check-tag:
     name: Check release tag
     needs: release-please
@@ -45,6 +46,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      on-main: ${{ steps.tag.outputs.on-main }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,6 +56,7 @@ jobs:
           persist-credentials: false
 
       - name: Check release tag
+        id: tag
         env:
           TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
@@ -63,6 +67,11 @@ jobs:
             fail "Tag $TAG is not in the checkout"
           [ "$TAGGED" = "$GITHUB_SHA" ] ||
             fail "Tag $TAG points at $TAGGED, not this run's commit $GITHUB_SHA; publish it by hand"
+          if git merge-base --is-ancestor HEAD origin/main; then
+            echo "on-main=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Tag $TAG is not on main; not publishing it to PyPI. Publish it by hand."
+          fi
 
   # The build runs in the shared workflow, in a job with no publishing
   # credential. It uses the hashed scripts/build-dist/requirements.txt, which
@@ -72,7 +81,7 @@ jobs:
   #     --only-binary :all: --upgrade requirements.in -o requirements.txt
   build:
     needs: [release-please, check-tag]
-    if: ${{ needs.release-please.outputs.release_created }}
+    if: ${{ needs.release-please.outputs.release_created && needs.check-tag.outputs.on-main == 'true' }}
     permissions:
       contents: read
     uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
@@ -181,9 +190,10 @@ jobs:
 
   # Post the "awaiting approval" Slack ping, un-gated, in this run, so it
   # deep-links to the run whose npm-publish job is paused on the npm
-  # environment.
+  # environment. After the npm-build job, so it is sent only for a package
+  # that the npm-publish job will wait to upload.
   npm-approval-ping:
-    needs: release-please
+    needs: [release-please, npm-build]
     if: ${{ needs.release-please.outputs.release_created }}
     runs-on: ubuntu-latest
     permissions: {}

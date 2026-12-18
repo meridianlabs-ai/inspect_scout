@@ -86,19 +86,35 @@ def test_only_the_publish_job_holds_the_publish_token() -> None:
     assert jobs["publish"]["needs"] == ["release-please", "build", "verify"]
 
 
+def _triggers(workflow: dict[Any, Any]) -> Any:
+    # PyYAML reads a bare `on` key as True and a quoted "on" as a string.
+    return workflow[True] if True in workflow else workflow["on"]
+
+
+@pytest.mark.parametrize(
+    "text,on_release",
+    [
+        ("on: push", False),
+        ('"on": push', False),
+        ("on: [push, release]", True),
+        ('"on":\n  release:\n    types: [published]', True),
+    ],
+)
+def test_triggers_reads_either_spelling_of_on(text: str, on_release: bool) -> None:
+    assert ("release" in _triggers(yaml.safe_load(text))) is on_release
+
+
 def test_no_workflow_publishes_on_the_release_event() -> None:
     # Publishing runs only in the release run, from the outputs of a release
     # that passed the reusable workflow's checks, never for any release that
     # is published.
     for path in [*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")]:
-        # PyYAML reads the `on` key as True.
-        triggers = _load(path)[True]
-        assert "release" not in triggers, path.name
+        assert "release" not in _triggers(_load(path)), path.name
 
 
 def test_every_publish_job_needs_a_checked_release() -> None:
     workflow = _load(WORKFLOW)
-    assert set(workflow[True]) == {"push", "workflow_dispatch"}
+    assert set(_triggers(workflow)) == {"push", "workflow_dispatch"}
     jobs = workflow["jobs"]
     assert jobs["release-please"]["uses"].startswith(
         "meridianlabs-ai/actions/.github/workflows/release-please-python.yml@"
@@ -106,9 +122,21 @@ def test_every_publish_job_needs_a_checked_release() -> None:
     for name, job in jobs.items():
         if name == "release-please":
             continue
-        assert job["if"] == RELEASE_CREATED, name
         needs = job["needs"]
         assert "release-please" in ([needs] if isinstance(needs, str) else needs)
+        if name == "build":
+            # The PyPI path, and the docs after it, need a tag on main too.
+            assert job["if"] == (
+                "${{ needs.release-please.outputs.release_created"
+                " && needs.check-tag.outputs.on-main == 'true' }}"
+            )
+            assert needs == ["release-please", "check-tag"]
+        else:
+            assert job["if"] == RELEASE_CREATED, name
+    # Every other PyPI job and the docs need the build, so they skip with it.
+    assert jobs["verify"]["needs"] == ["release-please", "build"]
+    assert "build" in jobs["publish"]["needs"]
+    assert "publish" in jobs["docs"]["needs"]
 
 
 def test_docs_job_runs_only_the_shared_docs_workflow() -> None:
@@ -245,7 +273,10 @@ def _git(repo: Path, *args: str) -> None:
 
 @pytest.fixture
 def tagged_repo(tmp_path: Path) -> Path:
-    """A repo with tags 1.2.3 and v1.2.3 on its first commit, 1.2.4 on its second."""
+    """A repo with 1.2.3 and v1.2.3, then annotated 1.2.4 on origin/main.
+
+    1.3.1 is on a maintenance branch cut from 1.2.3, off main.
+    """
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
@@ -254,6 +285,10 @@ def tagged_repo(tmp_path: Path) -> Path:
     _git(repo, "tag", "v1.2.3")
     _git(repo, "commit", "-q", "--allow-empty", "-m", "b")
     _git(repo, "tag", "-a", "-m", "b", "1.2.4")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "hotfix/1.2.x", "1.2.3")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "c")
+    _git(repo, "tag", "1.3.1")
     return repo
 
 
@@ -267,28 +302,42 @@ def _rev(repo: Path, ref: str) -> str:
 
 
 @pytest.mark.parametrize(
-    "tag,run_commit,error",
+    "tag,run_commit,error,on_main",
     [
-        ("1.2.3", "1.2.3", None),
+        ("1.2.3", "1.2.3", None, True),
         # an annotated tag resolves to its commit
-        ("1.2.4", "1.2.4", None),
-        # a release created by a later run than the one its tag points at
-        ("1.2.3", "1.2.4", "not this run's commit"),
-        ("v1.2.3", "1.2.3", "is not a release version"),
-        ("1.2.3-rc.1", "1.2.3", "is not a release version"),
-        ("", "1.2.3", "is not a release version"),
-        ("1.2.5", "1.2.4", "is not in the checkout"),
+        ("1.2.4", "1.2.4", None, True),
+        # a maintenance release: npm only, PyPI by hand
+        ("1.3.1", "1.3.1", None, False),
+        # a release created by another run than the one its tag points at
+        ("1.2.3", "1.2.4", "not this run's commit", False),
+        ("1.2.4", "1.2.3", "not this run's commit", False),
+        ("v1.2.3", "1.2.3", "is not a release version", False),
+        ("1.2.3-rc.1", "1.2.3", "is not a release version", False),
+        ("", "1.2.3", "is not a release version", False),
+        ("1.2.9", "1.2.4", "is not in the checkout", False),
     ],
 )
 def test_check_tag_requires_a_release_tag_on_the_run_commit(
-    tagged_repo: Path, tag: str, run_commit: str, error: str | None
+    tagged_repo: Path, tag: str, run_commit: str, error: str | None, on_main: bool
 ) -> None:
+    _git(tagged_repo, "checkout", "-q", "--detach", run_commit)
+    output = tagged_repo.parent / "github_output"
+    output.touch()
     step = _step("check-tag", "Check release tag")
     assert step["env"] == {"TAG": TAG}
+    assert _jobs()["check-tag"]["outputs"] == {
+        "on-main": "${{ steps.tag.outputs.on-main }}"
+    }
     result = subprocess.run(
         ["bash", "-e", "-c", step["run"]],
         cwd=tagged_repo,
-        env={**os.environ, "TAG": tag, "GITHUB_SHA": _rev(tagged_repo, run_commit)},
+        env={
+            **os.environ,
+            "TAG": tag,
+            "GITHUB_SHA": _rev(tagged_repo, run_commit),
+            "GITHUB_OUTPUT": str(output),
+        },
         capture_output=True,
         check=False,
         text=True,
@@ -296,6 +345,9 @@ def test_check_tag_requires_a_release_tag_on_the_run_commit(
     assert (result.returncode == 0) == (error is None), result.stdout + result.stderr
     if error:
         assert error in result.stdout
+    assert output.read_text() == ("on-main=true\n" if on_main else "")
+    if error is None and not on_main:
+        assert "not publishing it to PyPI" in result.stdout
 
 
 # ---------------------------------------------------------------------------

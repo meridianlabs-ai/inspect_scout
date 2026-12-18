@@ -10,11 +10,15 @@ from pathlib import Path
 from typing import Any, Literal
 
 import anyio
+import duckdb
+import httpx
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from inspect_ai._util._async import tg_collect
 from inspect_ai.log import read_eval_log_sample_summaries_async
 from inspect_ai.model import ChatMessageUser
 from inspect_scout import Result, Scanner, scan, scanner
@@ -22,6 +26,7 @@ from inspect_scout._recorder.recorder import ScanResultsArrow
 from inspect_scout._scanresults import scan_results_arrow_async
 from inspect_scout._scanspec import ScanTranscripts
 from inspect_scout._transcript.database.factory import transcripts_db
+from inspect_scout._transcript.eval_log import EvalLogTranscriptsView
 from inspect_scout._transcript.factory import transcripts_from
 from inspect_scout._transcript.types import Transcript
 from inspect_scout._view import _api_v2_scans, _input_reference
@@ -359,3 +364,61 @@ def test_row_lookup_runs_off_the_server_loop(
 
     # The parquet read blocks, and the endpoint awaits (design/fastapi-async.md).
     assert threads["lookup"] != threads["loop"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("database", [False, True])
+async def test_another_request_can_finish_during_lookup(
+    tmp_path: Path, database: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hold a cold database read until a second request returns on the same loop."""
+    if database:
+        source = tmp_path / "db"
+        async with transcripts_db(str(source)) as db:
+            await db.insert(
+                [
+                    Transcript(
+                        transcript_id="sample", messages=[ChatMessageUser(content="hi")]
+                    )
+                ]
+            )
+    else:
+        source = Path(shutil.copy(LOGS, tmp_path))
+
+    row = await anyio.to_thread.run_sync(_scan, tmp_path / "scans", "reference", source)
+    EvalLogTranscriptsView.clear_cache()
+    started = threading.Event()
+    resume = threading.Event()
+    operation = duckdb.connect if database else pd.DataFrame.to_sql
+
+    def slow_lookup(*args: Any, **kwargs: Any) -> Any:
+        started.set()
+        if not resume.wait(timeout=10):
+            raise TimeoutError("second request could not make progress")
+        return operation(*args, **kwargs)
+
+    if database:
+        monkeypatch.setattr(duckdb, "connect", slow_lookup)
+    else:
+        monkeypatch.setattr(pd.DataFrame, "to_sql", slow_lookup)
+
+    app = v2_api_app(input_reference_resolver=resolve_standalone_input)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+
+        async def read_input() -> None:
+            response = await client.get(row.url())
+            body = response.json()
+            assert body["input"] is not None, body.get("input_error")
+            assert body["input"]["messages"]
+
+        async def read_uuid() -> None:
+            try:
+                assert await anyio.to_thread.run_sync(started.wait, 10)
+                response = await client.get(row.url(["uuid"]))
+                assert response.json() == {"uuid": row.uuid}
+            finally:
+                resume.set()
+
+        await tg_collect([read_input, read_uuid])

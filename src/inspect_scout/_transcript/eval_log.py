@@ -3,7 +3,7 @@ import io
 import json
 import sqlite3
 import tempfile
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Iterator
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from logging import getLogger
@@ -21,8 +21,11 @@ from typing import (
     cast,
 )
 
+import anyio
 import pandas as pd
+from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.file import FileInfo, filesystem
 from inspect_ai._util.zip_common import ZipEntry
 from inspect_ai.analysis._dataframe.columns import Column
 from inspect_ai.analysis._dataframe.evals.columns import (
@@ -67,7 +70,11 @@ from .._transcript.transcripts import Transcripts
 from .._util import constants as constants_mod
 from .._util.caching_async_zip import CachingAsyncZipReader
 from .._util.constants import TRANSCRIPT_SOURCE_EVAL_LOG
-from .caching import samples_df_with_caching, samples_df_with_caching_async
+from .caching import (
+    cached_log_samples,
+    samples_df_with_caching,
+    samples_df_with_caching_async,
+)
 from .database.database import TranscriptsView
 from .database.schema import reserved_columns
 from .handle import (
@@ -75,7 +82,7 @@ from .handle import (
     SpooledTranscriptHandle,
     TranscriptHandle,
 )
-from .json.load_filtered import load_filtered_transcript
+from .json.load_filtered import load_bounded_transcript, load_filtered_transcript
 from .json.stream_parse import StreamParseResult, stream_parse_to_spool
 from .local_files_cache import init_task_files_cache
 from .transcripts import TranscriptsReader
@@ -87,7 +94,7 @@ from .types import (
     TranscriptMessagesAndEvents,
     TranscriptTooLargeError,
 )
-from .util import LazyJSONDict
+from .util import LazyJSONDict, resolve_timelines_and_filter_events
 
 logger = getLogger(__name__)
 
@@ -286,6 +293,18 @@ def _snapshot_samples(df: pd.DataFrame, sample_ids: Collection[Any]) -> pd.DataF
     return df[df["sample_id"].isin(sample_ids)]
 
 
+class _LogFilesystem(AsyncFilesystem):
+    """AsyncFilesystem reads local ZIP ranges on workers, but stats inline."""
+
+    @override
+    async def info(self, filename: str) -> FileInfo:
+        if "://" not in filename or filename.startswith(("file://", "local://")):
+            return await anyio.to_thread.run_sync(
+                lambda: filesystem(filename).info(filename)
+            )
+        return await super().info(filename)
+
+
 class EvalLogTranscriptsView(TranscriptsView):
     """Read-only view of eval log transcripts backed by SQLite.
 
@@ -303,8 +322,6 @@ class EvalLogTranscriptsView(TranscriptsView):
         self,
         logs: Logs | pd.DataFrame,
     ):
-        self._files_cache = init_task_files_cache()
-
         # pandas required
         verify_df_prerequisites()
 
@@ -332,6 +349,7 @@ class EvalLogTranscriptsView(TranscriptsView):
         if self._conn is not None:
             return
 
+        self._files_cache = init_task_files_cache()
         if self._cache_key and self._cache_key in _sqlite_cache:
             # L2 cache hit - connect to existing named in-memory db
             self._conn = sqlite3.connect(
@@ -366,6 +384,10 @@ class EvalLogTranscriptsView(TranscriptsView):
 
             df.to_sql(TRANSCRIPTS, self._conn, index=False, if_exists="replace")
 
+        self._read_columns()
+
+    def _read_columns(self) -> None:
+        assert self._conn is not None
         self._columns = {
             str(row[0])
             for row in self._conn.execute(
@@ -375,6 +397,10 @@ class EvalLogTranscriptsView(TranscriptsView):
 
     @override
     async def select(self, query: Query | None = None) -> AsyncIterator[TranscriptInfo]:
+        for info in self._select(query):
+            yield info
+
+    def _select(self, query: Query | None) -> Iterator[TranscriptInfo]:
         assert self._conn is not None
         if self._is_empty:
             return
@@ -551,6 +577,54 @@ class EvalLogTranscriptsView(TranscriptsView):
         return result
 
     @override
+    async def read_one(
+        self, transcript_id: str, content: TranscriptContent, max_bytes: int | None
+    ) -> Transcript | None:
+        path = self._logs_input
+        if max_bytes is None or not isinstance(path, str) or not path.endswith(".eval"):
+            return await super().read_one(transcript_id, content, max_bytes)
+
+        fs = _LogFilesystem()
+        try:
+            info = await fs.info(path)
+            if info.type != "file":
+                return None
+            sample = await anyio.to_thread.run_sync(
+                self._find_sample, info, transcript_id
+            )
+            if sample is None:
+                return None
+            t, member = sample
+            # A URI can be overwritten between requests. Keep its ZIP offsets
+            # local to this lookup and fetch only the selected member.
+            reader = AsyncZipReader(fs, path)
+            entry = await reader.get_member_entry(member)
+            return await _read_eval_member(reader, entry, t, content, max_bytes)
+        finally:
+            await fs.close()
+
+    def _find_sample(
+        self, info: FileInfo, transcript_id: str
+    ) -> tuple[TranscriptInfo, str] | None:
+        df = cached_log_samples(lambda path: _read_samples([path]), info)
+        if df.empty:
+            return None
+        # sample_id includes the synthesized IDs used for older logs. Only
+        # normalize the selected row, without touching the shared SQLite cache.
+        selected = df.loc[df["sample_id"] == transcript_id].head(1)
+        if selected.empty:
+            return None
+        self._conn = sqlite3.connect(":memory:")
+        try:
+            selected.to_sql(TRANSCRIPTS, self._conn, index=False)
+            self._read_columns()
+            t = next(self._select(None))
+            return t, self._sample_filename(t)
+        finally:
+            self._conn.close()
+            self._conn = None
+
+    @override
     async def read(
         self,
         t: TranscriptInfo,
@@ -562,33 +636,12 @@ class EvalLogTranscriptsView(TranscriptsView):
         if self._is_empty:
             raise ValueError("cannot read from an empty transcript view")
 
-        # When timelines are requested, load all events so that
-        # stored timeline UUID references can be resolved (stored
-        # timelines may reference any event type, not just the
-        # filtered subset).
-        events_filter = "all" if content.timeline is not None else content.events
-
         recorder_type = recorder_type_for_location(t.source_uri)
         if recorder_type is EvalRecorder:
             zip_reader, entry = await self._get_zip_reader_and_entry(t)
-            if max_bytes is not None and entry.uncompressed_size > max_bytes:
-                raise TranscriptTooLargeError(
-                    t.transcript_id, entry.uncompressed_size, max_bytes
-                )
-            with trace_action(
-                logger,
-                "Scout Eval Log Read",
-                f"Reading from {t.source_uri} ({entry.filename})",
-            ):
-                async with await zip_reader.open_member(entry) as json_iterable:
-                    transcript = await load_filtered_transcript(
-                        json_iterable,
-                        t,
-                        content.messages,
-                        events_filter,
-                        metadata=content.metadata is not False,
-                    )
+            return await _read_eval_member(zip_reader, entry, t, content, max_bytes)
         else:
+            events_filter = "all" if content.timeline is not None else content.events
             # JSON format - read sample via inspect_ai and serialize
             with trace_action(
                 logger,
@@ -612,7 +665,7 @@ class EvalLogTranscriptsView(TranscriptsView):
                     metadata=content.metadata is not False,
                 )
 
-        return _resolve_timelines_and_filter_events(transcript, content)
+        return resolve_timelines_and_filter_events(transcript, content)
 
     @override
     async def open(
@@ -759,12 +812,15 @@ class EvalLogTranscriptsView(TranscriptsView):
         assert row is not None
         return row[0], row[1]
 
+    def _sample_filename(self, t: TranscriptInfo) -> str:
+        id_, epoch = self._get_sample_id_and_epoch(t)
+        return f"samples/{id_}_epoch_{epoch}.json"
+
     async def _get_zip_reader_and_entry(
         self, t: TranscriptInfo
     ) -> tuple[CachingAsyncZipReader, ZipEntry]:
         """Get ZIP reader and entry for transcript's sample file."""
-        id_, epoch = self._get_sample_id_and_epoch(t)
-        sample_file_name = f"samples/{id_}_epoch_{epoch}.json"
+        sample_file_name = self._sample_filename(t)
 
         if not self._fs:
             self._fs = AsyncFilesystem()
@@ -783,35 +839,43 @@ class EvalLogTranscriptsView(TranscriptsView):
         return zip_reader, entry
 
 
-def _resolve_timelines_and_filter_events(
-    transcript: Transcript, content: TranscriptContent
+async def _read_eval_member(
+    reader: AsyncZipReader,
+    entry: ZipEntry,
+    t: TranscriptInfo,
+    content: TranscriptContent,
+    max_bytes: int | None,
 ) -> Transcript:
-    """Post-process a loaded transcript for timeline requests."""
-    # Fallback: older eval logs don't store timelines, so build
-    # from events.
-    if content.timeline is not None and not transcript.timelines and transcript.events:
-        from inspect_ai.event import timeline_build
-
-        from .util import filter_timelines
-
-        raw_timeline = timeline_build(transcript.events)
-        timelines = filter_timelines([raw_timeline], content.timeline)
-        transcript = transcript.model_copy(update={"timelines": timelines})
-
-    # Filter events back down to what the scanner requested
-    # (we loaded "all" above only for timeline resolution).
-    if (
-        content.timeline is not None
-        and content.events is not None
-        and content.events != "all"
+    _check_sample_size(t, entry.uncompressed_size, max_bytes)
+    with trace_action(
+        logger, "Scout Eval Log Read", f"Reading from {t.source_uri} ({entry.filename})"
     ):
-        from .util import filter_list
+        async with await reader.open_member(entry) as chunks:
+            if max_bytes is None:
+                # Stored timelines can reference events outside the requested subset.
+                events = "all" if content.timeline is not None else content.events
+                transcript = await load_filtered_transcript(
+                    chunks,
+                    t,
+                    content.messages,
+                    events,
+                    metadata=content.metadata is not False,
+                )
+                return resolve_timelines_and_filter_events(transcript, content)
 
-        transcript = transcript.model_copy(
-            update={"events": filter_list(transcript.events, content.events)}
+            payload = io.BytesIO()
+            async for chunk in chunks:
+                _check_sample_size(t, payload.tell() + len(chunk), max_bytes)
+                payload.write(chunk)
+
+        return await anyio.to_thread.run_sync(
+            load_bounded_transcript, payload.getvalue(), t, content
         )
 
-    return transcript
+
+def _check_sample_size(t: TranscriptInfo, size: int, max_bytes: int | None) -> None:
+    if max_bytes is not None and size > max_bytes:
+        raise TranscriptTooLargeError(t.transcript_id, size, max_bytes)
 
 
 def transcripts_from_logs(logs: Logs) -> Transcripts:

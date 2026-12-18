@@ -7,7 +7,7 @@ from typing_extensions import Self
 
 from inspect_scout._transcript.transcripts import Transcripts
 
-from ..._query import Query
+from ..._query import Column, Query
 from ..._query.condition import Condition, ScalarValue
 from ..handle import MaterializedTranscriptHandle, TranscriptHandle
 from ..types import (
@@ -81,6 +81,20 @@ class TranscriptsView(abc.ABC):
             Number of matching transcripts.
         """
         ...
+
+    async def read_one(
+        self, transcript_id: str, content: TranscriptContent, max_bytes: int | None
+    ) -> Transcript | None:
+        """Open a fresh view for one lookup and close it before returning.
+
+        Bounded readers can keep the entire connection on a worker. General
+        sources such as log directories use the streaming view interface.
+        """
+        query = Query(where=[Column("transcript_id") == transcript_id])
+        async with self:
+            # Exhaust the index so it closes here, in the task that opened it.
+            infos = [info async for info in self.select(query)]
+            return await self.read(infos[0], content, max_bytes) if infos else None
 
     @abc.abstractmethod
     async def read(

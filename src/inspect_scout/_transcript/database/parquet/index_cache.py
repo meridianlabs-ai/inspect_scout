@@ -20,6 +20,7 @@ Cache invalidation:
 
 import hashlib
 import os
+import uuid
 from pathlib import Path
 
 import duckdb
@@ -141,7 +142,7 @@ def save_index_cache(
         return
 
     # Write to temp file first, then atomic rename
-    tmp_path = cache_path.with_suffix(".tmp")
+    tmp_path = cache_path.with_suffix(f".{uuid.uuid4().hex}.tmp")
 
     try:
         conn.execute(

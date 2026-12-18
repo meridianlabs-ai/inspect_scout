@@ -68,6 +68,8 @@ from .types import (
 
 logger = getLogger(__name__)
 
+MAX_INDEX_RETRIES = 3
+
 # Parquet key-value metadata of a manifest: JSON list of the index file names
 # it replaces (the files its writer listed before writing it).
 _REPLACES_KEY = "inspect_scout.replaces"
@@ -334,9 +336,25 @@ async def init_index_table(
     Raises:
         duckdb.Error: If index files are corrupted or unreadable.
     """
-    MAX_RETRIES = 3
     idx_files = await _discover_index_files(storage)
+    try:
+        return _load_index_table(conn, storage, table_name, idx_files)
+    except duckdb.IOException as e:
+        if _is_missing_index_file(e) and _retry_count < MAX_INDEX_RETRIES:
+            # File was deleted by concurrent operation - rediscover and retry
+            logger.warning(
+                f"Index file access failed (attempt {_retry_count + 1}), retrying"
+            )
+            return await init_index_table(conn, storage, table_name, _retry_count + 1)
+        raise
 
+
+def _load_index_table(
+    conn: duckdb.DuckDBPyConnection,
+    storage: IndexStorage,
+    table_name: str,
+    idx_files: list[str],
+) -> int:
     if not idx_files:
         # No index files - create empty table
         conn.execute(f"""
@@ -370,13 +388,7 @@ async def init_index_table(
                 f"CREATE TABLE {quote_identifier(table_name)} AS "
                 f"SELECT * FROM {quote_identifier(source_view)}"
             )
-    except duckdb.IOException as e:
-        if _is_missing_index_file(e) and _retry_count < MAX_RETRIES:
-            # File was deleted by concurrent operation - rediscover and retry
-            logger.warning(
-                f"Index file access failed (attempt {_retry_count + 1}), retrying"
-            )
-            return await init_index_table(conn, storage, table_name, _retry_count + 1)
+    except duckdb.IOException:
         raise
     except duckdb.Error as e:
         if not _is_unreadable_parquet(e):
@@ -474,9 +486,10 @@ async def _discover_index_files(storage: IndexStorage) -> list[str]:
             # Index directory doesn't exist yet
             return []
 
-    if not all_idx_files:
-        return []
+    return _ordered_index_files(all_idx_files)
 
+
+def _ordered_index_files(all_idx_files: list[str]) -> list[str]:
     # Separate manifests from incremental files
     manifest_files = [
         f for f in all_idx_files if Path(f).name.startswith(MANIFEST_PREFIX)

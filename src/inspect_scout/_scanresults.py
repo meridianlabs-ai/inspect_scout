@@ -1,9 +1,11 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from functools import partial
 from logging import getLogger
 from typing import Any, Literal
 
+import anyio
 import pandas as pd
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.json import to_json_str_safe
@@ -151,21 +153,22 @@ async def resolve_input_reference_async(
     except (TypeError, ValueError, RecursionError) as ex:
         raise _InvalidInputContent(f"invalid input_content: {ex}") from ex
     query = Query(where=[Column("transcript_id") == transcript_id])
-    async with transcripts_view(
-        str(source_uri), index_query=query, source_type=source_type
-    ) as view:
-        # Read the index to its end: an index left open is closed later by
-        # the garbage collector, in some other task.
-        infos = [info async for info in view.select(query)]
-        if not infos:
-            raise _InputReferenceNotFound(
-                f"transcript {transcript_id} not found in {source_uri} "
-                "(the source may have been replaced)"
-            )
-        # A read can return more than `content` asks for (an eval log's
-        # stored timelines); the scan filtered that out.
-        transcript = await view.read(infos[0], content, max_bytes=max_bytes)
-        return filter_transcript(transcript, content)
+    view = await anyio.to_thread.run_sync(
+        partial(
+            transcripts_view,
+            str(source_uri),
+            index_query=query,
+            source_type=source_type,
+        )
+    )
+    transcript = await view.read_one(transcript_id, content, max_bytes)
+    if transcript is None:
+        raise _InputReferenceNotFound(
+            f"transcript {transcript_id} not found in {source_uri} "
+            "(the source may have been replaced)"
+        )
+    # A read can return more than the scanner requested, such as stored timelines.
+    return await anyio.to_thread.run_sync(filter_transcript, transcript, content)
 
 
 def scan_status(scan_location: str) -> Status:

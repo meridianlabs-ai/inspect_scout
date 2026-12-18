@@ -471,13 +471,14 @@ def test_resolve_round_trips_what_the_scanner_saw(tmp_path: Path) -> None:
         )
         .fetchall()
     )
-    resolved = resolve_input_reference(dict(zip(columns, values, strict=True)))
-
+    row = dict(zip(columns, values, strict=True))
     (saw,) = seen
     assert saw.messages and saw.events
-    assert resolved.messages == saw.messages
-    assert resolved.events == saw.events
-    assert resolved.timelines == saw.timelines
+    for limit in (None, 8 * 1024 * 1024):
+        resolved = resolve_input_reference(row, max_bytes=limit)
+        assert resolved.messages == saw.messages
+        assert resolved.events == saw.events
+        assert resolved.timelines == saw.timelines
 
 
 @scanner(name="message_count", messages="all")
@@ -839,7 +840,10 @@ def test_resolve_reference_size_limit() -> None:
 
 
 @pytest.mark.asyncio
-async def test_capped_reference_uses_transcript_database(tmp_path: Path) -> None:
+@pytest.mark.parametrize("file_uri", [False, True])
+async def test_capped_reference_uses_transcript_database(
+    tmp_path: Path, file_uri: bool
+) -> None:
     from inspect_ai.model import ChatMessageUser
     from inspect_scout._transcript.database.factory import transcripts_db
     from inspect_scout._transcript.types import TranscriptTooLargeError
@@ -853,6 +857,8 @@ async def test_capped_reference_uses_transcript_database(tmp_path: Path) -> None
                 for tid in ("first", "second")
             ]
         )
+    if file_uri:
+        location = Path(location).as_uri()
     row = {
         "input_storage": "reference",
         "transcript_source_uri": "stale.eval",

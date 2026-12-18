@@ -4,11 +4,13 @@ import json
 import os
 import tempfile
 import uuid
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from logging import getLogger
 from pathlib import Path
-from typing import Any, AsyncIterable, AsyncIterator, Iterable, cast
+from typing import Any, AsyncIterable, AsyncIterator, Iterable, NamedTuple, cast
 
+import anyio
 import duckdb
 import pandas as pd
 import pyarrow as pa
@@ -26,11 +28,14 @@ from upath import UPath
 from inspect_scout._display._display import display
 from inspect_scout._scanspec import ScanTranscripts
 from inspect_scout._transcript.database.factory import transcripts_from_db_snapshot
-from inspect_scout._transcript.util import LazyJSONDict
+from inspect_scout._transcript.util import (
+    LazyJSONDict,
+    resolve_timelines_and_filter_events,
+)
 from inspect_scout._util._json import to_json_str_compact
 from inspect_scout._util.filesystem import ensure_filesystem_dependencies
 
-from ...._query import Query
+from ...._query import Column, Query
 from ...._query.condition import Condition, ScalarValue
 from ...._query.condition_sql import condition_as_sql
 from ...._query.sql import quote_identifier, validate_column
@@ -45,7 +50,7 @@ from ...._util.duckdb import (
     restrict_external_access,
     to_arrow_table,
 )
-from ...json.load_filtered import load_filtered_transcript
+from ...json.load_filtered import load_bounded_transcript, load_filtered_transcript
 from ...transcripts import (
     Transcripts,
     TranscriptsReader,
@@ -62,7 +67,11 @@ from ..database import TranscriptsDB
 from ..reader import TranscriptsViewReader
 from ..schema import CONTENT_COLUMNS, TRANSCRIPT_SCHEMA_FIELDS, reserved_columns
 from .index import (
+    MAX_INDEX_RETRIES,
     _discover_index_files,
+    _is_missing_index_file,
+    _load_index_table,
+    _ordered_index_files,
     append_index,
     compact_index,
     create_index,
@@ -76,6 +85,25 @@ logger = getLogger(__name__)
 
 PARQUET_TRANSCRIPTS_GLOB = "*.parquet"
 CHUNK_SIZE = 64 * 1024  # 64KB chunks for streaming
+
+
+class _ParquetFiles(NamedTuple):
+    indexes: list[str]
+    data: list[str]
+
+
+def _local_files(storage: IndexStorage) -> _ParquetFiles:
+    """Discover the index and allowed data paths in one local walk."""
+    fs = filesystem(storage.location).fs
+    index_dir = fs._strip_protocol(storage.index_dir_path())
+    indexes: list[str] = []
+    paths: list[str] = []
+    for path in fs.find(storage.location):
+        if path.endswith(INDEX_EXTENSION) and path.rpartition("/")[0] == index_dir:
+            indexes.append(path)
+        elif path.endswith(".parquet"):
+            paths.append(path)
+    return _ParquetFiles(indexes=_ordered_index_files(indexes), data=paths)
 
 
 class _ParquetStreamContextManager:
@@ -262,6 +290,30 @@ class ParquetTranscriptsDB(TranscriptsDB):
         if self._conn is not None:
             return
 
+        self._connect_duckdb()
+        if self._is_s3() or self._is_hf():
+            self._fs = AsyncFilesystem()
+
+        # Initialize index storage for index operations
+        self._index_storage = IndexStorage.create(
+            location=self._location,
+            fs=self._fs,
+        )
+
+        # Discover and register Parquet files
+        await self._create_transcripts_table()
+
+        if self._read_only:
+            self._restrict_access(await self._discover_parquet_files())
+
+    def _restrict_access(self, paths: list[str]) -> None:
+        assert self._conn is not None
+        self._allowed_parquet_paths = set(paths)
+        restrict_external_access(
+            self._conn, allowed_paths=sorted(self._allowed_parquet_paths)
+        )
+
+    def _connect_duckdb(self) -> None:
         with trace_action(
             logger,
             "Scout DuckDB Init",
@@ -280,9 +332,6 @@ class ParquetTranscriptsDB(TranscriptsDB):
             # Initialize filesystem and cache
             assert self._location is not None
             if self._is_s3() or self._is_hf():
-                # will use to enumerate files
-                self._fs = AsyncFilesystem()
-
                 # Install httpfs extension for S3 support
                 self._conn.execute("INSTALL httpfs")
                 self._conn.execute("LOAD httpfs")
@@ -297,22 +346,6 @@ class ParquetTranscriptsDB(TranscriptsDB):
                     self._init_s3_auth()
                 if self._is_hf():
                     self._init_hf_auth()
-
-        # Initialize index storage for index operations
-        self._index_storage = IndexStorage.create(
-            location=self._location,
-            fs=self._fs,
-        )
-
-        # Discover and register Parquet files
-        await self._create_transcripts_table()
-
-        if self._read_only:
-            self._allowed_parquet_paths = set(await self._discover_parquet_files())
-            restrict_external_access(
-                self._conn,
-                allowed_paths=sorted(self._allowed_parquet_paths),
-            )
 
     @override
     async def disconnect(self) -> None:
@@ -423,6 +456,10 @@ class ParquetTranscriptsDB(TranscriptsDB):
         Yields:
             TranscriptInfo instances (metadata only, no content).
         """
+        for info in self._select(query):
+            yield info
+
+    def _select(self, query: Query | None) -> Iterator[TranscriptInfo]:
         assert self._conn is not None
         query = query or Query()
 
@@ -635,6 +672,75 @@ class ParquetTranscriptsDB(TranscriptsDB):
         return result[0] if result else 0
 
     @override
+    async def read_one(
+        self, transcript_id: str, content: TranscriptContent, max_bytes: int | None
+    ) -> Transcript | None:
+        if max_bytes is None or not self._read_only:
+            return await super().read_one(transcript_id, content, max_bytes)
+
+        storage = IndexStorage.create(self._location)
+        query = Query(where=[Column("transcript_id") == transcript_id])
+        attempts = 0
+        while True:
+            if storage.is_remote():
+                files = _ParquetFiles(
+                    indexes=await _discover_index_files(storage),
+                    data=await self._discover_parquet_files(),
+                )
+            else:
+                files = await anyio.to_thread.run_sync(_local_files, storage)
+            try:
+                return await anyio.to_thread.run_sync(
+                    self._lookup, storage, files, query, content, max_bytes
+                )
+            except duckdb.IOException as ex:
+                # Compaction can retire an index between discovery and loading.
+                if (
+                    not files.indexes
+                    or not _is_missing_index_file(ex)
+                    or attempts >= MAX_INDEX_RETRIES
+                ):
+                    raise
+                attempts += 1
+
+    def _lookup(
+        self,
+        storage: IndexStorage,
+        files: _ParquetFiles,
+        query: Query,
+        content: TranscriptContent,
+        max_bytes: int,
+    ) -> Transcript | None:
+        """Open, query and close DuckDB on one worker, even on failure."""
+        try:
+            self._connect_duckdb()
+            assert self._conn is not None
+            if files.indexes:
+                count = _load_index_table(
+                    self._conn, storage, "transcript_index", files.indexes
+                )
+                if not count:
+                    return None
+                self._create_indexed_tables(count)
+                self._warn_unindexed_files(files.data)
+            else:
+                self._create_parquet_tables(files.data, warn_missing_index=True)
+            self._read_table_columns()
+            self._restrict_access(files.data)
+            t = next(self._select(query), None)
+            if t is None:
+                return None
+            data = self._read_content(t, content, max_bytes)
+        finally:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+        if data is None:
+            return self._no_content(t)
+        return load_bounded_transcript(b"".join(self._content_bytes(data)), t, content)
+
+    @override
     async def read(
         self,
         t: TranscriptInfo,
@@ -651,186 +757,17 @@ class ParquetTranscriptsDB(TranscriptsDB):
         Returns:
             Full Transcript with filtered content.
         """
-        assert self._conn is not None
-
-        def transcript_no_content() -> Transcript:
-            return Transcript.model_construct(
-                transcript_id=t.transcript_id,
-                source_type=t.source_type,
-                source_id=t.source_id,
-                source_uri=t.source_uri,
-                date=t.date,
-                task_set=t.task_set,
-                task_id=t.task_id,
-                task_repeat=t.task_repeat,
-                agent=t.agent,
-                agent_args=t.agent_args,
-                model=t.model,
-                model_options=t.model_options,
-                score=t.score,
-                score_explanation=t.score_explanation,
-                success=t.success,
-                message_count=t.message_count,
-                total_time=t.total_time,
-                total_tokens=t.total_tokens,
-                error=t.error,
-                limit=t.limit,
-                trust_content=t.trust_content,
-                messages_from=t.messages_from,
-                metadata=t.metadata,
-            )
-
         with trace_action(
             logger, "Scout Parquet Read", f"Reading from {t.transcript_id}"
         ):
-            # Determine which columns we need to read
-            need_messages = content.messages is not None
-            need_timelines = content.timeline is not None
-            # Stored timelines reference events by UUID, so resolving them
-            # needs the events even when none were requested.
-            need_events = content.events is not None or need_timelines
+            data = self._read_content(t, content, max_bytes)
+            if data is None:
+                return self._no_content(t)
 
-            if not need_messages and not need_events and max_bytes is None:
-                # No content needed - use model_construct to preserve LazyJSONDict
-                return transcript_no_content()
-
-            # Build column list for SELECT
-            columns = []
-            if need_messages:
-                columns.append("messages")
-            if need_events:
-                columns.append("events")
-            if need_timelines:
-                columns.append("timelines")
-            # events_data piggybacks on events — needed for pool resolution
-            if need_events:
-                columns.append("events_data")
-
-            # First, get the filename from the index table (fast indexed lookup)
-            filename_result = fetch_one(
-                self._conn,
-                "SELECT filename FROM transcript_index WHERE transcript_id = ?",
-                [t.transcript_id],
-            )
-
-            if not filename_result:
-                # Transcript not found in metadata table - use model_construct to preserve LazyJSONDict
-                return transcript_no_content()
-
-            # Now read content from just that specific file (targeted I/O)
-            # This avoids scanning all files - only reads from the one file containing this transcript
-            # The index stores relative filenames, so we need to construct the full path
-            relative_filename = filename_result[0]
-            full_path = self._full_parquet_path(relative_filename)
-
-            # Check size limit before loading content
-            if max_bytes is not None:
-                content_size = self._get_content_size(full_path, t.transcript_id)
-                if content_size > max_bytes:
-                    raise TranscriptTooLargeError(
-                        t.transcript_id, content_size, max_bytes
-                    )
-
-            if not columns:
-                return transcript_no_content()
-
-            # Try optimistic read first (fast path for files with all columns)
-            try:
-                sql = (
-                    "SELECT "
-                    + ", ".join(quote_identifier(column) for column in columns)
-                    + " FROM read_parquet(?, union_by_name=true) "
-                    "WHERE transcript_id = ?"
-                )
-                result = fetch_one(
-                    self._conn, sql, [escape_duckdb_glob(full_path), t.transcript_id]
-                )
-                columns_read = columns  # All requested columns were available
-            except duckdb.BinderException:
-                # Column doesn't exist - check which ones are available (cached)
-                available = self._get_available_content_columns(full_path)
-                columns_read = [c for c in columns if c in available]
-
-                if not columns_read:
-                    # No content columns available - return empty content
-                    return transcript_no_content()
-
-                # Retry with only available columns
-                sql = (
-                    "SELECT "
-                    + ", ".join(quote_identifier(column) for column in columns_read)
-                    + " FROM read_parquet(?, union_by_name=true) "
-                    "WHERE transcript_id = ?"
-                )
-                result = fetch_one(
-                    self._conn, sql, [escape_duckdb_glob(full_path), t.transcript_id]
-                )
-
-            if not result:
-                # Transcript not found - use model_construct to preserve LazyJSONDict
-                return transcript_no_content()
-
-            # Extract column values based on which columns were actually read
-            messages_json: str | None = None
-            events_json: str | None = None
-            timelines_json: str | None = None
-            events_data_json: str | None = None
-
-            col_idx = 0
-            if "messages" in columns_read:
-                messages_json = result[col_idx]
-                col_idx += 1
-            if "events" in columns_read:
-                events_json = result[col_idx]
-                col_idx += 1
-            if "timelines" in columns_read:
-                timelines_json = result[col_idx]
-                col_idx += 1
-            if "events_data" in columns_read:
-                events_data_json = result[col_idx]
-                col_idx += 1
-
-            # Stream combined JSON construction
             async def stream_content_bytes() -> AsyncIterator[bytes]:
-                """Stream construction of combined JSON object."""
-                chunk_size = 64 * 1024
+                for chunk in self._content_bytes(data):
+                    yield chunk
 
-                yield b'{"messages": '
-                if messages_json:
-                    messages_bytes = messages_json.encode("utf-8")
-                    for i in range(0, len(messages_bytes), chunk_size):
-                        yield messages_bytes[i : i + chunk_size]
-                else:
-                    yield b"[]"
-
-                yield b', "events": '
-                if events_json:
-                    events_bytes = events_json.encode("utf-8")
-                    for i in range(0, len(events_bytes), chunk_size):
-                        yield events_bytes[i : i + chunk_size]
-                else:
-                    yield b"[]"
-
-                # Streamed rather than expanded afterwards: pools must resolve
-                # before stored timelines bind to the events.
-                if events_data_json:
-                    yield b', "events_data": '
-                    events_data_bytes = events_data_json.encode("utf-8")
-                    for i in range(0, len(events_data_bytes), chunk_size):
-                        yield events_data_bytes[i : i + chunk_size]
-
-                if timelines_json:
-                    yield b', "timelines": '
-                    timelines_bytes = timelines_json.encode("utf-8")
-                    for i in range(0, len(timelines_bytes), chunk_size):
-                        yield timelines_bytes[i : i + chunk_size]
-
-                yield b"}"
-
-            # When timelines are requested, load all events so that
-            # stored timeline UUID references can be resolved (stored
-            # timelines may reference any event type, not just the
-            # filtered subset).
             events_filter = "all" if content.timeline is not None else content.events
             transcript = await load_filtered_transcript(
                 stream_content_bytes(),
@@ -839,35 +776,119 @@ class ParquetTranscriptsDB(TranscriptsDB):
                 events_filter,
                 metadata=content.metadata is not False,
             )
+            return resolve_timelines_and_filter_events(transcript, content)
 
-            # Fallback: if timelines were requested but not stored, build from events
-            if (
-                content.timeline is not None
-                and not transcript.timelines
-                and transcript.events
-            ):
-                from inspect_ai.event import timeline_build
+    @staticmethod
+    def _no_content(t: TranscriptInfo) -> Transcript:
+        return Transcript.model_construct(
+            transcript_id=t.transcript_id,
+            source_type=t.source_type,
+            source_id=t.source_id,
+            source_uri=t.source_uri,
+            date=t.date,
+            task_set=t.task_set,
+            task_id=t.task_id,
+            task_repeat=t.task_repeat,
+            agent=t.agent,
+            agent_args=t.agent_args,
+            model=t.model,
+            model_options=t.model_options,
+            score=t.score,
+            score_explanation=t.score_explanation,
+            success=t.success,
+            message_count=t.message_count,
+            total_time=t.total_time,
+            total_tokens=t.total_tokens,
+            error=t.error,
+            limit=t.limit,
+            trust_content=t.trust_content,
+            messages_from=t.messages_from,
+            metadata=t.metadata,
+        )
 
-                from ...util import filter_timelines
+    def _read_content(
+        self, t: TranscriptInfo, content: TranscriptContent, max_bytes: int | None
+    ) -> dict[str, str | None] | None:
+        assert self._conn is not None
+        # Determine which columns we need to read
+        need_messages = content.messages is not None
+        need_timelines = content.timeline is not None
+        # Stored timelines reference events by UUID, so resolving them
+        # needs the events even when none were requested.
+        need_events = content.events is not None or need_timelines
 
-                raw_timeline = timeline_build(transcript.events)
-                timelines = filter_timelines([raw_timeline], content.timeline)
-                transcript = transcript.model_copy(update={"timelines": timelines})
+        # Build column list for SELECT
+        columns = []
+        if need_messages:
+            columns.append("messages")
+        if need_events:
+            columns.append("events")
+        if need_timelines:
+            columns.append("timelines")
+        # events_data piggybacks on events — needed for pool resolution
+        if need_events:
+            columns.append("events_data")
 
-            # Filter events back down to what the scanner requested
-            # (we loaded "all" above only for timeline resolution).
-            if (
-                content.timeline is not None
-                and content.events is not None
-                and content.events != "all"
-            ):
-                from ...util import filter_list
+        if not columns and max_bytes is None:
+            return None
 
-                transcript = transcript.model_copy(
-                    update={"events": filter_list(transcript.events, content.events)}
-                )
+        # First, get the filename from the index table (fast indexed lookup)
+        filename_result = fetch_one(
+            self._conn,
+            "SELECT filename FROM transcript_index WHERE transcript_id = ?",
+            [t.transcript_id],
+        )
 
-            return transcript
+        if not filename_result:
+            # Transcript not found in metadata table
+            return None
+
+        # Now read content from just that specific file (targeted I/O)
+        # This avoids scanning all files - only reads from the one file containing this transcript
+        # The index stores relative filenames, so we need to construct the full path
+        relative_filename = filename_result[0]
+        full_path = self._full_parquet_path(relative_filename)
+
+        # Check size limit before loading content
+        if max_bytes is not None:
+            content_size = self._get_content_size(full_path, t.transcript_id)
+            if content_size > max_bytes:
+                raise TranscriptTooLargeError(t.transcript_id, content_size, max_bytes)
+
+        def fetch(columns: list[str]) -> dict[str, str | None] | None:
+            if not columns:
+                return None
+            assert self._conn is not None
+            projection = ", ".join(quote_identifier(column) for column in columns)
+            result = fetch_one(
+                self._conn,
+                f"SELECT {projection} FROM read_parquet(?, union_by_name=true) WHERE transcript_id = ?",
+                [escape_duckdb_glob(full_path), t.transcript_id],
+            )
+            return dict(zip(columns, result, strict=True)) if result else None
+
+        try:
+            return fetch(columns)
+        except duckdb.BinderException:
+            # Older files may lack some of the requested columns.
+            available = self._get_available_content_columns(full_path)
+            return fetch([c for c in columns if c in available])
+
+    @staticmethod
+    def _content_bytes(data: dict[str, str | None]) -> Iterator[bytes]:
+        # The pools must be resolved before stored timelines bind to events.
+        yield b"{"
+        for name in ("messages", "events", "events_data", "timelines"):
+            text = data.get(name)
+            if not text and name in ("events_data", "timelines"):
+                continue
+            if name != "messages":
+                yield b", "
+            yield f'"{name}": '.encode()
+            encoded = (text or "[]").encode()
+            for i in range(0, len(encoded), CHUNK_SIZE):
+                yield encoded[i : i + CHUNK_SIZE]
+        yield b"}"
 
     @override
     async def read_messages_events(
@@ -1513,8 +1534,12 @@ class ParquetTranscriptsDB(TranscriptsDB):
                 # Initialize from parquet files (warning is issued inside if files exist)
                 await self._init_from_parquet(warn_missing_index=should_check)
 
-            self._index_columns = relation_columns(self._conn, "transcript_index")
-            self._transcript_columns = relation_columns(self._conn, "transcripts")
+            self._read_table_columns()
+
+    def _read_table_columns(self) -> None:
+        assert self._conn is not None
+        self._index_columns = relation_columns(self._conn, "transcript_index")
+        self._transcript_columns = relation_columns(self._conn, "transcripts")
 
     async def _init_from_index(self, check_coverage: bool = False) -> None:
         """Initialize from index files (fast path).
@@ -1535,6 +1560,18 @@ class ParquetTranscriptsDB(TranscriptsDB):
         # Load index files into transcript_index table
         row_count = await init_index_table(self._conn, self._index_storage)
 
+        self._create_indexed_tables(row_count)
+        if row_count and check_coverage:
+            self._warn_unindexed_files(await self._discover_parquet_files())
+        if (
+            row_count
+            and self._query
+            and (self._query.where or self._query.shuffle or self._query.limit)
+        ):
+            self._apply_query_filter_to_tables()
+
+    def _create_indexed_tables(self, row_count: int) -> None:
+        assert self._conn is not None
         if row_count == 0:
             self._create_empty_structures()
             return
@@ -1560,17 +1597,6 @@ class ParquetTranscriptsDB(TranscriptsDB):
         self._conn.execute("""
             CREATE TABLE transcripts AS SELECT * FROM transcript_index
         """)
-
-        # Check for unindexed parquet files BEFORE applying query filter
-        # (must compare against full index, not filtered subset)
-        if check_coverage:
-            await self._check_index_coverage()
-
-        # Apply pre-filter query if provided (rare case)
-        if self._query and (
-            self._query.where or self._query.shuffle or self._query.limit
-        ):
-            self._apply_query_filter_to_tables()
 
     def _ensure_index_schema(self) -> None:
         """Add missing schema columns to transcript_index table."""
@@ -1606,6 +1632,12 @@ class ParquetTranscriptsDB(TranscriptsDB):
             # Standard path: discover parquet files
             file_paths = await self._discover_parquet_files()
 
+        self._create_parquet_tables(file_paths, warn_missing_index)
+
+    def _create_parquet_tables(
+        self, file_paths: list[str], warn_missing_index: bool
+    ) -> None:
+        assert self._conn is not None
         # Handle empty case - no warning needed for empty databases
         if not file_paths:
             self._create_empty_structures()
@@ -2231,7 +2263,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
         # The location picks the filesystem: a file name may contain "::".
         return str(filesystem(location).fs._strip_protocol(full_path))
 
-    async def _check_index_coverage(self) -> None:
+    def _warn_unindexed_files(self, actual_files: list[str]) -> None:
         """Warn if parquet files exist that aren't in the index.
 
         Compares filenames stored in the index against actual parquet files
@@ -2245,7 +2277,6 @@ class ParquetTranscriptsDB(TranscriptsDB):
         ).fetchall()
         indexed_filenames = {row[0] for row in result}
 
-        actual_files = await self._discover_parquet_files()
         # Match the paths returned by fsspec discovery, including "~/"
         # and "file:" locations. Resolve the directory once per listing.
         location = self._location

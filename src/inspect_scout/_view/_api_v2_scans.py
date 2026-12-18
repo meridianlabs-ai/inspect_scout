@@ -437,10 +437,12 @@ def create_scans_router(
             if "input_data" in values:
                 values["input_data"] = resolved.input_data if resolved else None
 
-        return Response(
-            content=encode_scan_row_json(values),
-            media_type="application/json",
-        )
+        def encode_response() -> Response:
+            return Response(
+                content=encode_scan_row_json(values), media_type="application/json"
+            )
+
+        return await anyio.to_thread.run_sync(encode_response)
 
     @router.delete(
         "/scans/{dir}/{scan}",

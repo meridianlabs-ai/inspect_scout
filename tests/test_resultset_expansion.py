@@ -954,3 +954,25 @@ def test_resultset_integers_beside_nulls_stay_exact(tmp_path: Path) -> None:
         values = dict(zip(df["transcript_id"], df["value"], strict=True))
         assert values[_SUCCEEDED] == 2**53 + 1
         assert pd.isna(values[_FAILED])
+
+
+@scanner(name="score_or_null", messages="all")
+def score_or_null_scanner() -> Scanner[Transcript]:
+    async def scan_transcript(transcript: Transcript) -> list[Result]:
+        value = 1 if transcript.transcript_id == _SUCCEEDED else None
+        return [Result(label="score", value=value)]
+
+    return scan_transcript
+
+
+def test_resultset_integers_beside_nulls_stay_numeric(tmp_path: Path) -> None:
+    """Small integers beside nulls are float64 in both readers, as on main."""
+    location = _scan_two(score_or_null_scanner(), tmp_path)
+
+    frames = [
+        scan_results_df(location).scanners["score_or_null"],
+        pd.concat(scan_results_batches(location, "score_or_null")),
+    ]
+    for df in frames:
+        assert df["value"].dtype == "float64"
+        assert df[["value"]].mean(numeric_only=True).to_dict() == {"value": 1.0}

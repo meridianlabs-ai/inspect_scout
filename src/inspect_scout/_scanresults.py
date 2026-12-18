@@ -12,7 +12,11 @@ from upath import UPath
 
 from ._query import Column
 from ._recorder.factory import scan_recorder_type_for_location
-from ._recorder.file import LazyScannerMapping, _cast_value_column
+from ._recorder.file import (
+    LazyScannerMapping,
+    _cast_value_column,
+    _has_inexact_int,
+)
 from ._recorder.recorder import (
     ScanResultsArrow,
     ScanResultsDB,
@@ -726,13 +730,13 @@ def _expand_resultset_rows(
         for result in expanded["value"]
     ]
     # Inference would turn integers mixed with nulls into float64, rounding
-    # those above 2**53, so keep them as objects with NaN for the nulls, as
-    # float64 would have.
+    # those above 2**53, so keep such columns as objects with NaN for the
+    # nulls, as float64 would have.
     numbers = [v for v in values if v is not None]
     exact_ints = (
         len(numbers) < len(values)
         and all(type(v) in (int, float) for v in numbers)
-        and int in map(type, numbers)
+        and _has_inexact_int(numbers)
     )
     result_fields["value"] = (
         pd.Series([float("nan") if v is None else v for v in values], dtype=object)

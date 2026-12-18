@@ -5,7 +5,7 @@ import os
 import secrets
 import stat
 import tempfile
-from collections.abc import AsyncIterator, Generator, Iterator, Mapping
+from collections.abc import AsyncIterator, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from logging import getLogger
 from pathlib import Path
@@ -1678,6 +1678,11 @@ def _load_scanner_df(
     return _cast_value_column(df)
 
 
+def _has_inexact_int(values: Iterable[Any]) -> bool:
+    """Whether any value is an integer that float64 cannot hold exactly."""
+    return any(type(v) is int and abs(v) > 2**53 for v in values)
+
+
 def _cast_value_column(df: pd.DataFrame) -> pd.DataFrame:
     """
     Cast the 'value' column to its appropriate type based on 'value_type'.
@@ -1722,7 +1727,7 @@ def _cast_value_column(df: pd.DataFrame) -> pd.DataFrame:
                 )
             elif vtype == "number":
                 # Leave integers beyond float precision exact (as objects).
-                if not any(type(v) is int and abs(v) > 2**53 for v in df["value"]):
+                if not _has_inexact_int(df["value"]):
                     df["value"] = pd.to_numeric(df["value"], errors="coerce")
             elif vtype in ("string", "null"):
                 # Already strings or nulls, keep as-is

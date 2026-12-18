@@ -8,7 +8,16 @@ from typing import Any
 import pandas as pd
 import pyarrow as pa
 import pytest
-from inspect_scout import Result, Scanner, scan, scanner
+from inspect_scout import (
+    Result,
+    Scanner,
+    ValidationCase,
+    ValidationSet,
+    columns,
+    scan,
+    scan_results_batches,
+    scanner,
+)
 from inspect_scout._scanresults import (
     _expand_resultset_rows,
     scan_results_db,
@@ -865,3 +874,82 @@ def test_resultset_expansion_keeps_null_beside_synthetic_label_row() -> None:
         {"label": "a", "value": None, "value_type": "null"},
         {"label": "b", "value": False, "value_type": "boolean"},
     ]
+
+
+# A transcript that succeeded and one that failed.
+_SUCCEEDED, _FAILED = "DJzR94sVYzE4LgeWoPXMYg", "Ste9j3khXDorLNCtuMqDow"
+
+
+def _scan_two(scanner_: Scanner[Transcript], tmp_path: Path, **kwargs: Any) -> str:
+    status = scan(
+        [scanner_],
+        transcripts=transcripts_from(LOGS_DIR).where(
+            columns.transcript_id.in_([_SUCCEEDED, _FAILED])
+        ),
+        scans=str(tmp_path),
+        max_processes=1,
+        display="none",
+        **kwargs,
+    )
+    return status.location
+
+
+@scanner(name="a_or_null", messages="all")
+def a_or_null_scanner() -> Scanner[Transcript]:
+    async def scan_transcript(transcript: Transcript) -> list[Result]:
+        value = True if transcript.transcript_id == _SUCCEEDED else None
+        return [Result(label="a", value=value)]
+
+    return scan_transcript
+
+
+def test_boolean_columns_stay_maskable_after_synthetic_label_row(
+    tmp_path: Path,
+) -> None:
+    """Boolean columns filter rows after an absent label adds a False row."""
+    location = _scan_two(
+        a_or_null_scanner(),
+        tmp_path,
+        validation=ValidationSet(
+            cases=[
+                ValidationCase(id=_SUCCEEDED, labels={"a": True}),
+                ValidationCase(id=_FAILED, labels={"b": False}),
+            ]
+        ),
+    )
+
+    frames = [
+        scan_results_df(location).scanners["a_or_null"],
+        pd.concat(scan_results_batches(location, "a_or_null", batch_size=2)),
+    ]
+    for df in frames:
+        rows = df.sort_values(["transcript_id", "label"])
+        assert rows[["transcript_id", "label", "value"]].to_dict("records") == [
+            {"transcript_id": _SUCCEEDED, "label": "a", "value": True},
+            {"transcript_id": _FAILED, "label": "a", "value": None},
+            {"transcript_id": _FAILED, "label": "b", "value": False},
+        ]
+        for col in ["transcript_success", "validation_result_a"]:
+            assert df[df[col]]["transcript_id"].tolist() == [_SUCCEEDED]
+
+
+@scanner(name="id_or_null", messages="all")
+def id_or_null_scanner() -> Scanner[Transcript]:
+    async def scan_transcript(transcript: Transcript) -> list[Result]:
+        value = 2**53 + 1 if transcript.transcript_id == _SUCCEEDED else None
+        return [Result(label="id", value=value)]
+
+    return scan_transcript
+
+
+def test_resultset_integers_beside_nulls_stay_exact(tmp_path: Path) -> None:
+    """An integer above 2**53 is not rounded when other findings are null."""
+    location = _scan_two(id_or_null_scanner(), tmp_path)
+
+    frames = [
+        scan_results_df(location).scanners["id_or_null"],
+        pd.concat(scan_results_batches(location, "id_or_null")),
+    ]
+    for df in frames:
+        values = dict(zip(df["transcript_id"], df["value"], strict=True))
+        assert values == {_SUCCEEDED: 2**53 + 1, _FAILED: None}

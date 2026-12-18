@@ -721,12 +721,16 @@ def _expand_resultset_rows(
             if col == "value" or col.startswith("value.")
         ]
     )
-    result_fields["value"] = pd.Series(
-        [
-            result.get("value") if isinstance(result, dict) else None
-            for result in expanded["value"]
-        ]
+    values = [
+        result.get("value") if isinstance(result, dict) else None
+        for result in expanded["value"]
+    ]
+    # Inference would turn integers mixed with nulls into float64, rounding
+    # those above 2**53, so keep them as objects.
+    exact_ints = None in values and any(
+        isinstance(v, int) and not isinstance(v, bool) for v in values
     )
+    result_fields["value"] = pd.Series(values, dtype=object if exact_ints else None)
 
     # Drop the old result-related columns from expanded dataframe
     columns_to_drop = [
@@ -893,8 +897,12 @@ def _concat_aligned(frames: list[pd.DataFrame]) -> pd.DataFrame:
             elif df_aligned[col].isna().all() and col in column_dtypes:
                 # All-NA pyarrow column → non-nullable numpy numeric fails on
                 # int(pd.NA); fall back to object so concat can handle it.
-                # Casting nulls to bool would make them False, so keep them.
-                if pd.api.types.is_bool_dtype(column_dtypes[col]):
+                # Casting nulls to NumPy bool would make them False, so keep
+                # them; nullable booleans keep nulls and stay maskable.
+                dtype = column_dtypes[col]
+                if pd.api.types.is_bool_dtype(dtype) and not isinstance(
+                    dtype, pd.api.extensions.ExtensionDtype
+                ):
                     continue
                 try:
                     df_aligned[col] = df_aligned[col].astype(column_dtypes[col])

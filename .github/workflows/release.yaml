@@ -67,11 +67,14 @@ jobs:
             fail "Tag $TAG is not in the checkout"
           [ "$TAGGED" = "$GITHUB_SHA" ] ||
             fail "Tag $TAG points at $TAGGED, not this run's commit $GITHUB_SHA; publish it by hand"
-          if git merge-base --is-ancestor HEAD origin/main; then
-            echo "on-main=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Tag $TAG is not on main; not publishing it to PyPI. Publish it by hand."
-          fi
+          # Exit 1 means not an ancestor; anything else is a git error.
+          ANCESTOR=0
+          git merge-base --is-ancestor HEAD origin/main || ANCESTOR=$?
+          case "$ANCESTOR" in
+            0) echo "on-main=true" >> "$GITHUB_OUTPUT" ;;
+            1) echo "::warning::Tag $TAG is not on main; not publishing it to PyPI. Publish it by hand." ;;
+            *) fail "Could not check whether tag $TAG is on main (git exit $ANCESTOR)" ;;
+          esac
 
   # The build runs in the shared workflow, in a job with no publishing
   # credential. It uses the hashed scripts/build-dist/requirements.txt, which

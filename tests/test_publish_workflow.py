@@ -350,6 +350,30 @@ def test_check_tag_requires_a_release_tag_on_the_run_commit(
         assert "not publishing it to PyPI" in result.stdout
 
 
+def test_check_tag_fails_when_it_cannot_check_main(tagged_repo: Path) -> None:
+    # A git error is not "off main": it must not skip PyPI quietly.
+    _git(tagged_repo, "checkout", "-q", "--detach", "1.2.3")
+    _git(tagged_repo, "update-ref", "-d", "refs/remotes/origin/main")
+    output = tagged_repo.parent / "github_output"
+    output.touch()
+    result = subprocess.run(
+        ["bash", "-e", "-c", _step("check-tag", "Check release tag")["run"]],
+        cwd=tagged_repo,
+        env={
+            **os.environ,
+            "TAG": "1.2.3",
+            "GITHUB_SHA": _rev(tagged_repo, "1.2.3"),
+            "GITHUB_OUTPUT": str(output),
+        },
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Could not check whether tag 1.2.3 is on main" in result.stdout
+    assert output.read_text() == ""
+
+
 # ---------------------------------------------------------------------------
 # Dist gate
 # ---------------------------------------------------------------------------

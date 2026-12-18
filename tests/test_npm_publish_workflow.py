@@ -118,7 +118,7 @@ def test_publish_job_runs_nothing_from_the_repository() -> None:
     for step in steps:
         assert "pnpm" not in step.get("run", "")
     publish = next(s for s in steps if s.get("name") == "Publish to NPM")
-    assert publish["run"].startswith('npm publish "$TARBALL" --ignore-scripts')
+    assert 'npm publish "$TARBALL" --ignore-scripts' in publish["run"]
 
 
 def test_publish_job_publishes_only_a_checked_release() -> None:
@@ -135,6 +135,11 @@ def test_publish_job_publishes_only_a_checked_release() -> None:
     }
     publish = next(s for s in steps if s.get("name") == "Publish to NPM")
     assert publish["if"] == "${{ steps.npm-version.outputs.published != 'true' }}"
+    assert publish["env"] == {
+        "TARBALL": "${{ steps.package.outputs.tarball }}",
+        "NAME": "${{ steps.package.outputs.name }}",
+        "VERSION": "${{ steps.package.outputs.version }}",
+    }
     assert "${{ inputs.prerelease && '--tag beta' || '' }}" in publish["run"]
 
 
@@ -311,14 +316,71 @@ def test_package_check_rejects_other_manifests_and_publish_settings(
     assert check.outputs == {}
 
 
-@pytest.mark.parametrize("prerelease,tag", [(False, []), (True, ["--tag", "beta"])])
-def test_publish_sets_the_registry_and_tags_only_prereleases(
-    prerelease: bool, tag: list[str]
+@pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
+@pytest.mark.parametrize("prerelease", [False, True])
+@pytest.mark.parametrize(
+    "name,version_matches,exit_code",
+    [
+        (PACKAGE_NAME, True, 0),
+        (PACKAGE_NAME, False, 0),
+        ("@meridianlabs/other", True, 0),
+        # npm fails the dry-run (e.g. the version exists) after printing JSON.
+        (PACKAGE_NAME, True, 1),
+    ],
+)
+def test_publish_checks_what_npm_reads_and_pins_the_registry(
+    tmp_path: pathlib.Path,
+    prerelease: bool,
+    name: str,
+    version_matches: bool,
+    exit_code: int,
 ) -> None:
+    expected_version = "0.6.3-beta.1" if prerelease else "0.6.2"
+    # A well-formed beta with the same number still differs from the checked one.
+    other_version = "0.6.4-beta.1" if prerelease else "0.6.1"
+    reported_version = expected_version if version_matches else other_version
+    stub = tmp_path / "npm"
+    stub.write_text(
+        '#!/bin/bash\nprintf "%q " "$@" >> calls; echo >> calls\n'
+        '[[ " $* " == *" --dry-run "* ]] || exit 0\n'
+        'jq -n --arg n "$REPORTED_NAME" --arg v "$REPORTED_VERSION" '
+        "'{($n): {name: $n, version: $v}}'\n"
+        'exit "$NPM_EXIT"\n'
+    )
+    stub.chmod(0o755)
     publish = next(s for s in job_steps("publish") if s.get("name") == "Publish to NPM")
     expression = "${{ inputs.prerelease && '--tag beta' || '' }}"
-    rendered = publish["run"].replace(expression, "--tag beta" if prerelease else "")
-    assert "\n" not in rendered.strip()
-    expected = "npm publish $TARBALL --ignore-scripts --access public"
-    expected += " --registry https://registry.npmjs.org/"
-    assert shlex.split(rendered) == expected.split() + tag
+    script = publish["run"].replace(expression, "--tag beta" if prerelease else "")
+    result = subprocess.run(
+        # The default Actions shell is `bash -e {0}`, without pipefail.
+        ["bash", "-e", "-c", script],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "TARBALL": "/npm-package/pkg.tgz",
+            "NAME": PACKAGE_NAME,
+            "VERSION": expected_version,
+            "REPORTED_NAME": name,
+            "REPORTED_VERSION": reported_version,
+            "NPM_EXIT": str(exit_code),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    mismatch = name != PACKAGE_NAME or not version_matches
+    published = exit_code == 0 and not mismatch
+    assert (result.returncode == 0) is published, result.stdout + result.stderr
+    if mismatch:
+        assert f"::error::npm reads '{name}@{reported_version}'" in result.stdout
+    calls = [
+        shlex.split(line) for line in (tmp_path / "calls").read_text().splitlines()
+    ]
+    command = "publish /npm-package/pkg.tgz --ignore-scripts --access public"
+    command += " --registry https://registry.npmjs.org/"
+    command += " --@meridianlabs:registry=https://registry.npmjs.org/"
+    expected = command.split() + (["--tag", "beta"] if prerelease else [])
+    assert calls == [expected + ["--dry-run", "--json"]] + (
+        [expected] if published else []
+    )

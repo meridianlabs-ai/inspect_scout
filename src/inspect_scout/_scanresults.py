@@ -83,7 +83,21 @@ async def resolve_input_reference_async(
     max_bytes: int | None = None,
     source_type: Literal["database", "eval_log"] | None = None,
 ) -> Transcript:
-    """Asynchronous version of `resolve_input_reference()`."""
+    """Resolve a reference row against the current contents of its source.
+
+    Args:
+        row: Scan result with the transcript ID and optional `input_content`
+            filters. Without filters, read the full transcript.
+        transcripts: Override `transcript_source_uri`. For database scans pass
+            the database location, since the URI names the original log.
+        max_bytes: Limit the stored content before filtering. For .eval logs
+            this is the uncompressed sample size.
+        source_type: Source type, inferred from the location if omitted.
+
+    Raises:
+        ValueError: If the reference is invalid or the transcript is missing.
+        TranscriptTooLargeError: If the source exceeds `max_bytes`.
+    """
     if _cell(row, "input_storage") != "reference":
         raise ValueError("row is not a reference (input_storage != 'reference')")
     source_uri = transcripts or _cell(row, "transcript_source_uri")

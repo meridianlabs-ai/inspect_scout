@@ -725,7 +725,13 @@ class ParquetTranscriptsDB(TranscriptsDB):
 
             # Check size limit before loading content
             if max_bytes is not None:
-                content_size = self._get_content_size(full_path, t.transcript_id)
+                try:
+                    content_size = self._get_content_size(full_path, t.transcript_id)
+                except duckdb.PermissionException as ex:
+                    # A stale index can name a file absent from the read-only listing.
+                    if self._read_only and full_path not in self._allowed_parquet_paths:
+                        raise FileNotFoundError(full_path) from ex
+                    raise
                 if content_size > max_bytes:
                     raise TranscriptTooLargeError(
                         t.transcript_id, content_size, max_bytes

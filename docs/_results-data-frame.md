@@ -133,7 +133,7 @@ In async code, use `resolve_input_reference_async()` from `inspect_scout.aio`. N
 
 If the scan read a transcript database, `transcript_source_uri` is each transcript's original source (e.g. the `.eval` it was imported from) rather than the database. Pass the database location instead with `resolve_input_reference(row, transcripts="<database location>")`.
 
-When you open a result in `scout view`, Scout uses the scanner's filters to read the input from the recorded `.eval` log or from the transcript database named in the scan. Only open trusted scans this way. Scout reads these locations with the viewer server's filesystem credentials.
+When you open a result in `scout view`, Scout uses the scanner's filters to read the input from the recorded `.eval` log or from the transcript database named in the scan. If the scan recorded a relative database path, start `scout view` from the directory where you ran the scan. Only open trusted scans this way. Scout reads these locations with the viewer server's filesystem credentials.
 
 The standalone viewer checks the 8 MiB limit **before** applying the scanner's filters. It checks the whole uncompressed sample in an `.eval` log or the transcript's stored content in a database. For example, a messages-only scanner cannot show the input from a 40 MiB sample even if the messages alone would fit.
 

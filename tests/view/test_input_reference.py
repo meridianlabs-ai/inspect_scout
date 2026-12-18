@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from inspect_ai.log import read_eval_log_sample_summaries_async
+from inspect_scout import Transcript, transcripts_db
 from inspect_scout._scanspec import ScanTranscripts
 from inspect_scout._view import _input_reference
 from inspect_scout._view._input_reference import (
@@ -125,6 +126,18 @@ async def test_source_read_failure(failure: Exception, reason: str) -> None:
         await _resolve()
     assert error.value.reason == reason
     assert "private" not in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_missing_indexed_parquet_file(tmp_path: Path) -> None:
+    async with transcripts_db(str(tmp_path)) as db:
+        await db.insert([Transcript(transcript_id="sample")])
+    (data_file,) = tmp_path.rglob("*.parquet")
+    data_file.unlink()
+
+    with pytest.raises(InputReferenceUnavailable) as error:
+        await _resolve(ScanTranscripts(type="database", location=str(tmp_path)))
+    assert error.value.reason == "not_found"
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.7.3](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.2...0.7.3) (2026-12-18)
+
+
+### Security
+
+* npm releases publish only the viewer tarball the release checked ([#990](https://github.com/meridianlabs-ai/inspect_scout/issues/990)) ([7c1aa87](https://github.com/meridianlabs-ai/inspect_scout/commit/7c1aa877713b72543490e39c6712b677a6f81d33))
+* publish the viewer npm package only under the name, version and registry the release checked ([#984](https://github.com/meridianlabs-ai/inspect_scout/issues/984)) ([9497fc6](https://github.com/meridianlabs-ai/inspect_scout/commit/9497fc6d350e310410d4e6eb0121f9add44cca96))
+
+
+### Features
+
+* record_input option to store transcript references instead of copies ([65ab39e](https://github.com/meridianlabs-ai/inspect_scout/commit/65ab39ee871976ae5f15be93dac7d57a46df404a))
+
+
+### Bug Fixes
+
+* a content filter given as a bare string selects the one type it names; a filter such as "score_edit" now matches only that name, where it also matched "score" ([65ab39e](https://github.com/meridianlabs-ai/inspect_scout/commit/65ab39ee871976ae5f15be93dac7d57a46df404a))
+* custom log handlers miss records from scan worker processes ([#941](https://github.com/meridianlabs-ai/inspect_scout/issues/941)) ([ed1d2be](https://github.com/meridianlabs-ai/inspect_scout/commit/ed1d2be9442b139b9f7799d381bfffb09cfe1eb4))
+* failed compactions no longer drop or split a transcript's messages ([#922](https://github.com/meridianlabs-ai/inspect_scout/issues/922)) ([6600dde](https://github.com/meridianlabs-ai/inspect_scout/commit/6600dded962e60f12fbfe51e98e2e6f81b0fa6f5))
+* model_roles in scout.yaml have no effect on a scan ([#961](https://github.com/meridianlabs-ai/inspect_scout/issues/961)) ([2a24b01](https://github.com/meridianlabs-ai/inspect_scout/commit/2a24b01600af938e34800f3111e5f1a15bdf354b))
+* record oversized transcript inputs as references instead of failing the scan ([#575](https://github.com/meridianlabs-ai/inspect_scout/issues/575)) ([d5dcc93](https://github.com/meridianlabs-ai/inspect_scout/commit/d5dcc93d04d0822b818a7761d2d1845bd9f92bd7))
+* reference-mode scans still copy full sample metadata into every row ([#739](https://github.com/meridianlabs-ai/inspect_scout/issues/739)) ([b23643b](https://github.com/meridianlabs-ai/inspect_scout/commit/b23643ba20e3802d4a9536964daf81c1bb82ac2a))
+* SampleMetadata(transcript).target works when the sample's target is a list ([#983](https://github.com/meridianlabs-ai/inspect_scout/issues/983)) ([84f3d40](https://github.com/meridianlabs-ai/inspect_scout/commit/84f3d40deea4acf12e0426a16e3b53de85522471))
+* **scan:** scan resume no longer crashes when restoring from eval logs ([#979](https://github.com/meridianlabs-ai/inspect_scout/issues/979)) ([39015bd](https://github.com/meridianlabs-ai/inspect_scout/commit/39015bd8d35365f5bdaec8cb0af149826ff8e946))
+* scout installs on Python 3.15 and works with DuckDB 2 ([#951](https://github.com/meridianlabs-ai/inspect_scout/issues/951)) ([e409ecf](https://github.com/meridianlabs-ai/inspect_scout/commit/e409ecf22a6900b20a8a3b2c4161c5775b76b876))
+* scout scan --reasoning-summary accepts none ([#972](https://github.com/meridianlabs-ai/inspect_scout/issues/972)) ([bfb102f](https://github.com/meridianlabs-ai/inspect_scout/commit/bfb102f2b2db39a14a35c9472b408a2b4b786f87))
+* transcripts_from reads a single JSON-format eval log ([65ab39e](https://github.com/meridianlabs-ai/inspect_scout/commit/65ab39ee871976ae5f15be93dac7d57a46df404a))
+* validation metrics count cases whose scan errored instead of dropping them ([#867](https://github.com/meridianlabs-ai/inspect_scout/issues/867)) ([43b73a5](https://github.com/meridianlabs-ai/inspect_scout/commit/43b73a52ab9ca672d70a74e1340f66e6224611b5))
+
+
+### Performance Improvements
+
+* a worker sends the parent a transcript's info without its content ([65ab39e](https://github.com/meridianlabs-ai/inspect_scout/commit/65ab39ee871976ae5f15be93dac7d57a46df404a))
+
 ## [0.7.2](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.1...0.7.2) (2026-12-16)
 
 

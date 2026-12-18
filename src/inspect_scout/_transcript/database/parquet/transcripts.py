@@ -1925,8 +1925,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
         """
         assert self._location is not None
 
-        # Let the listing resolve read-only paths, including "~/" and file URIs.
-        # Only local writers need to create a missing directory.
+        # Let fsspec resolve read-only paths, including "~/" and file URIs.
         if not self._read_only and not (self._is_s3() or self._is_hf()):
             location_path = UPath(self._location)
             if not location_path.exists():
@@ -2277,8 +2276,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
         ).fetchall()
         indexed_filenames = {row[0] for row in result}
 
-        # Match the paths returned by fsspec discovery, including "~/"
-        # and "file:" locations. Resolve the directory once per listing.
+        # Match fsspec discovery for "~/" and file URIs.
         location = self._location
         if self._is_s3() or self._is_hf():
             directory = str(UPath(location))

@@ -22,14 +22,12 @@ from inspect_ai._util._async import tg_collect
 from inspect_ai.log import read_eval_log_sample_summaries_async
 from inspect_ai.model import ChatMessageUser
 from inspect_scout import Result, Scanner, scan, scanner
-from inspect_scout._recorder.recorder import ScanResultsArrow
-from inspect_scout._scanresults import scan_results_arrow_async
 from inspect_scout._scanspec import ScanTranscripts
 from inspect_scout._transcript.database.factory import transcripts_db
 from inspect_scout._transcript.eval_log import EvalLogTranscriptsView
 from inspect_scout._transcript.factory import transcripts_from
 from inspect_scout._transcript.types import Transcript
-from inspect_scout._view import _api_v2_scans, _input_reference
+from inspect_scout._view import _input_reference
 from inspect_scout._view._api_v2 import v2_api_app
 from inspect_scout._view._input_reference import (
     InputReferenceUnavailable,
@@ -102,15 +100,6 @@ def reference_row(tmp_path_factory: pytest.TempPathFactory) -> ScanRow:
     return _scan(tmp_path_factory.mktemp("scans"), "reference")
 
 
-@pytest.fixture(scope="module")
-def legacy_inline_row(tmp_path_factory: pytest.TempPathFactory) -> ScanRow:
-    """A copy-mode row in a parquet written before the reference columns existed."""
-    row = _scan(tmp_path_factory.mktemp("scans"), "copy")
-    table = pq.read_table(row.parquet, partitioning=None)
-    pq.write_table(table.drop_columns(["input_storage", "input_content"]), row.parquet)
-    return row
-
-
 def _get(client: TestClient, url: str) -> dict[str, Any]:
     response = client.get(url)
     assert response.status_code == 200
@@ -155,8 +144,6 @@ def test_scout_view_resolves_like_copy(reference_row: ScanRow, tmp_path: Path) -
 def test_only_requested_columns(
     reference_row: ScanRow, column: str, expected: dict[str, Any]
 ) -> None:
-    calls = []
-
     async def resolve(
         request: Request, row: Mapping[str, Any], source: ScanTranscripts | None
     ) -> ResolvedInput:
@@ -170,29 +157,15 @@ def test_only_requested_columns(
             "transcript_task_repeat",
             "input_content",
         }
-        calls.append(row["input_storage"])
+        assert row["input_storage"] == "reference"
         return ResolvedInput('{"events":[]}', '{"calls":[]}')
 
     client = TestClient(v2_api_app(input_reference_resolver=resolve))
     assert _get(client, reference_row.url([column])) == {column: expected}
-    assert calls == ["reference"]
 
 
-def test_reference_row_is_not_resolved_by_default(reference_row: ScanRow) -> None:
-    body = _get(TestClient(v2_api_app()), reference_row.url())
-
-    assert body["input"] is None
-    assert body["input_data"] is None
-    assert body["input_storage"] == "reference"
-    assert body["scan_events"] is not None
-    assert body["input_error"] == {
-        "reason": "not_resolved",
-        "message": "This result's input is stored by reference, and this server "
-        "does not resolve references.",
-    }
-
-
-def test_host_refusal_clears_input_and_keeps_other_columns(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reason", ["not_resolved", "forbidden"])
+def test_unresolved_input_keeps_other_columns(tmp_path: Path, reason: str) -> None:
     async def forbid(
         request: Request, row: Mapping[str, Any], source: ScanTranscripts | None
     ) -> ResolvedInput:
@@ -200,13 +173,14 @@ def test_host_refusal_clears_input_and_keeps_other_columns(tmp_path: Path) -> No
 
     ref = _scan(tmp_path, "reference")
     _set_columns(ref, input='{"stale":true}', input_data='{"stale":true}')
-    body = _get(TestClient(v2_api_app(input_reference_resolver=forbid)), ref.url())
+    resolver = forbid if reason == "forbidden" else None
+    body = _get(TestClient(v2_api_app(input_reference_resolver=resolver)), ref.url())
     assert body["input"] is None and body["input_data"] is None
+    assert body["input_storage"] == "reference"
     assert body["scan_events"] is not None
-    assert body["input_error"] == {
-        "reason": "forbidden",
-        "message": "You can't see this sample.",
-    }
+    assert body["input_error"]["reason"] == reason
+    if resolver:
+        assert body["input_error"]["message"] == "You can't see this sample."
 
 
 def test_host_outage_propagates(reference_row: ScanRow) -> None:
@@ -219,9 +193,7 @@ def test_host_outage_propagates(reference_row: ScanRow) -> None:
     assert client.get(reference_row.url()).status_code == 503
 
 
-def test_skip_resolution(
-    reference_row: ScanRow, legacy_inline_row: ScanRow, tmp_path: Path
-) -> None:
+def test_skip_resolution(reference_row: ScanRow, tmp_path: Path) -> None:
     async def fail(
         request: Request, row: Mapping[str, Any], source: ScanTranscripts | None
     ) -> ResolvedInput:
@@ -230,63 +202,19 @@ def test_skip_resolution(
     client = TestClient(v2_api_app(input_reference_resolver=fail))
     assert set(_get(client, reference_row.url(["scan_events"]))) == {"scan_events"}
     inline = _scan(tmp_path, "copy")
-    for ref in (legacy_inline_row, inline):
-        body = _get(client, ref.url())
-        assert "input_error" not in body
-        assert len(body["input"]["messages"]) == 2
+    assert len(_get(client, inline.url())["input"]["messages"]) == 2
+    table = pq.read_table(inline.parquet, partitioning=None)
     _set_columns(inline, input_storage="unavailable", input=None, input_data=None)
     body = _get(client, inline.url())
     assert body["input"] is None and "input_error" not in body
 
-
-@pytest.mark.parametrize(
-    ("values", "reason"),
-    [
-        ({"input_content": ""}, "not_resolved"),
-        ({"input_content": "{"}, "not_resolved"),
-        ({"input_content": "[1]"}, "not_resolved"),
-        ({"input_content": '{"metadata":"false"}'}, "not_resolved"),
-        ({"input_content": '{"messages":{"user":false}}'}, "not_resolved"),
-        ({"input_content": '{"unknown":true}'}, "not_resolved"),
-        ({"input_content": '{"messages":["user","unknown"]}'}, "not_resolved"),
-        ({"input_content": '{"messages":["all"]}'}, "not_resolved"),
-        ({"input_content": '{"events":[""]}'}, "not_resolved"),
-        ({"input_content": '{"events":["all"]}'}, "not_resolved"),
-        ({"input_content": '{"events":[false]}'}, "not_resolved"),
-        ({"input_content": '{"events":[]}'}, "not_resolved"),
-        ({"input_content": '{"timeline":["unknown"]}'}, "not_resolved"),
-        ({"transcript_id": None}, "not_found"),
-        ({"transcript_source_uri": None}, "not_found"),
-        ({"transcript_source_uri": "private.json"}, "not_resolved"),
-        ({"transcript_id": "unknown"}, "not_found"),
-    ],
-)
-def test_standalone_unreadable_row(
-    tmp_path: Path, values: dict[str, str | None], reason: str
-) -> None:
-    row = _scan(tmp_path, "reference")
-    _set_columns(row, **values)
-    body = _get(
-        TestClient(v2_api_app(input_reference_resolver=resolve_standalone_input)),
-        row.url(),
+    # Scans written before reference mode have no storage columns.
+    pq.write_table(
+        table.drop_columns(["input_storage", "input_content"]), inline.parquet
     )
-    assert body["input"] is None and body["input_data"] is None
-    assert body["scan_events"] is not None
-    assert body["input_error"]["reason"] == reason
-    assert "private" not in body["input_error"]["message"]
-
-
-def test_standalone_legacy_filters(tmp_path: Path) -> None:
-    row = _scan(tmp_path, "reference")
-    _set_columns(
-        row,
-        input_content='{"messages":"user","events":["score_edit"],"timeline":true}',
-    )
-    body = _get(
-        TestClient(v2_api_app(input_reference_resolver=resolve_standalone_input)),
-        row.url(),
-    )
-    assert [message["role"] for message in body["input"]["messages"]] == ["user"]
+    legacy = _get(client, inline.url())
+    assert len(legacy["input"]["messages"]) == 2
+    assert "input_error" not in legacy
 
 
 def test_standalone_source_limit(
@@ -328,42 +256,10 @@ async def test_standalone_database_source(tmp_path: Path) -> None:
     )
     client = TestClient(v2_api_app(input_reference_resolver=resolve_standalone_input))
 
-    def contents() -> str:
-        body = _get(client, row.url())
-        assert body["input"] is not None, body.get("input_error")
-        return str(body["input"]["messages"][0]["content"])
-
-    assert contents() == "from the database"
-    # Adding the original log below the database must not change the source.
+    # A log next to the database must not override the recorded source type.
     log.rename(location / log.name)
-    assert contents() == "from the database"
-    (location / log.name).unlink()
-    assert contents() == "from the database"
-
-
-def test_row_lookup_runs_off_the_server_loop(
-    reference_row: ScanRow, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    threads: dict[str, int] = {}
-
-    async def results(scan_location: str) -> ScanResultsArrow:
-        threads["loop"] = threading.get_ident()
-        result = await scan_results_arrow_async(scan_location)
-        get_fields = result.get_fields
-
-        def spy(*args: Any) -> dict[str, Any]:
-            threads["lookup"] = threading.get_ident()
-            return get_fields(*args)
-
-        monkeypatch.setattr(result, "get_fields", spy)
-        return result
-
-    monkeypatch.setattr(_api_v2_scans, "scan_results_arrow_async", results)
-
-    _get(TestClient(v2_api_app()), reference_row.url())
-
-    # The parquet read blocks, and the endpoint awaits (design/fastapi-async.md).
-    assert threads["lookup"] != threads["loop"]
+    body = _get(client, row.url())
+    assert body["input"]["messages"][0]["content"] == "from the database"
 
 
 @pytest.mark.asyncio

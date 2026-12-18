@@ -53,7 +53,6 @@ from .invalidationTopics import notify_topics
 # parquet, in addition to the transcript-level JSON_COLUMNS.
 _SCAN_JSON_COLUMNS = frozenset(JSON_COLUMNS) | {"scan_events", "input_data"}
 
-# Columns a reference-mode row needs to resolve its `input`.
 _REFERENCE_COLUMNS = [
     "input_storage",
     "transcript_id",
@@ -129,8 +128,7 @@ def create_scans_router(
 
     Args:
         streaming_batch_size: Batch size for Arrow IPC streaming.
-        input_reference_resolver: Resolves the input of reference-mode rows;
-            without one their `input` stays null with a `not_resolved` error.
+        input_reference_resolver: Optional host resolver for reference inputs.
 
     Returns:
         Configured APIRouter with scans endpoints.

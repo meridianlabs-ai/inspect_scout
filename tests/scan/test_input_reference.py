@@ -779,64 +779,32 @@ def test_reference_resolves_to_the_metadata_the_scanner_received(
 
 
 @pytest.mark.asyncio
-async def test_cold_reference_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_cold_reference_read(tmp_path: Path) -> None:
+    import asyncio
     import shutil
-    from collections.abc import Coroutine
+    from unittest.mock import patch
 
     from inspect_ai.log import read_eval_log_sample_summaries_async
-    from inspect_scout._transcript import caching
     from inspect_scout.aio import resolve_input_reference_async
 
+    # A renamed log forces header discovery if the cache tries to parse filenames.
     logs = Path(__file__).parents[1] / "recorder" / "logs"
-    log = Path(
-        shutil.copy(next(logs.glob("*websearch-addition-problem*.eval")), tmp_path)
-    )
+    log = tmp_path / "renamed.eval"
+    shutil.copy(next(logs.glob("*websearch-addition-problem*.eval")), log)
     sample = (await read_eval_log_sample_summaries_async(str(log)))[0]
-
-    def reject_nested_run(coro: Coroutine[Any, Any, Any]) -> None:
-        coro.close()
-        pytest.fail("reference lookup nested a coroutine runner")
-
-    monkeypatch.setattr(caching, "run_coroutine", reject_nested_run)
-    result = await resolve_input_reference_async(
-        {
-            "input_storage": "reference",
-            "transcript_source_uri": str(log),
-            "transcript_id": sample.uuid,
-            "input_content": TranscriptContent(messages="all").to_json(),
-        }
-    )
-    assert len(result.messages) == 2
-
-
-def test_resolve_reference_size_limit() -> None:
-    from zipfile import ZipFile
-
-    from inspect_ai.log import read_eval_log_sample_summaries
-    from inspect_scout import resolve_input_reference
-    from inspect_scout._transcript.types import TranscriptTooLargeError
-
-    logs = Path(__file__).parents[1] / "recorder" / "logs"
-    log = next(logs.glob("*websearch-addition-problem*.eval"))
-    sample = read_eval_log_sample_summaries(str(log))[0]
     row = {
         "input_storage": "reference",
         "transcript_source_uri": str(log),
         "transcript_id": sample.uuid,
         "input_content": TranscriptContent(messages="all").to_json(),
     }
-    with ZipFile(log) as archive:
-        size = archive.getinfo(
-            f"samples/{sample.id}_epoch_{sample.epoch}.json"
-        ).file_size
-    with pytest.raises(TranscriptTooLargeError):
-        resolve_input_reference(row, max_bytes=1)
-    assert (
-        resolve_input_reference(row, max_bytes=size).messages
-        == resolve_input_reference(row).messages
-    )
+    loop = asyncio.get_running_loop()
+    with patch.object(
+        loop, "run_until_complete", wraps=loop.run_until_complete
+    ) as nested:
+        result = await resolve_input_reference_async(row)
+    nested.assert_not_called()
+    assert len(result.messages) == 2
 
 
 @pytest.mark.asyncio

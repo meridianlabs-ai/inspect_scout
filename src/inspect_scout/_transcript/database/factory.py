@@ -16,18 +16,13 @@ def transcripts_view(
     index_query: Query | None = None,
     source_type: Literal["database", "eval_log"] | None = None,
 ) -> TranscriptsView:
-    """Read-only interface to transcripts.
-
-    Supports both parquet databases and eval logs.
+    """Open a read-only transcript database or eval log.
 
     Args:
-        location: Transcripts location (database directory or eval logs path).
-        index_query: Optional filter to limit the Parquet index at connect time.
-            Also pass the query to select() for sources without an index filter.
-        source_type: Recorded source type, if known. Otherwise infer it from the location.
-
-    Returns:
-        Read-only view for querying transcripts.
+        location: Database directory or eval logs path.
+        index_query: Limit the Parquet index at connect time. Also pass the
+            query to select() for sources without an index filter.
+        source_type: Source type, inferred from the location if omitted.
     """
     from inspect_scout._scan import init_environment
     from inspect_scout._transcript.database.parquet import ParquetTranscriptsDB

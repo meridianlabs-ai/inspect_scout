@@ -1009,16 +1009,14 @@ def _write_scanner(
         for batch in reader:
             part = batch if remaining is None else batch.slice(0, remaining)
             values = {c: part.column(c).to_pylist() for c in detail_columns}
+            storage = values.get("input_storage")
             for i, uuid in enumerate(part.column("uuid").to_pylist()):
                 if uuid is None:
                     continue
                 detail = {
                     c: values[c][i] if c in values else None for c in DETAIL_COLUMNS
                 }
-                if (
-                    "input_storage" in values
-                    and values["input_storage"][i] == "reference"
-                ):
+                if storage is not None and storage[i] == "reference":
                     detail.update(
                         input=None,
                         input_data=None,

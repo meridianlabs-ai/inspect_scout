@@ -49,6 +49,7 @@ from inspect_ai.model._model import (
 from inspect_ai.model._model import model_roles as active_model_roles
 from inspect_ai.model._model_config import (
     ModelConfig,
+    model_args_without_auth,
     model_config_to_model,
     model_roles_config_to_model_roles,
 )
@@ -382,17 +383,21 @@ async def scan_async(
     if scanjob._generate_config.max_connections is None:
         scanjob._generate_config.max_connections = scanjob._max_transcripts
 
-    # initialize runtime context; the effective roles are local to this call
+    if model_roles is None:
+        model_roles = scanjob.model_roles
+    if model_roles is None:
+        model_roles = project_model_roles(project)
+
+    # Reject before installing the scan model in the caller's task.
+    if not dry_run:
+        _check_model_role_args_reach_workers(scanjob, model_roles)
+
     with scan_model_context(
         model=model or scanjob._model,
         model_config=scanjob._generate_config,
         model_base_url=model_base_url or scanjob._model_base_url,
         model_args=model_args or scanjob._model_args,
-        model_roles=model_roles
-        if model_roles is not None
-        else scanjob._model_roles
-        if scanjob._model_roles is not None
-        else project_model_roles(project),
+        model_roles=model_roles,
     ) as (resolved_model, resolved_model_args, resolved_model_roles):
         # only set the scanjob model if we have one
         if str(resolved_model) != "none/none":
@@ -1026,6 +1031,34 @@ def init_environment() -> None:
 
 
 _initialized_environment: bool = False
+
+
+def _check_model_role_args_reach_workers(
+    scanjob: ScanJob, model_roles: ModelRoles | None
+) -> None:
+    if scanjob._max_processes == 1 or scanjob._limit == 1 or os.name == "nt":
+        return
+
+    for role, models in (model_roles or {}).items():
+        if isinstance(models, str):
+            continue
+        for model in models if isinstance(models, Sequence) else [models]:
+            if not isinstance(model, Model):
+                continue
+            not_sent = [
+                arg
+                for arg in model.model_args
+                if arg not in model_args_without_auth(model.model_args)
+            ]
+            if any(model.api is api for api in scanjob._role_apis_with_key):
+                not_sent.append("api_key")
+            if not_sent:
+                raise PrerequisiteError(
+                    f"Model role '{role}' sets {', '.join(sorted(not_sent))} in its "
+                    + "args, which a multi-process scan does not pass to its worker "
+                    + "processes. Provide these through the environment, or run the "
+                    + "scan in one process (--max-processes 1 or max_processes=1)."
+                )
 
 
 @contextmanager

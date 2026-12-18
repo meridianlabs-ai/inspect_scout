@@ -32,7 +32,14 @@ from inspect_ai._util.registry import (
     registry_tag,
     registry_unqualified_name,
 )
-from inspect_ai.model import GenerateConfig, Model, ModelConfig, ModelRoles, get_model
+from inspect_ai.model import (
+    GenerateConfig,
+    Model,
+    ModelAPI,
+    ModelConfig,
+    ModelRoles,
+    get_model,
+)
 from inspect_ai.model._model_config import model_config_to_model
 from inspect_ai.model._util import resolve_model_roles
 from jsonschema import Draft7Validator
@@ -121,6 +128,7 @@ class ScanJob:
         self._model_args = model_args
         self._generate_config = generate_config
         self._model_roles = resolve_model_roles(model_roles)
+        self._role_apis_with_key: list[ModelAPI] = []
         self._max_transcripts = max_transcripts
         self._max_processes = max_processes
         self._limit = limit
@@ -185,6 +193,16 @@ class ScanJob:
         if config.worklist is not None:
             kwargs["worklist"] = config.worklist
 
+        # realize model roles (model_dump made ModelConfig roles dicts and
+        # redacted their credentials)
+        if config.model_roles is not None:
+            kwargs["model_roles"] = {
+                role: model_config_to_model(model)
+                if isinstance(model, ModelConfig)
+                else model
+                for role, model in config.model_roles.items()
+            }
+
         # realize validation
         if config.validation is not None:
             kwargs["validation"] = _validation_from_config(config.validation)
@@ -195,7 +213,17 @@ class ScanJob:
                 config.generate_config
             )
 
-        return ScanJob(**kwargs)
+        job = ScanJob(**kwargs)
+
+        # Role resolution copies the Model but shares its API. Track the API
+        # because the explicit key is absent from the args sent to workers.
+        for role, model in (config.model_roles or {}).items():
+            if isinstance(model, ModelConfig) and "api_key" in model.args:
+                built = (job._model_roles or {}).get(role)
+                if isinstance(built, Model):
+                    job._role_apis_with_key.append(built.api)
+
+        return job
 
     @property
     def name(self) -> str | None:

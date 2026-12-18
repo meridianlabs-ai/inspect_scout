@@ -72,7 +72,11 @@ jobs:
           git merge-base --is-ancestor HEAD origin/main || ANCESTOR=$?
           case "$ANCESTOR" in
             0) echo "on-main=true" >> "$GITHUB_OUTPUT" ;;
-            1) echo "::warning::Tag $TAG is not on main; not publishing it to PyPI. Publish it by hand." ;;
+            1)
+              echo "::warning::Tag $TAG is not on main; not publishing it to PyPI. Publish it by hand."
+              # The run can still finish green after the npm publish.
+              echo "Publish the verified PyPI distributions for $TAG by hand. This run skips the docs." >> "$GITHUB_STEP_SUMMARY"
+              ;;
             *) fail "Could not check whether tag $TAG is on main (git exit $ANCESTOR)" ;;
           esac
 

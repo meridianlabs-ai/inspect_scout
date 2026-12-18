@@ -324,6 +324,8 @@ def test_check_tag_requires_a_release_tag_on_the_run_commit(
     _git(tagged_repo, "checkout", "-q", "--detach", run_commit)
     output = tagged_repo.parent / "github_output"
     output.touch()
+    summary = tagged_repo.parent / "step_summary"
+    summary.touch()
     step = _step("check-tag", "Check release tag")
     assert step["env"] == {"TAG": TAG}
     assert _jobs()["check-tag"]["outputs"] == {
@@ -337,6 +339,7 @@ def test_check_tag_requires_a_release_tag_on_the_run_commit(
             "TAG": tag,
             "GITHUB_SHA": _rev(tagged_repo, run_commit),
             "GITHUB_OUTPUT": str(output),
+            "GITHUB_STEP_SUMMARY": str(summary),
         },
         capture_output=True,
         check=False,
@@ -348,6 +351,13 @@ def test_check_tag_requires_a_release_tag_on_the_run_commit(
     assert output.read_text() == ("on-main=true\n" if on_main else "")
     if error is None and not on_main:
         assert "not publishing it to PyPI" in result.stdout
+        # in the run's summary too, since the run can still finish green
+        assert summary.read_text() == (
+            f"Publish the verified PyPI distributions for {tag} by hand."
+            " This run skips the docs.\n"
+        )
+    else:
+        assert summary.read_text() == ""
 
 
 def test_check_tag_fails_when_it_cannot_check_main(tagged_repo: Path) -> None:

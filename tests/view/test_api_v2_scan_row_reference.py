@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 import anyio
-import duckdb
 import httpx
 import pandas as pd
 import pyarrow as pa
@@ -26,6 +25,7 @@ from inspect_scout._scanspec import ScanTranscripts
 from inspect_scout._transcript.database.factory import transcripts_db
 from inspect_scout._transcript.eval_log import EvalLogTranscriptsView
 from inspect_scout._transcript.factory import transcripts_from
+from inspect_scout._transcript.json import load_filtered
 from inspect_scout._transcript.types import Transcript
 from inspect_scout._view import _input_reference
 from inspect_scout._view._api_v2 import v2_api_app
@@ -265,19 +265,23 @@ async def test_standalone_database_source(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("database", [False, True])
+@pytest.mark.parametrize("phase", ["eval_index", "eval_parse", "parquet_parse"])
 async def test_another_request_can_finish_during_lookup(
     tmp_path: Path,
     reference_row: ScanRow,
-    database: bool,
+    phase: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Hold a cold database read until a second request returns on the same loop."""
-    row = await _database_row(tmp_path) if database else reference_row
+    """Hold indexing or parsing until another request returns on the same loop."""
+    row = await _database_row(tmp_path) if phase == "parquet_parse" else reference_row
     EvalLogTranscriptsView.clear_cache()
     started = threading.Event()
     resume = threading.Event()
-    target, method = (duckdb, "connect") if database else (pd.DataFrame, "to_sql")
+    target, method = (
+        (pd.DataFrame, "to_sql")
+        if phase == "eval_index"
+        else (load_filtered, "message_item_coroutine")
+    )
     operation = getattr(target, method)
 
     def slow_lookup(*args: Any, **kwargs: Any) -> Any:

@@ -822,7 +822,6 @@ async def test_capped_reference_uses_transcript_database(tmp_path: Path) -> None
                 for tid in ("first", "second")
             ]
         )
-    location = Path(location).as_uri()
     row = {
         "input_storage": "reference",
         "transcript_source_uri": "stale.eval",

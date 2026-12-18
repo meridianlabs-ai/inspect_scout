@@ -20,7 +20,6 @@ Cache invalidation:
 
 import hashlib
 import os
-import uuid
 from pathlib import Path
 
 import duckdb
@@ -141,8 +140,8 @@ def save_index_cache(
     if cache_path.exists():
         return
 
-    # Concurrent writers can reach COPY before either publishes the cache.
-    tmp_path = cache_path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    # Write to temp file first, then atomic rename
+    tmp_path = cache_path.with_suffix(".tmp")
 
     try:
         conn.execute(

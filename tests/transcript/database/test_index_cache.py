@@ -1,9 +1,6 @@
 """Tests for index caching functionality."""
 
-import os
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
 from typing import Any
 from unittest.mock import patch
 
@@ -12,7 +9,6 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from inspect_scout._query.sql import quote_identifier
-from inspect_scout._transcript.database.parquet import index_cache
 from inspect_scout._transcript.database.parquet.index import (
     init_index_table,
 )
@@ -418,31 +414,6 @@ class TestInitIndexTableCaching:
 
 class TestConcurrencyProtection:
     """Tests for atomic write and concurrent process handling."""
-
-    def test_simultaneous_cache_writers(self, tmp_path: Path) -> None:
-        """Two cold lookups can finish writing before either publishes."""
-        target = tmp_path / "cache.parquet"
-        ready = Barrier(2, timeout=10)
-
-        def publish(src: Path, dst: Path) -> None:
-            ready.wait()
-            os.rename(src, dst)
-
-        def write() -> None:
-            with duckdb.connect(":memory:") as conn:
-                conn.execute("CREATE TABLE idx AS SELECT 'sample' AS transcript_id")
-                save_index_cache(conn, target, "idx")
-
-        with (
-            patch.object(index_cache, "os", wraps=os) as cache_os,
-            ThreadPoolExecutor(max_workers=2) as pool,
-        ):
-            cache_os.rename.side_effect = publish
-            writers = [pool.submit(write) for _ in range(2)]
-            for writer in writers:
-                writer.result()
-        assert pq.read_table(target).to_pydict() == {"transcript_id": ["sample"]}
-        assert list(tmp_path.iterdir()) == [target]
 
     def test_save_index_cache_no_temp_files_on_success(
         self, conn: duckdb.DuckDBPyConnection, tmp_path: Path

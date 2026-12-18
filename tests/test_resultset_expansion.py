@@ -952,4 +952,5 @@ def test_resultset_integers_beside_nulls_stay_exact(tmp_path: Path) -> None:
     ]
     for df in frames:
         values = dict(zip(df["transcript_id"], df["value"], strict=True))
-        assert values == {_SUCCEEDED: 2**53 + 1, _FAILED: None}
+        assert values[_SUCCEEDED] == 2**53 + 1
+        assert pd.isna(values[_FAILED])

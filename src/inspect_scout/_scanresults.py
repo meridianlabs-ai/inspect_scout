@@ -726,11 +726,19 @@ def _expand_resultset_rows(
         for result in expanded["value"]
     ]
     # Inference would turn integers mixed with nulls into float64, rounding
-    # those above 2**53, so keep them as objects.
-    exact_ints = None in values and any(
-        isinstance(v, int) and not isinstance(v, bool) for v in values
+    # those above 2**53, so keep them as objects with NaN for the nulls, as
+    # float64 would have.
+    numbers = [v for v in values if v is not None]
+    exact_ints = (
+        len(numbers) < len(values)
+        and all(type(v) in (int, float) for v in numbers)
+        and int in map(type, numbers)
     )
-    result_fields["value"] = pd.Series(values, dtype=object if exact_ints else None)
+    result_fields["value"] = (
+        pd.Series([float("nan") if v is None else v for v in values], dtype=object)
+        if exact_ints
+        else pd.Series(values)
+    )
 
     # Drop the old result-related columns from expanded dataframe
     columns_to_drop = [

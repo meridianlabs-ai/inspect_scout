@@ -1721,9 +1721,9 @@ def _cast_value_column(df: pd.DataFrame) -> pd.DataFrame:
                     }
                 )
             elif vtype == "number":
-                # Use nullable Int64/Float64 to preserve NaN
-                # Try int first, fall back to float
-                df["value"] = pd.to_numeric(df["value"], errors="coerce")
+                # Leave integers beyond float precision exact (as objects).
+                if not any(type(v) is int and abs(v) > 2**53 for v in df["value"]):
+                    df["value"] = pd.to_numeric(df["value"], errors="coerce")
             elif vtype in ("string", "null"):
                 # Already strings or nulls, keep as-is
                 pass

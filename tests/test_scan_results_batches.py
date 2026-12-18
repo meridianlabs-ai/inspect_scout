@@ -1,5 +1,6 @@
 """Tests for scan_results_batches and streaming parquet reads."""
 
+import json
 import shutil
 import tempfile
 from collections.abc import Iterator
@@ -7,6 +8,7 @@ from pathlib import Path
 from typing import IO, Any, Literal
 
 import pandas as pd
+import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import pytest
@@ -384,3 +386,34 @@ def test_arrow_reader_streams_remote_filesystem(
     total_rows = len(first) + sum(len(b) for b in reader)
     assert total_rows == len(table)
     assert counter["bytes_read"] > bytes_after_first
+
+
+def test_null_beside_numbers_has_one_value_type_in_both_readers(
+    tmp_path: Path,
+) -> None:
+    """Both readers type a null score beside floats and an integer the same.
+
+    The default batch splits the integer off from the floats and the null.
+    """
+    scan_dir = tmp_path / FIXTURE_SCAN.name
+    shutil.copytree(FIXTURE_SCAN, scan_dir)
+    scores = [0.5] * 1023 + [None, 1]
+    pq.write_table(
+        pa.table(
+            {
+                "transcript_id": [f"t{i}" for i in range(len(scores))],
+                "value_type": ["resultset"] * len(scores),
+                "value": [
+                    json.dumps([{"label": "score", "value": score}]) for score in scores
+                ],
+            }
+        ),
+        scan_dir / "message_length.parquet",
+    )
+    location = scan_dir.as_posix()
+
+    df = scan_results_df(location, scanner="message_length").scanners["message_length"]
+    batches = pd.concat(scan_results_batches(location, "message_length"))
+
+    for frame in (df, batches):
+        assert frame["value_type"].value_counts().to_dict() == {"number": 1025}

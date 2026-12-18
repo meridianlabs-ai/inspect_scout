@@ -284,6 +284,27 @@ def union_transcript_contents(
     )
 
 
+def resolve_timelines_and_filter_events(
+    transcript: Transcript, content: TranscriptContent
+) -> Transcript:
+    """Build missing timelines and discard events loaded only to resolve them."""
+    if content.timeline is None:
+        return transcript
+    if not transcript.timelines and transcript.events:
+        from inspect_ai.event import timeline_build
+
+        raw_timeline = timeline_build(transcript.events)
+        timelines = filter_timelines([raw_timeline], content.timeline)
+        transcript = transcript.model_copy(update={"timelines": timelines})
+
+    if content.events is not None and content.events != "all":
+        transcript = transcript.model_copy(
+            update={"events": filter_list(transcript.events, content.events)}
+        )
+
+    return transcript
+
+
 def filter_transcript(transcript: Transcript, content: TranscriptContent) -> Transcript:
     """Filter a transcript based on specified content filters.
 

@@ -11,13 +11,15 @@ from pathlib import Path
 import pandas as pd
 from inspect_ai._util._async import run_coroutine, tg_collect
 from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.constants import ALL_LOG_FORMATS
 from inspect_ai._util.file import FileInfo, filesystem
 from inspect_ai._util.kvstore import KVStore, inspect_kvstore
-from inspect_ai.log._file import EvalLogInfo, log_files_from_ls
+from inspect_ai.log._file import EvalLogInfo, is_log_file
 
 from .types import LogPaths
 
 DEFAULT_MAX_CACHE_ENTRIES = 5000
+DEFAULT_CACHE_STORE = "scout_transcript_info_cache"
 DEFAULT_READER_MAX_WORKERS = 16
 _CACHE_VERSION = 11
 _CACHE_VERSION_KEY = "__cache_version__"
@@ -82,7 +84,7 @@ def _get_cached_dfs(
 def samples_df_with_caching(
     reader: Callable[[str], pd.DataFrame],
     logs: LogPaths,
-    cache_store: str = "scout_transcript_info_cache",
+    cache_store: str = DEFAULT_CACHE_STORE,
     max_workers: int = DEFAULT_READER_MAX_WORKERS,
 ) -> pd.DataFrame:
     """Read transcript sample info from the logs with caching.
@@ -118,7 +120,7 @@ def samples_df_with_caching(
 async def samples_df_with_caching_async(
     reader: Callable[[str], pd.DataFrame],
     logs: LogPaths,
-    cache_store: str = "scout_transcript_info_cache",
+    cache_store: str = DEFAULT_CACHE_STORE,
     max_workers: int = DEFAULT_READER_MAX_WORKERS,
 ) -> pd.DataFrame:
     """`samples_df_with_caching` for a caller with a running event loop.
@@ -130,6 +132,15 @@ async def samples_df_with_caching_async(
     if not (paths_and_etags := await _resolve_logs_async(logs)):
         return pd.DataFrame()
     return _samples_df_from_resolved(reader, paths_and_etags, cache_store, max_workers)
+
+
+def cached_log_samples(
+    reader: Callable[[str], pd.DataFrame], info: FileInfo
+) -> pd.DataFrame:
+    """Read a known file using the same version key as a scan, without listing."""
+    return _samples_df_from_resolved(
+        reader, _resolved_logs([info]), DEFAULT_CACHE_STORE, 1
+    )
 
 
 def _samples_df_from_resolved(
@@ -249,9 +260,14 @@ def _log_paths(logs: LogPaths) -> list[str]:
 
 def _resolved_logs(file_infos: list[FileInfo]) -> list[tuple[str, str]]:
     """Expanded logs as (path, etag) pairs, etag falling back to mtime:size."""
-    etag_map = {fi.name: fi.etag or f"{fi.mtime}:{fi.size}" for fi in file_infos}
-    eval_log_infos = log_files_from_ls(file_infos, sort=False)
-    return [(log_file.name, etag_map[log_file.name]) for log_file in eval_log_infos]
+    # Parsing a renamed log's filename can trigger a synchronous header read.
+    # Only the path and version are needed for the cache.
+    extensions = [f".{fmt}" for fmt in ALL_LOG_FORMATS]
+    return [
+        (fi.name, fi.etag or f"{fi.mtime}:{fi.size}")
+        for fi in file_infos
+        if fi.type == "file" and is_log_file(fi.name, extensions)
+    ]
 
 
 async def _expand_logs(paths: list[str]) -> list[FileInfo]:

@@ -23,6 +23,7 @@ from inspect_scout import (
     columns,
     llm_scanner,
     scan,
+    scan_results_batches,
     scan_results_df,
     scanner,
     transcripts_from,
@@ -683,3 +684,8 @@ def test_split_scan_validates_null_finding(target: bool, tmp_path: Path) -> None
         .to_dict("records")
     )
     assert json.loads(row["validation_result"]) == {"flag": not target}
+    results = scan_results_df(status.location).scanners["flag"]
+    batches = pd.concat(scan_results_batches(status.location, "flag"))
+    for frame in (results, batches):
+        assert frame["value"].tolist() == [None] * calls
+        assert frame["value_type"].tolist() == ["null"] * calls

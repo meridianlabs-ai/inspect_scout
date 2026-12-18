@@ -3,9 +3,11 @@
 import json
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pyarrow as pa
+import pytest
 from inspect_scout import Result, Scanner, scan, scanner
 from inspect_scout._scanresults import (
     _expand_resultset_rows,
@@ -799,3 +801,36 @@ def test_resultset_expansion_handles_pyarrow_all_na_with_numeric_target() -> Non
     # Must not raise.
     result = _expand_resultset_rows(df)
     assert len(result) == 2
+
+
+@pytest.mark.parametrize(
+    ("results", "values", "value_types"),
+    [
+        # A null value is stored by omitting the key.
+        ([{"label": "a"}, {"label": "b"}], [None, None], ["null", "null"]),
+        (
+            [{"label": "a"}, {"label": "b", "value": True}],
+            [None, True],
+            ["null", "boolean"],
+        ),
+        ([{"label": "a", "value": {}}], [{}], ["object"]),
+    ],
+)
+def test_resultset_expansion_keeps_value_column(
+    results: list[dict[str, Any]], values: list[Any], value_types: list[str]
+) -> None:
+    """Expanded rows always have a value column taken from each result."""
+    df = pd.DataFrame(
+        [
+            {
+                "transcript_id": "t1",
+                "value": json.dumps(results),
+                "value_type": "resultset",
+            }
+        ]
+    )
+
+    expanded = _expand_resultset_rows(df)
+
+    assert expanded["value"].tolist() == values
+    assert expanded["value_type"].tolist() == value_types

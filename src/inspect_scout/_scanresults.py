@@ -708,22 +708,25 @@ def _expand_resultset_rows(
     # Use max_level=1 to prevent deep flattening of nested structures within value
     result_fields = pd.json_normalize(expanded["value"].tolist(), max_level=1)
 
-    # Handle case where value field is an object/dict that got flattened.
-    # Even with max_level=1, pd.json_normalize flattens first-level dicts,
-    # creating columns like value.confidence, value.message_numbers. Take the
-    # value column straight from the parsed Result dicts instead: normalize
-    # only reliably produces a plain "value" column when no result in the
-    # frame is dict-valued, and when results mix dict and scalar values it
-    # leaves the dict rows' "value" as NaN (their contents stranded in the
-    # flattened columns), which would otherwise be inferred as "number".
-    value_cols = [col for col in result_fields.columns if col.startswith("value.")]
-    if value_cols:
-        result_fields["value"] = [
+    # Take the value column straight from the parsed Result dicts rather than
+    # from json_normalize, which flattens dict values into value.* columns,
+    # drops empty dicts, leaves dict rows' value as NaN when dict and scalar
+    # values mix, and has no value column at all when every value is null
+    # (a null value is stored by omitting the key).
+    result_fields = result_fields.drop(
+        columns=[
+            col
+            for col in result_fields.columns
+            if col == "value" or col.startswith("value.")
+        ]
+    )
+    result_fields["value"] = pd.Series(
+        [
             result.get("value") if isinstance(result, dict) else None
             for result in expanded["value"]
-        ]
-        # Drop the flattened columns now that we've restored value
-        result_fields = result_fields.drop(columns=value_cols)
+        ],
+        dtype=object,
+    )
 
     # Drop the old result-related columns from expanded dataframe
     columns_to_drop = [

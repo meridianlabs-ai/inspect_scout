@@ -208,18 +208,29 @@ def test_merged_metadata_prefers_spooled_values_over_the_stale_index_copies(
     }
 
 
+ATTACHMENT_IDS = [
+    pytest.param("0123456789abcdef" * 2, id="32-hex"),
+    pytest.param("0123456789abcdef" * 4, id="64-hex"),
+    pytest.param("image-01.png", id="non-hex"),
+    pytest.param("café", id="non-ascii"),
+]
+
+
 def _embedded(attachment_id: str) -> str:
     return f"see attachment://{attachment_id} for details"
 
 
-def test_envelope_collects_only_whole_value_attachment_refs(tmp_path: Path) -> None:
+@pytest.mark.parametrize("whole_id", ATTACHMENT_IDS)
+def test_envelope_collects_only_whole_value_attachment_refs(
+    tmp_path: Path, whole_id: str
+) -> None:
     """An id inside author-written text is not a ref, so its body is not shipped.
 
     Over-collection is not cosmetic here: attachment bodies are large by
     construction, so one mention would bloat the public `input_data` column by
     the whole body of an attachment nothing will ever resolve.
     """
-    embedded_id, quoted_id, whole_id = "a" * 32, "e" * 32, "b" * 32
+    embedded_id, quoted_id = "a" * 32, "e" * 32
     messages = ItemSpool(tmp_path)
     messages.append({"role": "user", "content": _embedded(embedded_id)})
     # Text opening with a quote character: JSON escapes it, so the serialized
@@ -245,15 +256,16 @@ def test_envelope_collects_only_whole_value_attachment_refs(tmp_path: Path) -> N
     assert json.loads(input_json)["messages"][0]["content"] == _embedded(embedded_id)
 
 
+@pytest.mark.parametrize("whole_id", ATTACHMENT_IDS)
 def test_pool_entries_collect_only_whole_value_attachment_refs(
-    tmp_path: Path,
+    tmp_path: Path, whole_id: str
 ) -> None:
     """The same rule on the second scan site: refs reached through a pool ref.
 
     The event carries positions, not text, so nothing here is collectable from
     the envelope -- only from the pool entries `_emit_input_data` re-serializes.
     """
-    embedded_id, whole_id = "c" * 32, "d" * 32
+    embedded_id = "c" * 32
     blobs = BlobSpool(tmp_path)
     blobs.put(
         ("message_pool", 0),

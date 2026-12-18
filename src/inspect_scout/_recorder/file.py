@@ -298,6 +298,10 @@ class FileRecorder(ScanRecorder):
                 self._recorded[scanner].add(transcript.transcript_id)
 
     @override
+    async def record_error(self, error: Error) -> None:
+        await self._scan_buffer.record_error(error)
+
+    @override
     async def record_metrics(
         self,
         scanner: str,

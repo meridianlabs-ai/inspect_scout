@@ -6,11 +6,14 @@ from pathlib import Path
 
 import pytest
 from click.testing import CliRunner, Result
+from inspect_ai import Task, eval_async
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai.model import Model, ModelConfig, ModelRoles, get_model
+from inspect_ai.dataset import Sample
+from inspect_ai.model import Model, ModelConfig, ModelOutput, ModelRoles, get_model
+from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_scout import scan
 from inspect_scout._cli.main import scout
-from inspect_scout._scan import _check_model_role_args_reach_workers
+from inspect_scout._scan import _check_model_role_args_reach_workers, scan_async
 from inspect_scout._scanjob import ScanJob, scanjob_from_config_file
 from inspect_scout._scanjob_config import ScanJobConfig
 from inspect_scout._scanresults import scan_results_df
@@ -297,3 +300,45 @@ def test_multi_process_scan_checks_the_role_models_in_use() -> None:
 
     job._max_processes = 1
     _check_model_role_args_reach_workers(job, {"judge": built})
+
+
+@pytest.mark.skipif(os.name == "nt", reason="scans run in one process on Windows")
+@pytest.mark.asyncio
+async def test_refused_parallel_scan_keeps_caller_model(tmp_path: Path) -> None:
+    def model(name: str) -> Model:
+        return get_model(
+            f"mockllm/{name}",
+            custom_outputs=[ModelOutput.from_content(name, content=name)],
+            memoize=False,
+        )
+
+    job = ScanJobConfig(
+        scanners={},
+        transcripts=str(LOGS_DIR),
+        model_roles={
+            "grader": ModelConfig(model="mockllm/grader", args={"api_key": "job-key"})
+        },
+    )
+
+    @solver
+    def scan_then_generate() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with pytest.raises(PrerequisiteError, match="grader.*api_key"):
+                await scan_async(
+                    job,
+                    model=model("scan"),
+                    max_processes=2,
+                    scans=str(tmp_path / "scans"),
+                )
+            state.output = await get_model().generate("hi")
+            return state
+
+        return solve
+
+    (log,) = await eval_async(
+        Task(dataset=[Sample(input="hi")], solver=scan_then_generate()),
+        model=model("caller"),
+        log_dir=str(tmp_path / "logs"),
+    )
+    assert log.samples
+    assert log.samples[0].output.completion == "caller"

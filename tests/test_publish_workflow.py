@@ -1,8 +1,9 @@
-"""Tests for the PyPI publish workflow (.github/workflows/publish.yaml).
+"""Tests for the PyPI publish jobs of the release workflow (.github/workflows/release.yaml).
 
-Covers the check-tag/build/verify/publish job split, the hashed build toolchain and
-its Dependabot entry, the release-tag check (run against a throwaway git repo)
-and the dist gate (scripts/verify_dist.py, run on fabricated distributions).
+Covers the check-tag/build/verify/publish job split, the release gate, the
+hashed build toolchain and its Dependabot entry, the release-tag check (run
+against a throwaway git repo) and the dist gate (scripts/verify_dist.py, run on
+fabricated distributions).
 """
 
 import io
@@ -19,7 +20,8 @@ import pytest
 import yaml
 
 REPO = Path(__file__).parents[1]
-WORKFLOW = REPO / ".github" / "workflows" / "publish.yaml"
+WORKFLOWS = REPO / ".github" / "workflows"
+WORKFLOW = WORKFLOWS / "release.yaml"
 REQUIREMENTS = REPO / "scripts" / "build-dist" / "requirements.txt"
 VERIFY_DIST = "scripts/verify_dist.py"
 PYPI_PUBLISH = "pypa/gh-action-pypi-publish@"
@@ -29,6 +31,8 @@ SHARED_PIN = re.compile(r"uses: meridianlabs-ai/actions/\S+@[0-9a-f]{40} # main$
 SHARED_BUILD = re.compile(
     r"meridianlabs-ai/actions/\.github/workflows/build-python-dist\.yml@[0-9a-f]{40}"
 )
+RELEASE_CREATED = "${{ needs.release-please.outputs.release_created }}"
+TAG = "${{ needs.release-please.outputs.tag_name }}"
 
 
 def _load(path: Path) -> dict[Any, Any]:
@@ -58,34 +62,53 @@ def test_only_the_publish_job_holds_the_publish_token() -> None:
     workflow = _load(WORKFLOW)
     jobs = workflow["jobs"]
     assert workflow["permissions"] == {}
-    assert set(jobs) == {
-        "notify-approval",
-        "check-tag",
-        "build",
-        "verify",
-        "publish",
-        "docs",
-    }
-    assert jobs["notify-approval"]["permissions"] == {}
+    assert jobs["pypi-approval-ping"]["permissions"] == {}
     # pinged only once the dist passed the check and the publish job will wait
-    assert jobs["notify-approval"]["needs"] == "verify"
+    assert jobs["pypi-approval-ping"]["needs"] == ["release-please", "verify"]
     assert jobs["check-tag"]["permissions"] == {"contents": "read"}
+    assert jobs["check-tag"]["needs"] == "release-please"
     assert jobs["build"]["permissions"] == {"contents": "read"}
-    assert jobs["build"]["needs"] == "check-tag"
-    # docs: see test_docs_job_runs_only_the_shared_docs_workflow
+    assert jobs["build"]["needs"] == ["release-please", "check-tag"]
+    # docs: see test_docs_job_runs_only_the_shared_docs_workflow; npm-publish
+    # holds npm's id-token (test_npm_publish_workflow.py).
     assert [
         name
         for name, job in jobs.items()
         if (job.get("permissions") or {}).get("id-token") == "write"
-    ] == ["publish", "docs"]
+    ] == ["publish", "docs", "npm-publish"]
     assert "environment" not in jobs["build"]
     assert jobs["verify"]["permissions"] == {"contents": "read"}
-    assert jobs["verify"]["needs"] == "build"
+    assert jobs["verify"]["needs"] == ["release-please", "build"]
     assert "environment" not in jobs["verify"]
     assert jobs["publish"]["permissions"] == {"contents": "read", "id-token": "write"}
     # PyPI's trusted publisher matches this workflow file and environment.
     assert jobs["publish"]["environment"]["name"] == "pypi"
-    assert jobs["publish"]["needs"] == ["build", "verify"]
+    assert jobs["publish"]["needs"] == ["release-please", "build", "verify"]
+
+
+def test_no_workflow_publishes_on_the_release_event() -> None:
+    # Publishing runs only in the release run, from the outputs of a release
+    # that passed the reusable workflow's checks, never for any release that
+    # is published.
+    for path in [*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")]:
+        # PyYAML reads the `on` key as True.
+        triggers = _load(path)[True]
+        assert "release" not in triggers, path.name
+
+
+def test_every_publish_job_needs_a_checked_release() -> None:
+    workflow = _load(WORKFLOW)
+    assert set(workflow[True]) == {"push", "workflow_dispatch"}
+    jobs = workflow["jobs"]
+    assert jobs["release-please"]["uses"].startswith(
+        "meridianlabs-ai/actions/.github/workflows/release-please-python.yml@"
+    )
+    for name, job in jobs.items():
+        if name == "release-please":
+            continue
+        assert job["if"] == RELEASE_CREATED, name
+        needs = job["needs"]
+        assert "release-please" in ([needs] if isinstance(needs, str) else needs)
 
 
 def test_docs_job_runs_only_the_shared_docs_workflow() -> None:
@@ -98,30 +121,20 @@ def test_docs_job_runs_only_the_shared_docs_workflow() -> None:
         "pages": "write",
         "id-token": "write",
     }
-    assert docs["needs"] == "publish"
-    assert docs["if"] == "${{ github.event_name == 'release' }}"
+    assert docs["needs"] == ["release-please", "publish"]
     assert docs["uses"].startswith(
         "meridianlabs-ai/actions/.github/workflows/publish-docs.yml@"
     )
+    # The run's ref is main, so the shared workflow renders the release tag.
+    assert docs["with"]["tag"] == TAG
     assert "steps" not in docs
     assert "environment" not in docs
-
-
-def test_dispatch_publishes_only_when_confirmed() -> None:
-    workflow = _load(WORKFLOW)
-    # PyYAML reads the `on` key as True.
-    assert "confirm" in workflow[True]["workflow_dispatch"]["inputs"]
-    assert _jobs()["publish"]["if"] == (
-        "${{ github.event_name == 'release' || inputs.confirm == 'yes' }}"
-    )
-    # a dispatch without "yes" still verifies the dist
-    assert "if" not in _jobs()["verify"]
 
 
 @pytest.mark.parametrize(
     "job,last",
     [
-        # verifies even when a dispatch without "yes" skips the publish job
+        # checks the dist before approval is requested
         ("verify", []),
         # checks again the exact files that it uploads
         ("publish", [PYPI_PUBLISH.rstrip("@")]),
@@ -134,9 +147,10 @@ def test_dist_jobs_verify_the_build_artifact_and_build_nothing(
     assert [s.get("uses", "").split("@")[0] or s["run"] for s in steps] == [
         "actions/checkout",
         "actions/download-artifact",
-        f'python3 -I {VERIFY_DIST} "$GITHUB_REF_NAME"',
+        f'python3 -I {VERIFY_DIST} "$TAG"',
         *last,
     ]
+    assert steps[2]["env"] == {"TAG": TAG}
     checkout, download = steps[0]["with"], steps[1]["with"]
     assert checkout == {
         "sparse-checkout": VERIFY_DIST,
@@ -150,7 +164,7 @@ def test_dist_jobs_verify_the_build_artifact_and_build_nothing(
     }
 
 
-def test_check_tag_job_checks_out_the_tag_with_no_credentials() -> None:
+def test_check_tag_job_fetches_tags_with_no_credentials() -> None:
     checkout = _jobs()["check-tag"]["steps"][0]
     assert checkout["uses"].startswith("actions/checkout@")
     assert checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}
@@ -231,62 +245,57 @@ def _git(repo: Path, *args: str) -> None:
 
 @pytest.fixture
 def tagged_repo(tmp_path: Path) -> Path:
-    """A repo with tag 1.2.3 on origin/main and tag 1.2.4 off it."""
+    """A repo with tags 1.2.3 and v1.2.3 on its first commit, 1.2.4 on its second."""
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "commit", "-q", "--allow-empty", "-m", "a")
     _git(repo, "tag", "1.2.3")
     _git(repo, "tag", "v1.2.3")
-    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
     _git(repo, "commit", "-q", "--allow-empty", "-m", "b")
-    _git(repo, "tag", "1.2.4")
+    _git(repo, "tag", "-a", "-m", "b", "1.2.4")
     return repo
 
 
+def _rev(repo: Path, ref: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", f"{ref}^{{commit}}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
 @pytest.mark.parametrize(
-    "event,ref_type,ref,release_tag,prerelease,ok",
+    "tag,run_commit,error",
     [
-        ("release", "tag", "1.2.3", "1.2.3", "false", True),
-        ("release", "branch", "main", "1.2.3", "false", False),
-        ("release", "tag", "v1.2.3", "v1.2.3", "false", False),
-        ("release", "tag", "1.2.3", "1.2.4", "false", False),
-        ("release", "tag", "1.2.4", "1.2.4", "false", False),
-        ("release", "tag", "1.2.3", "1.2.3", "true", False),
-        # the break-glass dispatch may publish a tag that is not on main
-        ("workflow_dispatch", "tag", "1.2.4", "", "", True),
-        ("workflow_dispatch", "branch", "main", "", "", False),
-        # a branch named like a release
-        ("workflow_dispatch", "branch", "1.2.3", "", "", False),
+        ("1.2.3", "1.2.3", None),
+        # an annotated tag resolves to its commit
+        ("1.2.4", "1.2.4", None),
+        # a release created by a later run than the one its tag points at
+        ("1.2.3", "1.2.4", "not this run's commit"),
+        ("v1.2.3", "1.2.3", "is not a release version"),
+        ("1.2.3-rc.1", "1.2.3", "is not a release version"),
+        ("", "1.2.3", "is not a release version"),
+        ("1.2.5", "1.2.4", "is not in the checkout"),
     ],
 )
-def test_check_tag_refuses_anything_but_a_release_tag(
-    tagged_repo: Path,
-    event: str,
-    ref_type: str,
-    ref: str,
-    release_tag: str,
-    prerelease: str,
-    ok: bool,
+def test_check_tag_requires_a_release_tag_on_the_run_commit(
+    tagged_repo: Path, tag: str, run_commit: str, error: str | None
 ) -> None:
-    _git(tagged_repo, "checkout", "-q", "--detach", ref)
     step = _step("check-tag", "Check release tag")
+    assert step["env"] == {"TAG": TAG}
     result = subprocess.run(
         ["bash", "-e", "-c", step["run"]],
         cwd=tagged_repo,
-        env={
-            **os.environ,
-            "GITHUB_REF_TYPE": ref_type,
-            "GITHUB_REF_NAME": ref,
-            "EVENT_NAME": event,
-            "RELEASE_TAG": release_tag,
-            "PRERELEASE": prerelease,
-        },
+        env={**os.environ, "TAG": tag, "GITHUB_SHA": _rev(tagged_repo, run_commit)},
         capture_output=True,
         check=False,
         text=True,
     )
-    assert (result.returncode == 0) == ok, result.stdout + result.stderr
+    assert (result.returncode == 0) == (error is None), result.stdout + result.stderr
+    if error:
+        assert error in result.stdout
 
 
 # ---------------------------------------------------------------------------

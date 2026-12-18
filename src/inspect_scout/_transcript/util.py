@@ -284,33 +284,6 @@ def union_transcript_contents(
     )
 
 
-def resolve_timelines_and_filter_events(
-    transcript: Transcript, content: TranscriptContent
-) -> Transcript:
-    """Post-process a loaded transcript for timeline requests."""
-    # Fallback: older eval logs don't store timelines, so build
-    # from events.
-    if content.timeline is not None and not transcript.timelines and transcript.events:
-        from inspect_ai.event import timeline_build
-
-        raw_timeline = timeline_build(transcript.events)
-        timelines = filter_timelines([raw_timeline], content.timeline)
-        transcript = transcript.model_copy(update={"timelines": timelines})
-
-    # Filter events back down to what the scanner requested
-    # (we loaded "all" above only for timeline resolution).
-    if (
-        content.timeline is not None
-        and content.events is not None
-        and content.events != "all"
-    ):
-        transcript = transcript.model_copy(
-            update={"events": filter_list(transcript.events, content.events)}
-        )
-
-    return transcript
-
-
 def filter_transcript(transcript: Transcript, content: TranscriptContent) -> Transcript:
     """Filter a transcript based on specified content filters.
 

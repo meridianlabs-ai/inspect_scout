@@ -53,7 +53,6 @@ from ...._util.duckdb import (
     relation_columns,
     to_arrow_table,
 )
-from ..._interactive import matching_files, run_sync
 from ..schema import CONTENT_COLUMNS
 from .index_cache import get_index_cache_path, load_cached_index, save_index_cache
 from .migration import migrate_table
@@ -337,24 +336,7 @@ async def init_index_table(
     """
     MAX_RETRIES = 3
     idx_files = await _discover_index_files(storage)
-    try:
-        return await run_sync(_load_index_table, conn, storage, table_name, idx_files)
-    except duckdb.IOException as e:
-        if _is_missing_index_file(e) and _retry_count < MAX_RETRIES:
-            # File was deleted by concurrent operation - rediscover and retry
-            logger.warning(
-                f"Index file access failed (attempt {_retry_count + 1}), retrying"
-            )
-            return await init_index_table(conn, storage, table_name, _retry_count + 1)
-        raise
 
-
-def _load_index_table(
-    conn: duckdb.DuckDBPyConnection,
-    storage: IndexStorage,
-    table_name: str,
-    idx_files: list[str],
-) -> int:
     if not idx_files:
         # No index files - create empty table
         conn.execute(f"""
@@ -388,7 +370,13 @@ def _load_index_table(
                 f"CREATE TABLE {quote_identifier(table_name)} AS "
                 f"SELECT * FROM {quote_identifier(source_view)}"
             )
-    except duckdb.IOException:
+    except duckdb.IOException as e:
+        if _is_missing_index_file(e) and _retry_count < MAX_RETRIES:
+            # File was deleted by concurrent operation - rediscover and retry
+            logger.warning(
+                f"Index file access failed (attempt {_retry_count + 1}), retrying"
+            )
+            return await init_index_table(conn, storage, table_name, _retry_count + 1)
         raise
     except duckdb.Error as e:
         if not _is_unreadable_parquet(e):
@@ -477,11 +465,14 @@ async def _discover_index_files(storage: IndexStorage) -> list[str]:
     """
     index_dir = storage.index_dir_path()
 
-    try:
-        all_idx_files = await matching_files(index_dir, "*" + INDEX_EXTENSION)
-    except FileNotFoundError:
-        # Index directory doesn't exist yet
-        return []
+    async with AsyncFilesystem() as fs:
+        try:
+            all_idx_files = [
+                uri async for uri in fs.iter_files(index_dir, "*" + INDEX_EXTENSION)
+            ]
+        except FileNotFoundError:
+            # Index directory doesn't exist yet
+            return []
 
     if not all_idx_files:
         return []

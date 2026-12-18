@@ -137,7 +137,7 @@ When you open a result in `scout view`, Scout uses the scanner's filters to read
 
 The standalone viewer checks the 8 MiB limit **before** applying the scanner's filters. It checks the whole uncompressed sample in an `.eval` log or the transcript's stored content in a database. For example, a messages-only scanner cannot show the input from a 40 MiB sample even if the messages alone would fit.
 
-For a remote `.eval` log, the viewer reads the ZIP directory and the requested member in place, skipping the scan's whole-file cache. The limit covers the sample. Reading the index and ZIP directory can transfer additional data.
+For remote `.eval` logs, Scout's file cache can download the entire log before checking the sample size. The limit applies to the uncompressed sample. Reading and parsing a large input can temporarily delay other viewer requests.
 
 A test sample containing many short messages used about 235 MiB of additional memory at that limit. Actual memory use depends on the content, including how much data is shared between events. If the source is missing, too large or unsupported (including a JSON log), the result stays visible with an explanation in place of the input.
 

@@ -12,7 +12,6 @@ from inspect_ai.event._validate import validate_chat_messages
 from inspect_ai.log import EventsData, expand_events
 from pydantic import JsonValue
 
-from .._interactive import run_sync
 from ..types import (
     EventFilter,
     MessageFilter,
@@ -178,7 +177,7 @@ async def load_filtered_transcript(
                 metadata=metadata,
                 on_early_exit=on_early_exit,
             )
-        return await run_sync(_resolve_attachments, transcript, attachment_refs)
+        return _resolve_attachments(transcript, attachment_refs)
     except ijson.JSONError:
         return await _load_with_json5_fallback(
             sample_bytes, t, messages, events, metadata=metadata
@@ -200,16 +199,6 @@ async def _load_with_json5_fallback(
             io_source.write(chunk)
     else:
         io_source = sample_bytes
-    return await run_sync(_parse_json5, io_source, t, messages, events, metadata)
-
-
-def _parse_json5(
-    io_source: IO[bytes],
-    t: TranscriptInfo,
-    messages: MessageFilter,
-    events: EventFilter,
-    metadata: bool,
-) -> Transcript:
     io_source.seek(0)
     data = json.load(io.TextIOWrapper(io_source, encoding="utf-8"))
     message_pool, call_pool = _pools_from_dict(data)
@@ -369,10 +358,9 @@ async def _parse_and_filter(
     last_prefix = ""
     current_section = _SECTION_OTHER
 
+    early_exit = False
     async with aclosing(json_event_batches(sample_json, ijson)) as batches:
-
-        def consume(batch: list[tuple[str, str, Any]]) -> bool:
-            nonlocal last_prefix, current_section, target_coro
+        async for batch in batches:
             for prefix, event, value in batch:
                 if prefix == "" and event == "map_key":
                     pending_fields.discard(value)
@@ -387,7 +375,8 @@ async def _parse_and_filter(
                 ):
                     if on_early_exit is not None:
                         on_early_exit()
-                    return True
+                    early_exit = True
+                    break
 
                 # HOT PATH: this classification runs 56M+ times per large parse. Avoid
                 # string slicing, startswith, or any allocation in common paths.
@@ -509,10 +498,7 @@ async def _parse_and_filter(
                 elif current_section == _SECTION_CALL_POOL and call_pool_coros:
                     for coro in call_pool_coros:
                         coro.send((prefix, event, value))
-            return False
-
-        async for batch in batches:
-            if await run_sync(consume, batch):
+            if early_exit:
                 break
 
     return (

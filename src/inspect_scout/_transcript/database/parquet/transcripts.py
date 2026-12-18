@@ -4,7 +4,6 @@ import json
 import os
 import tempfile
 import uuid
-from collections.abc import Iterator
 from datetime import datetime, timezone
 from logging import getLogger
 from pathlib import Path
@@ -27,10 +26,7 @@ from upath import UPath
 from inspect_scout._display._display import display
 from inspect_scout._scanspec import ScanTranscripts
 from inspect_scout._transcript.database.factory import transcripts_from_db_snapshot
-from inspect_scout._transcript.util import (
-    LazyJSONDict,
-    resolve_timelines_and_filter_events,
-)
+from inspect_scout._transcript.util import LazyJSONDict
 from inspect_scout._util._json import to_json_str_compact
 from inspect_scout._util.filesystem import ensure_filesystem_dependencies
 
@@ -49,7 +45,6 @@ from ...._util.duckdb import (
     restrict_external_access,
     to_arrow_table,
 )
-from ..._interactive import matching_files, run_sync, select_rows
 from ...json.load_filtered import load_filtered_transcript
 from ...transcripts import (
     Transcripts,
@@ -267,20 +262,6 @@ class ParquetTranscriptsDB(TranscriptsDB):
         if self._conn is not None:
             return
 
-        await run_sync(self._connect_duckdb)
-        await self._create_transcripts_table()
-        if self._read_only:
-            self._allowed_parquet_paths = set(await self._discover_parquet_files())
-            await run_sync(self._restrict_access)
-
-    def _restrict_access(self) -> None:
-        assert self._conn is not None
-        restrict_external_access(
-            self._conn,
-            allowed_paths=sorted(self._allowed_parquet_paths),
-        )
-
-    def _connect_duckdb(self) -> None:
         with trace_action(
             logger,
             "Scout DuckDB Init",
@@ -323,11 +304,21 @@ class ParquetTranscriptsDB(TranscriptsDB):
             fs=self._fs,
         )
 
+        # Discover and register Parquet files
+        await self._create_transcripts_table()
+
+        if self._read_only:
+            self._allowed_parquet_paths = set(await self._discover_parquet_files())
+            restrict_external_access(
+                self._conn,
+                allowed_paths=sorted(self._allowed_parquet_paths),
+            )
+
     @override
     async def disconnect(self) -> None:
         """Close DuckDB connection and cleanup resources."""
         if self._conn is not None:
-            await run_sync(self._conn.close)
+            self._conn.close()
             self._conn = None
 
         if self._fs is not None:
@@ -432,10 +423,6 @@ class ParquetTranscriptsDB(TranscriptsDB):
         Yields:
             TranscriptInfo instances (metadata only, no content).
         """
-        for info in await select_rows(self._select(query)):
-            yield info
-
-    def _select(self, query: Query | None) -> Iterator[TranscriptInfo]:
         assert self._conn is not None
         query = query or Query()
 
@@ -693,14 +680,19 @@ class ParquetTranscriptsDB(TranscriptsDB):
                 metadata=t.metadata,
             )
 
-        def read_content() -> dict[str, str | None] | None:
-            assert self._conn is not None
+        with trace_action(
+            logger, "Scout Parquet Read", f"Reading from {t.transcript_id}"
+        ):
             # Determine which columns we need to read
             need_messages = content.messages is not None
             need_timelines = content.timeline is not None
             # Stored timelines reference events by UUID, so resolving them
             # needs the events even when none were requested.
             need_events = content.events is not None or need_timelines
+
+            if not need_messages and not need_events and max_bytes is None:
+                # No content needed - use model_construct to preserve LazyJSONDict
+                return transcript_no_content()
 
             # Build column list for SELECT
             columns = []
@@ -714,9 +706,6 @@ class ParquetTranscriptsDB(TranscriptsDB):
             if need_events:
                 columns.append("events_data")
 
-            if not columns and max_bytes is None:
-                return None
-
             # First, get the filename from the index table (fast indexed lookup)
             filename_result = fetch_one(
                 self._conn,
@@ -725,8 +714,8 @@ class ParquetTranscriptsDB(TranscriptsDB):
             )
 
             if not filename_result:
-                # Transcript not found in metadata table
-                return None
+                # Transcript not found in metadata table - use model_construct to preserve LazyJSONDict
+                return transcript_no_content()
 
             # Now read content from just that specific file (targeted I/O)
             # This avoids scanning all files - only reads from the one file containing this transcript
@@ -743,7 +732,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
                     )
 
             if not columns:
-                return None
+                return transcript_no_content()
 
             # Try optimistic read first (fast path for files with all columns)
             try:
@@ -764,7 +753,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
 
                 if not columns_read:
                     # No content columns available - return empty content
-                    return None
+                    return transcript_no_content()
 
                 # Retry with only available columns
                 sql = (
@@ -778,21 +767,28 @@ class ParquetTranscriptsDB(TranscriptsDB):
                 )
 
             if not result:
-                # Transcript not found
-                return None
-
-            return dict(zip(columns_read, result, strict=True))
-
-        with trace_action(
-            logger, "Scout Parquet Read", f"Reading from {t.transcript_id}"
-        ):
-            data = await run_sync(read_content)
-            if data is None:
+                # Transcript not found - use model_construct to preserve LazyJSONDict
                 return transcript_no_content()
-            messages_json = data.get("messages")
-            events_json = data.get("events")
-            events_data_json = data.get("events_data")
-            timelines_json = data.get("timelines")
+
+            # Extract column values based on which columns were actually read
+            messages_json: str | None = None
+            events_json: str | None = None
+            timelines_json: str | None = None
+            events_data_json: str | None = None
+
+            col_idx = 0
+            if "messages" in columns_read:
+                messages_json = result[col_idx]
+                col_idx += 1
+            if "events" in columns_read:
+                events_json = result[col_idx]
+                col_idx += 1
+            if "timelines" in columns_read:
+                timelines_json = result[col_idx]
+                col_idx += 1
+            if "events_data" in columns_read:
+                events_data_json = result[col_idx]
+                col_idx += 1
 
             # Stream combined JSON construction
             async def stream_content_bytes() -> AsyncIterator[bytes]:
@@ -844,9 +840,34 @@ class ParquetTranscriptsDB(TranscriptsDB):
                 metadata=content.metadata is not False,
             )
 
-            return await run_sync(
-                resolve_timelines_and_filter_events, transcript, content
-            )
+            # Fallback: if timelines were requested but not stored, build from events
+            if (
+                content.timeline is not None
+                and not transcript.timelines
+                and transcript.events
+            ):
+                from inspect_ai.event import timeline_build
+
+                from ...util import filter_timelines
+
+                raw_timeline = timeline_build(transcript.events)
+                timelines = filter_timelines([raw_timeline], content.timeline)
+                transcript = transcript.model_copy(update={"timelines": timelines})
+
+            # Filter events back down to what the scanner requested
+            # (we loaded "all" above only for timeline resolution).
+            if (
+                content.timeline is not None
+                and content.events is not None
+                and content.events != "all"
+            ):
+                from ...util import filter_list
+
+                transcript = transcript.model_copy(
+                    update={"events": filter_list(transcript.events, content.events)}
+                )
+
+            return transcript
 
     @override
     async def read_messages_events(
@@ -1454,7 +1475,26 @@ class ParquetTranscriptsDB(TranscriptsDB):
         assert self._conn is not None
 
         with trace_action(logger, "Scout Parquet Index", f"Indexing {self._location}"):
-            await run_sync(self._drop_transcripts_tables)
+            # Drop existing structures
+            # DuckDB is type-strict: DROP TABLE IF EXISTS fails on VIEW and vice versa
+            # Use try/except to handle both cases
+            try:
+                self._conn.execute("DROP TABLE IF EXISTS transcripts")
+            except duckdb.CatalogException:
+                pass
+            try:
+                self._conn.execute("DROP VIEW IF EXISTS transcripts")
+            except duckdb.CatalogException:
+                pass
+            if self._migration_source_view is not None:
+                drop_view(self._conn, self._migration_source_view)
+                self._migration_source_view = None
+            if self._parquet_source_view is not None:
+                drop_view(self._conn, self._parquet_source_view)
+                self._parquet_source_view = None
+            self._conn.execute("DROP TABLE IF EXISTS transcript_index")
+            self._allowed_parquet_paths = set()
+
             # Decision point: use index files if available, otherwise scan parquet
             idx_files: list[str] = []
             if self._index_storage is not None:
@@ -1473,34 +1513,8 @@ class ParquetTranscriptsDB(TranscriptsDB):
                 # Initialize from parquet files (warning is issued inside if files exist)
                 await self._init_from_parquet(warn_missing_index=should_check)
 
-            await run_sync(self._read_table_columns)
-
-    def _read_table_columns(self) -> None:
-        assert self._conn is not None
-        self._index_columns = relation_columns(self._conn, "transcript_index")
-        self._transcript_columns = relation_columns(self._conn, "transcripts")
-
-    def _drop_transcripts_tables(self) -> None:
-        assert self._conn is not None
-        # Drop existing structures
-        # DuckDB is type-strict: DROP TABLE IF EXISTS fails on VIEW and vice versa
-        # Use try/except to handle both cases
-        try:
-            self._conn.execute("DROP TABLE IF EXISTS transcripts")
-        except duckdb.CatalogException:
-            pass
-        try:
-            self._conn.execute("DROP VIEW IF EXISTS transcripts")
-        except duckdb.CatalogException:
-            pass
-        if self._migration_source_view is not None:
-            drop_view(self._conn, self._migration_source_view)
-            self._migration_source_view = None
-        if self._parquet_source_view is not None:
-            drop_view(self._conn, self._parquet_source_view)
-            self._parquet_source_view = None
-        self._conn.execute("DROP TABLE IF EXISTS transcript_index")
-        self._allowed_parquet_paths = set()
+            self._index_columns = relation_columns(self._conn, "transcript_index")
+            self._transcript_columns = relation_columns(self._conn, "transcripts")
 
     async def _init_from_index(self, check_coverage: bool = False) -> None:
         """Initialize from index files (fast path).
@@ -1521,23 +1535,6 @@ class ParquetTranscriptsDB(TranscriptsDB):
         # Load index files into transcript_index table
         row_count = await init_index_table(self._conn, self._index_storage)
 
-        await run_sync(self._create_indexed_tables, row_count)
-        if row_count == 0:
-            return
-
-        # Check for unindexed parquet files BEFORE applying query filter
-        # (must compare against full index, not filtered subset)
-        if check_coverage:
-            await self._check_index_coverage()
-
-        # Apply pre-filter query if provided (rare case)
-        if self._query and (
-            self._query.where or self._query.shuffle or self._query.limit
-        ):
-            await run_sync(self._apply_query_filter_to_tables)
-
-    def _create_indexed_tables(self, row_count: int) -> None:
-        assert self._conn is not None
         if row_count == 0:
             self._create_empty_structures()
             return
@@ -1563,6 +1560,17 @@ class ParquetTranscriptsDB(TranscriptsDB):
         self._conn.execute("""
             CREATE TABLE transcripts AS SELECT * FROM transcript_index
         """)
+
+        # Check for unindexed parquet files BEFORE applying query filter
+        # (must compare against full index, not filtered subset)
+        if check_coverage:
+            await self._check_index_coverage()
+
+        # Apply pre-filter query if provided (rare case)
+        if self._query and (
+            self._query.where or self._query.shuffle or self._query.limit
+        ):
+            self._apply_query_filter_to_tables()
 
     def _ensure_index_schema(self) -> None:
         """Add missing schema columns to transcript_index table."""
@@ -1598,12 +1606,6 @@ class ParquetTranscriptsDB(TranscriptsDB):
             # Standard path: discover parquet files
             file_paths = await self._discover_parquet_files()
 
-        await run_sync(self._create_parquet_tables, file_paths, warn_missing_index)
-
-    def _create_parquet_tables(
-        self, file_paths: list[str], warn_missing_index: bool
-    ) -> None:
-        assert self._conn is not None
         # Handle empty case - no warning needed for empty databases
         if not file_paths:
             self._create_empty_structures()
@@ -1899,9 +1901,13 @@ class ParquetTranscriptsDB(TranscriptsDB):
                 location_path.mkdir(parents=True, exist_ok=True)
                 return []
 
-        return await matching_files(
-            self._location, PARQUET_TRANSCRIPTS_GLOB, recursive=True
-        )
+        async with AsyncFilesystem() as fs:
+            return [
+                uri
+                async for uri in fs.iter_files(
+                    self._location, PARQUET_TRANSCRIPTS_GLOB, recursive=True
+                )
+            ]
 
     def _have_transcript(self, transcript_id: str) -> bool:
         return transcript_id in (self._transcript_ids or set())
@@ -2233,17 +2239,13 @@ class ParquetTranscriptsDB(TranscriptsDB):
         """
         assert self._conn is not None
 
-        actual_files = await self._discover_parquet_files()
-        await run_sync(self._warn_unindexed_files, actual_files)
-
-    def _warn_unindexed_files(self, actual_files: list[str]) -> None:
-        assert self._conn is not None
         # Get filenames from loaded index (already in memory)
         result = self._conn.execute(
             "SELECT DISTINCT filename FROM transcript_index"
         ).fetchall()
         indexed_filenames = {row[0] for row in result}
 
+        actual_files = await self._discover_parquet_files()
         # Match the paths returned by fsspec discovery, including "~/"
         # and "file:" locations. Resolve the directory once per listing.
         location = self._location

@@ -15,8 +15,6 @@ from ijson.utils import (
 )
 from inspect_ai._util.async_bytes_reader import AsyncBytesReader
 
-from .._interactive import run_sync
-
 # Public constants / prefixes
 ATTACHMENT_PREFIX = "attachment://"
 ATTACHMENT_PREFIX_LEN = len(ATTACHMENT_PREFIX)
@@ -337,15 +335,6 @@ async def json_event_batches(
     """
     events = ijson.sendable_list()
     parser = backend.parse_coro(events, use_float=True)
-
-    def feed(chunk: bytes) -> bool:
-        # StopIteration must be handled before returning from a worker.
-        try:
-            parser.send(chunk)
-        except StopIteration:
-            return True
-        return not chunk
-
     # ijson's C reader hands control back before its first read and after each
     # read that completed no event; so does this, so a source that never waits
     # still lets a cancellation in where it did
@@ -354,7 +343,10 @@ async def json_event_batches(
         chunk = await reader.read(_READ_SIZE)
         try:
             # an empty read ends the parse, as it does in ijson's own readers
-            ended = await run_sync(feed, chunk)
+            parser.send(chunk)
+            ended = not chunk
+        except StopIteration:
+            ended = True
         except BaseException:
             # the traceback keeps this frame alive through a caller's fallback
             # parse: don't let it hold what the read parsed, which is not

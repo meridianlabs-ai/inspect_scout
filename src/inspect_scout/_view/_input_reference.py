@@ -12,10 +12,9 @@ from .._scanner.result import _serialize_input
 from .._scanresults import (
     _InputReferenceNotFound,
     _InvalidInputContent,
-    _read_input_reference,
+    resolve_input_reference_async,
 )
 from .._scanspec import ScanTranscripts
-from .._transcript._interactive import interactive_read
 from .._transcript.types import Transcript, TranscriptTooLargeError
 
 logger = getLogger(__name__)
@@ -92,13 +91,12 @@ async def resolve_standalone_input(
         content = row.get("input_content")
         if content is not None and (not isinstance(content, str) or not content):
             raise _InvalidInputContent("expected nonempty JSON in input_content")
-        async with interactive_read():
-            transcript = await _read_input_reference(
-                row,
-                transcripts=location,
-                max_bytes=MAX_INPUT_BYTES,
-                source_type="database" if location else "eval_log",
-            )
+        transcript = await resolve_input_reference_async(
+            row,
+            transcripts=location,
+            max_bytes=MAX_INPUT_BYTES,
+            source_type="database" if location else "eval_log",
+        )
         return await anyio.to_thread.run_sync(_serialize_transcript, transcript)
     except _InvalidInputContent as ex:
         raise InputReferenceUnavailable(

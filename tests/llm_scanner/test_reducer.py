@@ -885,22 +885,32 @@ class TestAggregateResults:
     @pytest.mark.anyio
     @pytest.mark.parametrize(
         ("timeline", "span_ids"),
-        [(False, [None, None, None]), (True, ["span-a", "span-a", "span-b"])],
+        [
+            (False, [None, None, None, None]),
+            (True, ["span-a", "span-a", "span-b", "span-b"]),
+        ],
     )
     async def test_resultset_answer_joins_segment_findings(
         self, timeline: bool, span_ids: list[str | None]
     ) -> None:
-        """Each segment's findings join one single-level resultset, unreduced."""
+        """Each segment's findings join one single-level resultset, unreduced.
+
+        Labeled groups stay intact and the segments' metadata is kept.
+        """
         cite = Reference(type="message", cite="[M1]", id="m1")
+        stop = {"stop_reason": "tool_calls"}
         segments = [
             as_resultset(
                 [
                     Result(value=True, label="a", explanation="x", references=[cite]),
-                    Result(value=False, label="b"),
+                    Result(value=None, label="b"),
                 ]
-            ),
+            ).model_copy(update={"metadata": stop}),
             as_resultset([]),
             as_resultset([Result(value=True, label="a")]),
+            as_resultset([Result(value=True, label="inside")]).model_copy(
+                update={"label": "group"}
+            ),
         ]
 
         out = await aggregate_results(
@@ -911,14 +921,41 @@ class TestAggregateResults:
         )
 
         assert out.type == "resultset"
-        entries = [Result.model_validate(e) for e in cast(list[Any], out.value)]
-        assert [(e.label, e.value, e.type) for e in entries] == [
-            ("a", True, None),
-            ("b", False, None),
-            ("a", True, None),
+        assert out.metadata == stop
+        assert isinstance(out.value, list)
+        entries = [
+            Result.model_validate({"value": None, **e})
+            for e in out.value
+            if isinstance(e, dict)
         ]
+        assert [(e.label, e.type) for e in entries] == [
+            ("a", None),
+            ("b", None),
+            ("a", None),
+            ("group", "resultset"),
+        ]
+        assert [e.value for e in entries[:3]] == [True, None, True]
         assert entries[0].explanation == "x"
         assert entries[0].references == [cite]
+
+    @pytest.mark.anyio
+    async def test_resultset_answer_joins_segment_parsed(self) -> None:
+        """The joined resultset's parsed models are the segments' in order."""
+        segments = [
+            as_resultset([Result(value=True, label=label)]).model_copy(
+                update={"parsed": [_Finding(label=label)]}
+            )
+            for label in ("a", "b")
+        ]
+
+        out = await aggregate_results(
+            results=[(None, segment) for segment in segments],
+            timeline=False,
+            answer=AnswerStructured(type=list[_Finding]),
+            reducer=None,
+        )
+
+        assert out.parsed == [_Finding(label="a"), _Finding(label="b")]
 
     @pytest.mark.anyio
     async def test_plain_multi_segment_uses_reducer(self) -> None:

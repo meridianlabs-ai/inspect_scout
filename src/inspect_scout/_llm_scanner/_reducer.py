@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Hashable
 from functools import partial
 from typing import NamedTuple, cast, get_args, get_origin
 
+from inspect_ai._util.json import jsonable_python
 from inspect_ai.model import (
     CachePolicy,
     ChatMessage,
@@ -460,11 +461,37 @@ async def reduce_timeline_results(
     return as_resultset(per_span)
 
 
-def _resultset_entries(result: Result) -> list[Result]:
-    """The findings in one segment's result: its entries if it is a resultset."""
-    if result.type == "resultset" and isinstance(result.value, list):
-        return [Result.model_validate(entry) for entry in result.value]
-    return [result]
+def _is_segment_resultset(result: Result) -> bool:
+    """Whether a segment's result is its own unlabeled list of findings.
+
+    A labeled resultset is a named group, kept whole as one finding.
+    """
+    return result.type == "resultset" and result.label is None
+
+
+def _join_segment_resultsets(results: list[Result]) -> Result:
+    """Join the segments' findings into one single-level resultset."""
+    parsed = [
+        r.parsed
+        for r in results
+        if _is_segment_resultset(r) and isinstance(r.parsed, list)
+    ]
+    return Result(
+        value=[
+            entry
+            for r in results
+            for entry in (
+                r.value
+                if _is_segment_resultset(r) and isinstance(r.value, list)
+                else [jsonable_python(r)]
+            )
+        ],
+        type="resultset",
+        metadata=_merge_metadata(results),
+        parsed=[p for ps in parsed for p in ps]
+        if len(parsed) == len(results)
+        else None,
+    )
 
 
 async def aggregate_results(
@@ -512,7 +539,7 @@ async def aggregate_results(
         )
 
     if is_resultset_answer(answer):
-        return as_resultset([entry for r in flat for entry in _resultset_entries(r)])
+        return _join_segment_resultsets(flat)
 
     effective_reducer = reducer or default_reducer(answer, cache)
     return await effective_reducer(flat)

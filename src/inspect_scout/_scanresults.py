@@ -712,7 +712,8 @@ def _expand_resultset_rows(
     # from json_normalize, which flattens dict values into value.* columns,
     # drops empty dicts, leaves dict rows' value as NaN when dict and scalar
     # values mix, and has no value column at all when every value is null
-    # (a null value is stored by omitting the key).
+    # (a null value is stored by omitting the key). pandas infers the dtype
+    # from the values, as it does for json_normalize's column.
     result_fields = result_fields.drop(
         columns=[
             col
@@ -720,14 +721,11 @@ def _expand_resultset_rows(
             if col == "value" or col.startswith("value.")
         ]
     )
-    values = [
-        result.get("value") if isinstance(result, dict) else None
-        for result in expanded["value"]
-    ]
-    # Object dtype keeps None as None (not NaN beside numbers); string-only
-    # values keep pandas' string dtype.
     result_fields["value"] = pd.Series(
-        values, dtype=None if all(isinstance(v, str) for v in values) else object
+        [
+            result.get("value") if isinstance(result, dict) else None
+            for result in expanded["value"]
+        ]
     )
 
     # Drop the old result-related columns from expanded dataframe

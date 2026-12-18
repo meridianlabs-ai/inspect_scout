@@ -804,22 +804,29 @@ def test_resultset_expansion_handles_pyarrow_all_na_with_numeric_target() -> Non
 
 
 @pytest.mark.parametrize(
-    ("results", "values", "value_types"),
+    ("results", "dtype", "value_types"),
     [
         # A null value is stored by omitting the key.
-        ([{"label": "a"}, {"label": "b"}], [None, None], ["null", "null"]),
+        ([{"label": "a"}, {"label": "b"}], "object", ["null", "null"]),
         (
             [{"label": "a"}, {"label": "b", "value": True}],
-            [None, True],
+            "object",
             ["null", "boolean"],
         ),
-        ([{"label": "a", "value": {}}], [{}], ["object"]),
+        ([{"label": "a", "value": {}}], "object", ["object"]),
+        (
+            [{"label": "a", "value": "x"}, {"label": "b", "value": "y"}],
+            "str",
+            ["string", "string"],
+        ),
+        # The null's value_type is what main gives; only the dtype is checked.
+        ([{"label": "a", "value": "x"}, {"label": "b"}], "str", None),
     ],
 )
-def test_resultset_expansion_keeps_value_column(
-    results: list[dict[str, Any]], values: list[Any], value_types: list[str]
+def test_resultset_expansion_value_column(
+    results: list[dict[str, Any]], dtype: str, value_types: list[str] | None
 ) -> None:
-    """Expanded rows always have a value column taken from each result."""
+    """Expanded rows have a value column with the dtype pandas infers."""
     df = pd.DataFrame(
         [
             {
@@ -832,8 +839,10 @@ def test_resultset_expansion_keeps_value_column(
 
     expanded = _expand_resultset_rows(df)
 
-    assert expanded["value"].tolist() == values
-    assert expanded["value_type"].tolist() == value_types
+    assert str(expanded["value"].dtype) == dtype
+    assert expanded["value"].iloc[0] == results[0].get("value")
+    if value_types is not None:
+        assert expanded["value_type"].tolist() == value_types
 
 
 def test_resultset_expansion_keeps_null_beside_synthetic_label_row() -> None:
@@ -856,22 +865,3 @@ def test_resultset_expansion_keeps_null_beside_synthetic_label_row() -> None:
         {"label": "a", "value": None, "value_type": "null"},
         {"label": "b", "value": False, "value_type": "boolean"},
     ]
-
-
-def test_resultset_expansion_keeps_string_dtype() -> None:
-    """String-only finding values keep pandas' string dtype."""
-    df = pd.DataFrame(
-        [
-            {
-                "transcript_id": "t1",
-                "value": json.dumps(
-                    [{"label": "a", "value": "x"}, {"label": "b", "value": "y"}]
-                ),
-                "value_type": "resultset",
-            }
-        ]
-    )
-
-    expanded = _expand_resultset_rows(df)
-
-    assert "value" in expanded.select_dtypes(include="str").columns

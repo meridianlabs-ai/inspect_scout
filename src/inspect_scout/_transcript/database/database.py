@@ -85,11 +85,7 @@ class TranscriptsView(abc.ABC):
     async def read_one(
         self, transcript_id: str, content: TranscriptContent, max_bytes: int | None
     ) -> Transcript | None:
-        """Open a fresh view for one lookup and close it before returning.
-
-        Bounded readers can keep the entire connection on a worker. General
-        sources such as log directories use the streaming view interface.
-        """
+        """Look up a transcript on a fresh view, closing it before returning."""
         query = Query(where=[Column("transcript_id") == transcript_id])
         async with self:
             # Exhaust the index so it closes here, in the task that opened it.

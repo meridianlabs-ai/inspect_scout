@@ -1,9 +1,10 @@
-"""Standalone adapter failure handling for reference inputs."""
+"""Standalone viewer resolution of reference inputs."""
 
 import io
 import json
 import uuid
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,7 +13,6 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from inspect_ai._util._async import tg_collect
-from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai.log import read_eval_log_sample_summaries_async
 from inspect_scout._scanspec import ScanTranscripts
 from inspect_scout._transcript.eval_log import EvalLogTranscriptsView
@@ -154,70 +154,76 @@ async def test_database_size_notice(
     assert "before filtering" in error.value.message
 
 
+@pytest.fixture
+def remote_log() -> Iterator[UPath]:
+    remote = UPath(f"memory://{uuid.uuid4().hex}") / LOG.name
+    try:
+        yield remote
+    finally:
+        remote.parent.rmdir(recursive=True)
+
+
+def _padded_log() -> bytes:
+    # Move the sample to a new offset and make a full copy easy to detect.
+    updated = io.BytesIO()
+    with zipfile.ZipFile(LOG) as src, zipfile.ZipFile(updated, "w") as dest:
+        dest.writestr("padding", b"x" * (1024 * 1024))
+        for name in src.namelist():
+            data = src.read(name)
+            if name == "samples/1_epoch_1.json":
+                payload = json.loads(data)
+                payload["messages"][0]["content"] = "replacement"
+                data = json.dumps(payload).encode()
+            dest.writestr(name, data)
+    return updated.getvalue()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("oversized", [False, True])
 async def test_remote_reference_does_not_download_log(
-    monkeypatch: pytest.MonkeyPatch, oversized: bool
+    remote_log: UPath, monkeypatch: pytest.MonkeyPatch, oversized: bool
 ) -> None:
     sample = (await read_eval_log_sample_summaries_async(str(LOG)))[0]
-    remote = UPath(f"memory://{uuid.uuid4().hex}") / LOG.name
-    remote.write_bytes(LOG.read_bytes())
+    size = remote_log.write_bytes(_padded_log())
     monkeypatch.delenv("SCOUT_DISABLE_REMOTE_FILE_CACHE", raising=False)
-    if oversized:
-        monkeypatch.setattr(_input_reference, "MAX_INPUT_BYTES", 1)
-    row = {
-        "input_storage": "reference",
+    fields = {
         "transcript_id": sample.uuid,
-        "transcript_source_uri": remote.as_posix(),
+        "transcript_source_uri": remote_log.as_posix(),
     }
-    try:
-        with patch.object(
-            AsyncFilesystem, "get_file", side_effect=AssertionError
-        ) as copy:
-            if oversized:
-                with pytest.raises(InputReferenceUnavailable) as error:
-                    await resolve_standalone_input(Request({"type": "http"}), row, None)
-                assert error.value.reason == "too_large"
-            else:
-                assert (
-                    await resolve_standalone_input(Request({"type": "http"}), row, None)
-                ).input
-            copy.assert_not_called()
-    finally:
-        remote.parent.rmdir(recursive=True)
+    # The in-memory filesystem shares a single file object across opens.
+    with remote_log.open("rb") as file:
+        read = file.read
+        transferred = 0
+
+        def count_bytes(n: int = -1) -> bytes:
+            nonlocal transferred
+            data = read(n)
+            transferred += len(data)
+            return data
+
+        monkeypatch.setattr(file, "read", count_bytes)
+        if oversized:
+            monkeypatch.setattr(_input_reference, "MAX_INPUT_BYTES", 1)
+            with pytest.raises(InputReferenceUnavailable) as error:
+                await _resolve(**fields)
+            assert error.value.reason == "too_large"
+        else:
+            assert (await _resolve(**fields)).input
+        assert 0 < transferred < size
 
 
 @pytest.mark.asyncio
-async def test_replaced_log_uses_current_member() -> None:
+async def test_replaced_log_uses_current_member(remote_log: UPath) -> None:
     sample = (await read_eval_log_sample_summaries_async(str(LOG)))[0]
-    remote = UPath(f"memory://{uuid.uuid4().hex}") / LOG.name
-    row = {
-        "input_storage": "reference",
-        "transcript_id": sample.uuid,
-        "transcript_source_uri": remote.as_posix(),
-    }
 
     async def read() -> str:
         EvalLogTranscriptsView.clear_cache()
-        result = await resolve_standalone_input(Request({"type": "http"}), row, None)
+        result = await _resolve(
+            transcript_id=sample.uuid, transcript_source_uri=remote_log.as_posix()
+        )
         return str(json.loads(result.input)["messages"][0]["content"])
 
-    try:
-        remote.write_bytes(LOG.read_bytes())
-        original = await read()
-        # Rewrite the same URI with the sample at a different ZIP offset.
-        updated = io.BytesIO()
-        with zipfile.ZipFile(LOG) as src, zipfile.ZipFile(updated, "w") as dest:
-            dest.writestr("padding", b"x" * 65536)
-            for name in src.namelist():
-                data = src.read(name)
-                if name == f"samples/{sample.id}_epoch_{sample.epoch}.json":
-                    payload = json.loads(data)
-                    payload["messages"][0]["content"] = "replacement"
-                    data = json.dumps(payload).encode()
-                dest.writestr(name, data)
-        remote.write_bytes(updated.getvalue())
-        assert original != "replacement"
-        assert await tg_collect([read] * 4) == ["replacement"] * 4
-    finally:
-        remote.parent.rmdir(recursive=True)
+    remote_log.write_bytes(LOG.read_bytes())
+    assert await read() != "replacement"
+    remote_log.write_bytes(_padded_log())
+    assert await tg_collect([read] * 4) == ["replacement"] * 4

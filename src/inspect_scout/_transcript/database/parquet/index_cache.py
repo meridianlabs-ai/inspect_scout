@@ -141,7 +141,7 @@ def save_index_cache(
     if cache_path.exists():
         return
 
-    # Write to temp file first, then atomic rename
+    # Concurrent writers can reach COPY before either publishes the cache.
     tmp_path = cache_path.with_suffix(f".{uuid.uuid4().hex}.tmp")
 
     try:

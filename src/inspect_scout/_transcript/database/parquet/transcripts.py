@@ -294,13 +294,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
         if self._is_s3() or self._is_hf():
             self._fs = AsyncFilesystem()
 
-        # Initialize index storage for index operations
-        self._index_storage = IndexStorage.create(
-            location=self._location,
-            fs=self._fs,
-        )
-
-        # Discover and register Parquet files
+        self._index_storage = IndexStorage.create(self._location, fs=self._fs)
         await self._create_transcripts_table()
 
         if self._read_only:
@@ -319,29 +313,18 @@ class ParquetTranscriptsDB(TranscriptsDB):
             "Scout DuckDB Init",
             f"Initializing DuckDB connection for {self._location}.",
         ):
-            # Create DuckDB connection
             self._conn = duckdb.connect(":memory:")
-
-            # Disable progress bar (shows up during S3/HTTP operations)
             self._conn.execute("SET enable_progress_bar=false")
-
-            # Enable Parquet metadata caching for better performance when querying same files
-            # multiple times (e.g., SELECT for metadata, then read() for content)
+            # Metadata and content queries often read the same file.
             self._conn.execute("SET parquet_metadata_cache=true")
 
-            # Initialize filesystem and cache
-            assert self._location is not None
             if self._is_s3() or self._is_hf():
-                # Install httpfs extension for S3 support
                 self._conn.execute("INSTALL httpfs")
                 self._conn.execute("LOAD httpfs")
-
-                # Enable DuckDB's HTTP/S3 caching features for better performance
                 self._conn.execute("SET enable_http_metadata_cache=true")
                 self._conn.execute("SET http_keep_alive=true")
-                self._conn.execute("SET http_timeout=30000")  # 30 seconds
+                self._conn.execute("SET http_timeout=30000")
 
-                # auth
                 if self._is_s3():
                     self._init_s3_auth()
                 if self._is_hf():
@@ -721,7 +704,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
                 )
                 if not count:
                     return None
-                self._create_indexed_tables(count)
+                self._create_indexed_tables()
                 self._warn_unindexed_files(files.data)
             else:
                 self._create_parquet_tables(files.data, warn_missing_index=True)
@@ -747,16 +730,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
         content: TranscriptContent,
         max_bytes: int | None = None,
     ) -> Transcript:
-        """Load full transcript content using DuckDB.
-
-        Args:
-            t: TranscriptInfo identifying the transcript.
-            content: Filter for which messages/events to load.
-            max_bytes: Max content size in bytes. Raises TranscriptTooLargeError if exceeded.
-
-        Returns:
-            Full Transcript with filtered content.
-        """
+        """Read the requested content. The size limit applies before filtering."""
         with trace_action(
             logger, "Scout Parquet Read", f"Reading from {t.transcript_id}"
         ):
@@ -780,59 +754,27 @@ class ParquetTranscriptsDB(TranscriptsDB):
 
     @staticmethod
     def _no_content(t: TranscriptInfo) -> Transcript:
+        # Preserve lazy metadata and omit Parquet-only fields such as filename.
         return Transcript.model_construct(
-            transcript_id=t.transcript_id,
-            source_type=t.source_type,
-            source_id=t.source_id,
-            source_uri=t.source_uri,
-            date=t.date,
-            task_set=t.task_set,
-            task_id=t.task_id,
-            task_repeat=t.task_repeat,
-            agent=t.agent,
-            agent_args=t.agent_args,
-            model=t.model,
-            model_options=t.model_options,
-            score=t.score,
-            score_explanation=t.score_explanation,
-            success=t.success,
-            message_count=t.message_count,
-            total_time=t.total_time,
-            total_tokens=t.total_tokens,
-            error=t.error,
-            limit=t.limit,
-            trust_content=t.trust_content,
-            messages_from=t.messages_from,
-            metadata=t.metadata,
+            **{name: getattr(t, name) for name in TranscriptInfo.model_fields}
         )
 
     def _read_content(
         self, t: TranscriptInfo, content: TranscriptContent, max_bytes: int | None
     ) -> dict[str, str | None] | None:
         assert self._conn is not None
-        # Determine which columns we need to read
-        need_messages = content.messages is not None
-        need_timelines = content.timeline is not None
-        # Stored timelines reference events by UUID, so resolving them
-        # needs the events even when none were requested.
-        need_events = content.events is not None or need_timelines
-
-        # Build column list for SELECT
         columns = []
-        if need_messages:
+        if content.messages is not None:
             columns.append("messages")
-        if need_events:
-            columns.append("events")
-        if need_timelines:
+        # Stored timelines reference pooled events by UUID.
+        if content.events is not None or content.timeline is not None:
+            columns.extend(("events", "events_data"))
+        if content.timeline is not None:
             columns.append("timelines")
-        # events_data piggybacks on events — needed for pool resolution
-        if need_events:
-            columns.append("events_data")
 
         if not columns and max_bytes is None:
             return None
 
-        # First, get the filename from the index table (fast indexed lookup)
         filename_result = fetch_one(
             self._conn,
             "SELECT filename FROM transcript_index WHERE transcript_id = ?",
@@ -840,16 +782,10 @@ class ParquetTranscriptsDB(TranscriptsDB):
         )
 
         if not filename_result:
-            # Transcript not found in metadata table
             return None
 
-        # Now read content from just that specific file (targeted I/O)
-        # This avoids scanning all files - only reads from the one file containing this transcript
-        # The index stores relative filenames, so we need to construct the full path
-        relative_filename = filename_result[0]
-        full_path = self._full_parquet_path(relative_filename)
-
-        # Check size limit before loading content
+        full_path = self._full_parquet_path(filename_result[0])
+        # The size limit applies even to metadata-only requests.
         if max_bytes is not None:
             content_size = self._get_content_size(full_path, t.transcript_id)
             if content_size > max_bytes:
@@ -1542,39 +1478,25 @@ class ParquetTranscriptsDB(TranscriptsDB):
         self._transcript_columns = relation_columns(self._conn, "transcripts")
 
     async def _init_from_index(self, check_coverage: bool = False) -> None:
-        """Initialize from index files (fast path).
-
-        Creates:
-        - transcript_index TABLE with all metadata from index files
-        - transcripts TABLE (copy of transcript_index for uniform query interface)
-
-        This is the fast path used when index files exist. All metadata is loaded
-        into memory for fast queries.
-
-        Args:
-            check_coverage: Whether to check for unindexed parquet files.
-        """
         assert self._conn is not None
         assert self._index_storage is not None
-
-        # Load index files into transcript_index table
         row_count = await init_index_table(self._conn, self._index_storage)
 
-        self._create_indexed_tables(row_count)
-        if row_count and check_coverage:
+        if not row_count:
+            self._create_empty_structures()
+            return
+
+        self._create_indexed_tables()
+        # Compare on-disk files with the full index before filtering.
+        if check_coverage:
             self._warn_unindexed_files(await self._discover_parquet_files())
-        if (
-            row_count
-            and self._query
-            and (self._query.where or self._query.shuffle or self._query.limit)
+        if self._query and (
+            self._query.where or self._query.shuffle or self._query.limit
         ):
             self._apply_query_filter_to_tables()
 
-    def _create_indexed_tables(self, row_count: int) -> None:
+    def _create_indexed_tables(self) -> None:
         assert self._conn is not None
-        if row_count == 0:
-            self._create_empty_structures()
-            return
 
         self._allowed_parquet_paths = {
             self._full_parquet_path(str(row[0]))
@@ -1584,16 +1506,12 @@ class ParquetTranscriptsDB(TranscriptsDB):
             ).fetchall()
         }
 
-        # Synthesize missing schema columns as NULL
         self._ensure_index_schema()
 
-        # Create index for fast lookups
         self._conn.execute(
             "CREATE INDEX idx_transcript_id ON transcript_index(transcript_id)"
         )
 
-        # Create transcripts TABLE as copy of transcript_index
-        # This provides uniform query interface (both paths create 'transcripts')
         self._conn.execute("""
             CREATE TABLE transcripts AS SELECT * FROM transcript_index
         """)
@@ -1604,23 +1522,8 @@ class ParquetTranscriptsDB(TranscriptsDB):
         _ensure_index_schema(self._conn)
 
     async def _init_from_parquet(self, warn_missing_index: bool = True) -> None:
-        """Initialize from parquet files (legacy/slow path).
-
-        Creates:
-        - transcript_index TABLE with (transcript_id, filename) for read() lookups
-        - transcripts VIEW over parquet for memory-efficient metadata queries
-
-        This is the legacy path used when no index files exist. It's memory-efficient
-        because the VIEW queries parquet on-demand rather than loading into memory.
-
-        Args:
-            warn_missing_index: Whether to warn about missing index (default True).
-        """
-        assert self._conn is not None
-
-        # Get file paths - either from snapshot or by discovering parquet files
         if self._snapshot and self._snapshot.transcript_ids:
-            # Fast path: extract filenames from snapshot (no crawl needed)
+            # A snapshot already names every file needed for the scan.
             file_paths = sorted(
                 {
                     self._full_parquet_path(f)
@@ -1629,7 +1532,6 @@ class ParquetTranscriptsDB(TranscriptsDB):
                 }
             )
         else:
-            # Standard path: discover parquet files
             file_paths = await self._discover_parquet_files()
 
         self._create_parquet_tables(file_paths, warn_missing_index)
@@ -1638,13 +1540,10 @@ class ParquetTranscriptsDB(TranscriptsDB):
         self, file_paths: list[str], warn_missing_index: bool
     ) -> None:
         assert self._conn is not None
-        # Handle empty case - no warning needed for empty databases
         if not file_paths:
             self._create_empty_structures()
             return
 
-        # Warn about missing index only if there are parquet files
-        # (empty databases don't need an index yet)
         if warn_missing_index:
             logger.warning(
                 f"No index found for {pretty_path(self._location)}. "
@@ -1659,25 +1558,19 @@ class ParquetTranscriptsDB(TranscriptsDB):
             filename=True,
         )
 
-        # Infer exclude clause from first file
         self._exclude_clause, self._parquet_columns = self._infer_exclude_clause(
             file_paths[0]
         )
 
-        # Create transcript_index table (id + filename only)
         if self._snapshot and self._snapshot.transcript_ids:
-            # Fast path: create directly from snapshot data
             self._create_index_from_snapshot()
         else:
-            # Standard path: query parquet files
             self._create_index_from_parquet(self._parquet_source_view)
 
-        # Create index on transcript_id for fast lookups
         self._conn.execute(
             "CREATE INDEX idx_transcript_id ON transcript_index(transcript_id)"
         )
 
-        # Create transcripts VIEW for memory-efficient metadata queries
         self._create_transcripts_view(self._parquet_source_view)
 
     def _apply_query_filter_to_tables(self) -> None:
@@ -2263,14 +2156,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
         return str(filesystem(location).fs._strip_protocol(full_path))
 
     def _warn_unindexed_files(self, actual_files: list[str]) -> None:
-        """Warn if parquet files exist that aren't in the index.
-
-        Compares filenames stored in the index against actual parquet files
-        on disk. If any files are missing from the index, logs a warning.
-        """
         assert self._conn is not None
-
-        # Get filenames from loaded index (already in memory)
         result = self._conn.execute(
             "SELECT DISTINCT filename FROM transcript_index"
         ).fetchall()
@@ -2285,7 +2171,6 @@ class ParquetTranscriptsDB(TranscriptsDB):
         prefix = directory.rstrip("/") + "/"
         actual_filenames = {path.removeprefix(prefix) for path in actual_files}
 
-        # Check for unindexed files
         unindexed = actual_filenames - indexed_filenames
         if unindexed:
             logger.warning(

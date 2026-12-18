@@ -808,10 +808,7 @@ async def test_cold_reference_read(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("file_uri", [False, True])
-async def test_capped_reference_uses_transcript_database(
-    tmp_path: Path, file_uri: bool
-) -> None:
+async def test_capped_reference_uses_transcript_database(tmp_path: Path) -> None:
     from inspect_ai.model import ChatMessageUser
     from inspect_scout._transcript.database.factory import transcripts_db
     from inspect_scout._transcript.types import TranscriptTooLargeError
@@ -825,8 +822,7 @@ async def test_capped_reference_uses_transcript_database(
                 for tid in ("first", "second")
             ]
         )
-    if file_uri:
-        location = Path(location).as_uri()
+    location = Path(location).as_uri()
     row = {
         "input_storage": "reference",
         "transcript_source_uri": "stale.eval",

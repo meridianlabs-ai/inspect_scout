@@ -294,7 +294,7 @@ def _snapshot_samples(df: pd.DataFrame, sample_ids: Collection[Any]) -> pd.DataF
 
 
 class _LogFilesystem(AsyncFilesystem):
-    """AsyncFilesystem reads local ZIP ranges on workers, but stats inline."""
+    """Offload local file stats as well as ZIP range reads."""
 
     @override
     async def info(self, filename: str) -> FileInfo:
@@ -595,8 +595,7 @@ class EvalLogTranscriptsView(TranscriptsView):
             if sample is None:
                 return None
             t, member = sample
-            # A URI can be overwritten between requests. Keep its ZIP offsets
-            # local to this lookup and fetch only the selected member.
+            # Overwriting a URI invalidates cached ZIP offsets.
             reader = AsyncZipReader(fs, path)
             entry = await reader.get_member_entry(member)
             return await _read_eval_member(reader, entry, t, content, max_bytes)
@@ -609,11 +608,11 @@ class EvalLogTranscriptsView(TranscriptsView):
         df = cached_log_samples(lambda path: _read_samples([path]), info)
         if df.empty:
             return None
-        # sample_id includes the synthesized IDs used for older logs. Only
-        # normalize the selected row, without touching the shared SQLite cache.
+        # sample_id includes synthesized IDs for older logs.
         selected = df.loc[df["sample_id"] == transcript_id].head(1)
         if selected.empty:
             return None
+        # A concurrent cache clear must not close this lookup's connection.
         self._conn = sqlite3.connect(":memory:")
         try:
             selected.to_sql(TRANSCRIPTS, self._conn, index=False)
@@ -640,31 +639,22 @@ class EvalLogTranscriptsView(TranscriptsView):
         if recorder_type is EvalRecorder:
             zip_reader, entry = await self._get_zip_reader_and_entry(t)
             return await _read_eval_member(zip_reader, entry, t, content, max_bytes)
-        else:
-            events_filter = "all" if content.timeline is not None else content.events
-            # JSON format - read sample via inspect_ai and serialize
-            with trace_action(
-                logger,
-                "Scout Eval Log Read",
-                f"Reading from {t.source_uri}",
-            ):
-                id_, epoch = self._get_sample_id_and_epoch(t)
-                sample = await recorder_type.read_log_sample(t.source_uri, id_, epoch)
-                sample_bytes = sample.model_dump_json().encode("utf-8")
-                # max_bytes guards the parse only: the full sample has
-                # already been fetched into memory above.
-                if max_bytes is not None and len(sample_bytes) > max_bytes:
-                    raise TranscriptTooLargeError(
-                        t.transcript_id, len(sample_bytes), max_bytes
-                    )
-                transcript = await load_filtered_transcript(
-                    io.BytesIO(sample_bytes),
-                    t,
-                    content.messages,
-                    events_filter,
-                    metadata=content.metadata is not False,
-                )
 
+        with trace_action(
+            logger, "Scout Eval Log Read", f"Reading from {t.source_uri}"
+        ):
+            id_, epoch = self._get_sample_id_and_epoch(t)
+            sample = await recorder_type.read_log_sample(t.source_uri, id_, epoch)
+            sample_bytes = sample.model_dump_json().encode("utf-8")
+            # JSON logs already hold the full sample in memory at this point.
+            _check_sample_size(t, len(sample_bytes), max_bytes)
+            transcript = await load_filtered_transcript(
+                io.BytesIO(sample_bytes),
+                t,
+                content.messages,
+                "all" if content.timeline is not None else content.events,
+                metadata=content.metadata is not False,
+            )
         return resolve_timelines_and_filter_events(transcript, content)
 
     @override

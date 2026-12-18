@@ -234,10 +234,8 @@ def test_standalone_source_limit(
     assert body["scan_events"] is not None
 
 
-@pytest.mark.asyncio
-async def test_standalone_database_source(tmp_path: Path) -> None:
-    log = Path(shutil.copy(LOGS, tmp_path))
-    sample = (await read_eval_log_sample_summaries_async(str(log)))[0]
+async def _database_row(tmp_path: Path) -> ScanRow:
+    sample = (await read_eval_log_sample_summaries_async(str(LOGS)))[0]
     assert sample.uuid is not None
     location = tmp_path / "database"
     async with transcripts_db(str(location)) as db:
@@ -245,19 +243,23 @@ async def test_standalone_database_source(tmp_path: Path) -> None:
             [
                 Transcript(
                     transcript_id=sample.uuid,
-                    source_uri=str(log),
+                    source_uri=str(LOGS),
                     messages=[ChatMessageUser(content="from the database")],
                 )
             ]
         )
 
-    row = await anyio.to_thread.run_sync(
+    return await anyio.to_thread.run_sync(
         _scan, tmp_path / "scans", "reference", location
     )
-    client = TestClient(v2_api_app(input_reference_resolver=resolve_standalone_input))
 
+
+@pytest.mark.asyncio
+async def test_standalone_database_source(tmp_path: Path) -> None:
+    row = await _database_row(tmp_path)
     # A log next to the database must not override the recorded source type.
-    log.rename(location / log.name)
+    shutil.copy(LOGS, tmp_path / "database")
+    client = TestClient(v2_api_app(input_reference_resolver=resolve_standalone_input))
     body = _get(client, row.url())
     assert body["input"]["messages"][0]["content"] == "from the database"
 
@@ -265,27 +267,18 @@ async def test_standalone_database_source(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("database", [False, True])
 async def test_another_request_can_finish_during_lookup(
-    tmp_path: Path, database: bool, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    reference_row: ScanRow,
+    database: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Hold a cold database read until a second request returns on the same loop."""
-    if database:
-        source = tmp_path / "db"
-        async with transcripts_db(str(source)) as db:
-            await db.insert(
-                [
-                    Transcript(
-                        transcript_id="sample", messages=[ChatMessageUser(content="hi")]
-                    )
-                ]
-            )
-    else:
-        source = Path(shutil.copy(LOGS, tmp_path))
-
-    row = await anyio.to_thread.run_sync(_scan, tmp_path / "scans", "reference", source)
+    row = await _database_row(tmp_path) if database else reference_row
     EvalLogTranscriptsView.clear_cache()
     started = threading.Event()
     resume = threading.Event()
-    operation = duckdb.connect if database else pd.DataFrame.to_sql
+    target, method = (duckdb, "connect") if database else (pd.DataFrame, "to_sql")
+    operation = getattr(target, method)
 
     def slow_lookup(*args: Any, **kwargs: Any) -> Any:
         started.set()
@@ -293,11 +286,7 @@ async def test_another_request_can_finish_during_lookup(
             raise TimeoutError("second request could not make progress")
         return operation(*args, **kwargs)
 
-    if database:
-        monkeypatch.setattr(duckdb, "connect", slow_lookup)
-    else:
-        monkeypatch.setattr(pd.DataFrame, "to_sql", slow_lookup)
-
+    monkeypatch.setattr(target, method, slow_lookup)
     app = v2_api_app(input_reference_resolver=resolve_standalone_input)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://testserver"

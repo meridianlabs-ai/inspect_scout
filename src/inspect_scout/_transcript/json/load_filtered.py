@@ -325,11 +325,7 @@ async def _parse_and_filter(
     metadata: bool = True,
     on_early_exit: Callable[[], None] | None = None,
 ) -> tuple[RawTranscript, dict[str, str]]:
-    """Single-pass stream parse, filter, and collect attachment references.
-
-    Returns:
-        Tuple of (partial transcript, attachment references dict)
-    """
+    """Return the filtered transcript and its attachment references."""
     parser = _sample_parser(messages_filter, events_filter, metadata, on_early_exit)
     async with aclosing(json_event_batches(sample_json, ijson)) as batches:
         async for batch in batches:
@@ -349,7 +345,6 @@ def _sample_parser(
     metadata: bool,
     on_early_exit: Callable[[], None] | None = None,
 ) -> _SampleParser:
-    """Share the filter state and early exit between streamed and buffered JSON."""
     messages_config = (
         ListProcessingConfig(
             array_item_prefix="messages.item",
@@ -383,8 +378,7 @@ def _sample_parser(
     metadata_coro = metadata_coroutine(state) if metadata else None
     target_coro: CoroutineGen | None = target_coroutine(state) if metadata else None
     scores_coro: CoroutineGen | None = scores_coroutine(state) if metadata else None
-    # One coroutine per pool prefix (see reducer.py for the two shapes);
-    # both target the same state field, so only the matching one activates.
+    # Both pool layouts feed the same state fields.
     message_pool_coros = (
         [
             message_pool_item_coroutine(state, MESSAGE_POOL_ITEM_PREFIX),
@@ -410,6 +404,7 @@ def _sample_parser(
     current_section = _SECTION_OTHER
 
     def consume(batch: Iterable[EventTuple]) -> bool:
+        """Return true when no more JSON events are needed."""
         nonlocal last_prefix, current_section, target_coro
         for prefix, event, value in batch:
             if prefix == "" and event == "map_key":
@@ -472,7 +467,6 @@ def _sample_parser(
                     else:
                         current_section = _SECTION_OTHER
                 elif prefix[0] == "e":
-                    # events array, or an events_data.* pool sub-array.
                     if (
                         p_len >= _EVENTS_ITEM_PREFIX_LEN
                         and prefix[:_EVENTS_ITEM_PREFIX_LEN] == EVENTS_ITEM_PREFIX

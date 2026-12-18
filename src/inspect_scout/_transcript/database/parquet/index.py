@@ -341,7 +341,7 @@ async def init_index_table(
         return _load_index_table(conn, storage, table_name, idx_files)
     except duckdb.IOException as e:
         if _is_missing_index_file(e) and _retry_count < MAX_INDEX_RETRIES:
-            # File was deleted by concurrent operation - rediscover and retry
+            # Concurrent compaction can retire a file after discovery.
             logger.warning(
                 f"Index file access failed (attempt {_retry_count + 1}), retrying"
             )
@@ -356,7 +356,6 @@ def _load_index_table(
     idx_files: list[str],
 ) -> int:
     if not idx_files:
-        # No index files - create empty table
         conn.execute(f"""
             CREATE TABLE {quote_identifier(table_name)} AS
             SELECT ''::VARCHAR AS transcript_id, ''::VARCHAR AS filename
@@ -364,23 +363,18 @@ def _load_index_table(
         """)
         return 0
 
-    # For remote storage, try to use local cache
     cache_path: Path | None = None
     if storage.is_remote():
         cache_path = get_index_cache_path(storage, idx_files)
 
-        # Try loading from cache
         cached_count = load_cached_index(conn, cache_path, table_name)
         if cached_count is not None:
             trace_message(
                 logger, "Scout Index Cache", f"Loaded from cache: {cache_path}"
             )
-            # migrate fields for backwards compatiblity with databases created from eval_log
             migrate_table(conn, table_name)
             return cached_count
 
-    # Create table from index files
-    # Handle file-not-found errors from concurrent operations with retry
     try:
         live_files = _without_replaced_files(conn, idx_files)
         with parquet_view(conn, live_files, union_by_name=True) as source_view:
@@ -388,8 +382,6 @@ def _load_index_table(
                 f"CREATE TABLE {quote_identifier(table_name)} AS "
                 f"SELECT * FROM {quote_identifier(source_view)}"
             )
-    except duckdb.IOException:
-        raise
     except duckdb.Error as e:
         if not _is_unreadable_parquet(e):
             raise
@@ -402,19 +394,16 @@ def _load_index_table(
         # concurrent compactions.
         _delete_repeated_rows(conn, table_name)
 
-    # Return row count
     result = fetch_one(conn, f"SELECT COUNT(*) FROM {quote_identifier(table_name)}")
     row_count = result[0] if result else 0
 
-    # For remote storage, save to cache
-    if storage.is_remote() and cache_path is not None:
+    if cache_path is not None:
         try:
             save_index_cache(conn, cache_path, table_name)
             trace_message(logger, "Scout Index Cache", f"Saved to cache: {cache_path}")
         except Exception as e:
             logger.warning(f"Failed to save index cache: {e}")
 
-    # migrate fields for backwards compatiblity with databases created from eval_log
     migrate_table(conn, table_name)
 
     return row_count

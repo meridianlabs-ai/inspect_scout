@@ -1,9 +1,9 @@
-"""Tests for .github/workflows/npm-publish.yml.
+"""Tests for the npm publish jobs of the release workflow (.github/workflows/release.yaml).
 
-The build job installs the ts-mono workspace, runs its checks and packs the
-viewer without the publishing id-token. The publish job holds the id-token,
+The npm-build job installs the ts-mono workspace, runs its checks and packs the
+viewer without the publishing id-token. The npm-publish job holds the id-token,
 runs nothing from the repository, and uploads the packed tarball only after
-checking its name and version.
+checking its name and version against the release tag.
 """
 
 import io
@@ -22,9 +22,10 @@ import pytest
 import yaml
 
 REPO = pathlib.Path(__file__).parents[1]
-WORKFLOW = REPO / ".github" / "workflows" / "npm-publish.yml"
+WORKFLOW = REPO / ".github" / "workflows" / "release.yaml"
 VIEWER_PACKAGE = REPO / "src" / "inspect_scout" / "_view" / "ts-mono" / "apps" / "scout"
 PACKAGE_NAME = "@meridianlabs/inspect-scout-viewer"
+TAG = "${{ needs.release-please.outputs.tag_name }}"
 
 # npm lifecycle scripts that `npm publish` from the package directory runs and
 # a tarball publish (or `npm pack --ignore-scripts`) does not.
@@ -67,32 +68,37 @@ def npm_upgrade_spec(job_name: str) -> str:
 
 
 def test_npm_upgrade_is_pinned_without_install_scripts() -> None:
-    # The publish job holds the npm publishing id-token, so the npm it runs
-    # must not float or run install scripts. The build job's dry-run uses the
-    # same npm, so it applies the same publish checks.
-    spec = npm_upgrade_spec("publish")
+    # The npm-publish job holds the npm publishing id-token, so the npm it
+    # runs must not float or run install scripts. The npm-build job packs with
+    # the same npm.
+    spec = npm_upgrade_spec("npm-publish")
     assert re.fullmatch(r"npm@\d+\.\d+\.\d+", spec), spec
-    assert npm_upgrade_spec("build") == spec
+    assert npm_upgrade_spec("npm-build") == spec
 
 
 def test_only_the_publish_job_holds_the_id_token() -> None:
     assert workflow()["permissions"] == {}
-    assert "permissions" not in job("notify-approval")
+    ping = job("npm-approval-ping")
+    assert ping["permissions"] == {}
+    # pinged only once the package is built and the publish job will wait
+    assert ping["needs"] == ["release-please", "npm-build"]
 
-    build = job("build")
+    build = job("npm-build")
     assert build["permissions"] == {"contents": "read"}
+    assert build["needs"] == ["release-please", "check-tag"]
     assert "environment" not in build
 
-    publish = job("publish")
-    assert publish["needs"] == "build"
+    publish = job("npm-publish")
+    assert publish["needs"] == ["release-please", "npm-build"]
     assert publish["permissions"] == {"contents": "read", "id-token": "write"}
+    # npm's trusted publisher matches this workflow file and environment.
     assert publish["environment"] == "npm"
 
 
 def test_build_checkout_does_not_persist_credentials() -> None:
     checkout = next(
         s
-        for s in job_steps("build")
+        for s in job_steps("npm-build")
         if s.get("uses", "").startswith("actions/checkout@")
     )
     assert checkout["with"]["persist-credentials"] is False
@@ -101,7 +107,7 @@ def test_build_checkout_does_not_persist_credentials() -> None:
 def test_no_dependency_cache() -> None:
     # Release builds resolve every dependency from the lockfile and the
     # registry, never from a cache another workflow saved.
-    for name in ("build", "publish"):
+    for name in ("npm-build", "npm-publish"):
         for step in job_steps(name):
             uses = step.get("uses", "")
             assert not uses.startswith("actions/cache"), (name, uses)
@@ -112,7 +118,7 @@ def test_no_dependency_cache() -> None:
 
 
 def test_publish_job_runs_nothing_from_the_repository() -> None:
-    steps = job_steps("publish")
+    steps = job_steps("npm-publish")
     actions = [s["uses"].split("@")[0] for s in steps if "uses" in s]
     assert actions == ["actions/setup-node", "actions/download-artifact"]
     for step in steps:
@@ -122,17 +128,19 @@ def test_publish_job_runs_nothing_from_the_repository() -> None:
 
 
 def test_publish_job_publishes_only_a_checked_release() -> None:
-    # A dispatch defaults to dry-run, which must stop before the publish job.
-    publish_job = job("publish")
-    assert publish_job["if"] == "${{ !inputs.dry-run }}"
+    # The package is versioned from, and checked against, the tag of the
+    # release this run created and checked.
+    prepare = next(
+        s
+        for s in job_steps("npm-build")
+        if s.get("name") == "Prepare package for publishing"
+    )
+    assert prepare["env"] == {"TAG": TAG}
+    assert 'npm version "$TAG" --no-git-tag-version' in prepare["run"]
 
-    steps = job_steps("publish")
-    # On the release event inputs are empty, so the tarball must match the tag.
+    steps = job_steps("npm-publish")
     check = next(s for s in steps if s.get("id") == "package")
-    assert check["env"] == {
-        "TAG": "${{ github.ref_name }}",
-        "PRERELEASE": "${{ inputs.prerelease }}",
-    }
+    assert check["env"] == {"TAG": TAG}
     publish = next(s for s in steps if s.get("name") == "Publish to NPM")
     assert publish["if"] == "${{ steps.npm-version.outputs.published != 'true' }}"
     assert publish["env"] == {
@@ -140,13 +148,12 @@ def test_publish_job_publishes_only_a_checked_release() -> None:
         "NAME": "${{ steps.package.outputs.name }}",
         "VERSION": "${{ steps.package.outputs.version }}",
     }
-    assert "${{ inputs.prerelease && '--tag beta' || '' }}" in publish["run"]
 
 
 def test_build_runs_prepublish_before_packing() -> None:
     # Publishing a tarball runs no lifecycle scripts, so the build job must run
     # prepublishOnly itself.
-    runs = [s.get("run", "") for s in job_steps("build")]
+    runs = [s.get("run", "") for s in job_steps("npm-build")]
     prepublish = next(i for i, r in enumerate(runs) if "run prepublishOnly" in r)
     pack = next(i for i, r in enumerate(runs) if "npm pack" in r)
     assert prepublish < pack
@@ -175,7 +182,6 @@ def run_package_check(
     tmp_path: pathlib.Path,
     version: str,
     tag: str,
-    prerelease: str = "",
     name: str = PACKAGE_NAME,
     tarballs: int = 1,
     manifest: dict[str, Any] | None = None,
@@ -207,14 +213,15 @@ def run_package_check(
     scratch = tmp_path / "tmp"
     scratch.mkdir()
 
-    script = next(s for s in job_steps("publish") if s.get("id") == "package")["run"]
+    script = next(s for s in job_steps("npm-publish") if s.get("id") == "package")[
+        "run"
+    ]
     result = subprocess.run(
         ["bash", "-e", "-c", script],
         cwd=tmp_path,
         env={
             **os.environ,
             "TAG": tag,
-            "PRERELEASE": prerelease,
             "GITHUB_OUTPUT": str(output),
             "TMPDIR": str(scratch),
         },
@@ -250,18 +257,18 @@ def test_package_check_hands_npm_an_absolute_tarball_path(
 
 @pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
 @pytest.mark.parametrize(
-    "version,tag,prerelease,ok",
+    "version,tag,ok",
     [
-        ("0.6.2", "0.6.1", "", False),
-        ("0.6.2", "main", "", False),
-        ("0.6.2", "main", "true", False),
-        ("0.6.3-beta.1761500000", "main", "true", True),
+        ("0.6.2", "0.6.2", True),
+        ("0.6.2", "0.6.1", False),
+        ("0.6.2", "", False),
+        ("0.6.3-beta.1761500000", "0.6.3", False),
     ],
 )
 def test_package_check_publishes_only_the_release_version(
-    tmp_path: pathlib.Path, version: str, tag: str, prerelease: str, ok: bool
+    tmp_path: pathlib.Path, version: str, tag: str, ok: bool
 ) -> None:
-    check = run_package_check(tmp_path, version, tag, prerelease)
+    check = run_package_check(tmp_path, version, tag)
     assert (check.returncode == 0) is ok, check.stdout
 
 
@@ -317,7 +324,6 @@ def test_package_check_rejects_other_manifests_and_publish_settings(
 
 
 @pytest.mark.skipif(_no_package_check, reason="needs a POSIX shell and jq")
-@pytest.mark.parametrize("prerelease", [False, True])
 @pytest.mark.parametrize(
     "name,version_matches,exit_code",
     [
@@ -330,14 +336,12 @@ def test_package_check_rejects_other_manifests_and_publish_settings(
 )
 def test_publish_checks_what_npm_reads_and_pins_the_registry(
     tmp_path: pathlib.Path,
-    prerelease: bool,
     name: str,
     version_matches: bool,
     exit_code: int,
 ) -> None:
-    expected_version = "0.6.3-beta.1" if prerelease else "0.6.2"
-    # A well-formed beta with the same number still differs from the checked one.
-    other_version = "0.6.4-beta.1" if prerelease else "0.6.1"
+    expected_version = "0.6.2"
+    other_version = "0.6.1"
     reported_version = expected_version if version_matches else other_version
     stub = tmp_path / "npm"
     stub.write_text(
@@ -348,12 +352,12 @@ def test_publish_checks_what_npm_reads_and_pins_the_registry(
         'exit "$NPM_EXIT"\n'
     )
     stub.chmod(0o755)
-    publish = next(s for s in job_steps("publish") if s.get("name") == "Publish to NPM")
-    expression = "${{ inputs.prerelease && '--tag beta' || '' }}"
-    script = publish["run"].replace(expression, "--tag beta" if prerelease else "")
+    publish = next(
+        s for s in job_steps("npm-publish") if s.get("name") == "Publish to NPM"
+    )
     result = subprocess.run(
         # The default Actions shell is `bash -e {0}`, without pipefail.
-        ["bash", "-e", "-c", script],
+        ["bash", "-e", "-c", publish["run"]],
         cwd=tmp_path,
         env={
             **os.environ,
@@ -380,7 +384,7 @@ def test_publish_checks_what_npm_reads_and_pins_the_registry(
     command = "publish /npm-package/pkg.tgz --ignore-scripts --access public"
     command += " --registry https://registry.npmjs.org/"
     command += " --@meridianlabs:registry=https://registry.npmjs.org/"
-    expected = command.split() + (["--tag", "beta"] if prerelease else [])
+    expected = command.split()
     assert calls == [expected + ["--dry-run", "--json"]] + (
         [expected] if published else []
     )

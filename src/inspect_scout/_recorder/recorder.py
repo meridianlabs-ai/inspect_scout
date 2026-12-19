@@ -128,15 +128,23 @@ class ScanResultsBatches:
     batches: Iterator[pd.DataFrame]
     """Raw result DataFrame batches (top-level value column already cast)."""
 
-    resultset_value_types_uniform: bool
-    """Whether the value types of results inside resultset rows are uniform
-    across the entire file.
-
-    Resultset expansion casts the expanded value column based on whole-frame
-    type uniformity, so batch consumers must apply this file-level decision
-    to match the single-DataFrame path (a batch is a subset of the file, so
-    deciding per batch could cast where the whole-file path would not).
+    resultset_value_cast: "ResultValueCast"
+    """How results inside resultset rows have their values cast, decided over
+    the entire file so that every batch gets the dtype the single-DataFrame
+    path gives (a batch is a subset of the file, so deciding per batch could
+    give another dtype).
     """
+
+
+@dataclass(frozen=True)
+class ResultValueCast:
+    """How the values of results expanded from resultsets are cast."""
+
+    vtype: str | None
+    """The results' value type when uniform (their values are cast to it)."""
+
+    dtype: Any
+    """The dtype of the expanded value column."""
 
 
 @dataclass

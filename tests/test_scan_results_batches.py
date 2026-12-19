@@ -388,6 +388,23 @@ def test_arrow_reader_streams_remote_filesystem(
     assert counter["bytes_read"] > bytes_after_first
 
 
+def _write_resultsets(tmp_path: Path, resultsets: list[list[dict[str, Any]]]) -> str:
+    """Write one resultset row per transcript; return the scan location."""
+    scan_dir = tmp_path / FIXTURE_SCAN.name
+    shutil.copytree(FIXTURE_SCAN, scan_dir)
+    pq.write_table(
+        pa.table(
+            {
+                "transcript_id": [f"t{i}" for i in range(len(resultsets))],
+                "value_type": ["resultset"] * len(resultsets),
+                "value": [json.dumps(results) for results in resultsets],
+            }
+        ),
+        scan_dir / "message_length.parquet",
+    )
+    return scan_dir.as_posix()
+
+
 def test_null_beside_numbers_has_one_value_type_in_both_readers(
     tmp_path: Path,
 ) -> None:
@@ -395,25 +412,72 @@ def test_null_beside_numbers_has_one_value_type_in_both_readers(
 
     The default batch splits the integer off from the floats and the null.
     """
-    scan_dir = tmp_path / FIXTURE_SCAN.name
-    shutil.copytree(FIXTURE_SCAN, scan_dir)
     scores = [0.5] * 1023 + [None, 1]
-    pq.write_table(
-        pa.table(
-            {
-                "transcript_id": [f"t{i}" for i in range(len(scores))],
-                "value_type": ["resultset"] * len(scores),
-                "value": [
-                    json.dumps([{"label": "score", "value": score}]) for score in scores
-                ],
-            }
-        ),
-        scan_dir / "message_length.parquet",
+    location = _write_resultsets(
+        tmp_path, [[{"label": "score", "value": score}] for score in scores]
     )
-    location = scan_dir.as_posix()
 
     df = scan_results_df(location, scanner="message_length").scanners["message_length"]
     batches = pd.concat(scan_results_batches(location, "message_length"))
 
     for frame in (df, batches):
         assert frame["value_type"].value_counts().to_dict() == {"number": 1025}
+
+
+_BIG = 2**53 + 1
+"""An integer float64 cannot hold exactly."""
+
+
+@pytest.mark.parametrize(
+    ("resultsets", "dtype", "values"),
+    [
+        # A final null on its own in a batch (a null value is stored by
+        # omitting the key).
+        ([[{"value": 1}]] * 1024 + [[{}]], "float64", [1] * 1024 + [None]),
+        ([[{"value": "x"}]] * 1024 + [[{}]], "str", ["x"] * 1024 + [None]),
+        # A big integer in a batch apart from the nulls beside other integers.
+        (
+            [[{"value": 1}]] * 1023 + [[{}, {}], [{"value": _BIG}]],
+            "object",
+            [1] * 1023 + [None, None, _BIG],
+        ),
+        # A big integer beside fractions and no nulls.
+        (
+            [[{"value": _BIG}], [{"value": 0.5}, {"value": 0.5}]],
+            "object",
+            [_BIG, 0.5, 0.5],
+        ),
+        # A number given as a string beside a big integer.
+        (
+            [[{"type": "number", "value": _BIG}], [{"type": "number", "value": "7"}]],
+            "int64",
+            [_BIG, 7],
+        ),
+    ],
+    ids=[
+        "null-batch-after-numbers",
+        "null-batch-after-strings",
+        "big-int-beside-nulls",
+        "big-int-beside-fractions",
+        "numeric-string-beside-big-int",
+    ],
+)
+def test_resultset_values_have_one_dtype_across_batches(
+    tmp_path: Path,
+    resultsets: list[list[dict[str, Any]]],
+    dtype: str,
+    values: list[Any],
+) -> None:
+    """Every batch casts the values as the whole frame does, keeping them exact."""
+    location = _write_resultsets(tmp_path, resultsets)
+
+    frames = [
+        scan_results_df(location, scanner="message_length").scanners["message_length"],
+        *(
+            pd.concat(scan_results_batches(location, "message_length", batch_size=n))
+            for n in (1, 1024)
+        ),
+    ]
+    for frame in frames:
+        assert str(frame["value"].dtype) == dtype
+        assert [None if pd.isna(v) else v for v in frame["value"]] == values

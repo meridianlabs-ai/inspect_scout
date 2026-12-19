@@ -14,10 +14,11 @@ from ._query import Column
 from ._recorder.factory import scan_recorder_type_for_location
 from ._recorder.file import (
     LazyScannerMapping,
-    _cast_value_column,
-    _has_inexact_int,
+    _cast_result_value,
+    _result_value_cast,
 )
 from ._recorder.recorder import (
+    ResultValueCast,
     ScanResultsArrow,
     ScanResultsDB,
     ScanResultsDF,
@@ -308,9 +309,7 @@ def scan_results_batches(
     for df in results.batches:
         df = _expand_events_in_df(df)
         if rows == "results":
-            df = _expand_resultset_rows(
-                df, value_types_uniform=results.resultset_value_types_uniform
-            )
+            df = _expand_resultset_rows(df, value_cast=results.resultset_value_cast)
         yield df
 
 
@@ -639,7 +638,7 @@ def _resolve_attachment_refs(value: Any, attachments: dict[str, str]) -> Any:
 
 
 def _expand_resultset_rows(
-    df: pd.DataFrame, *, value_types_uniform: bool | None = None
+    df: pd.DataFrame, *, value_cast: ResultValueCast | None = None
 ) -> pd.DataFrame:
     """
     Expand rows where value_type == "resultset" into multiple rows.
@@ -653,11 +652,10 @@ def _expand_resultset_rows(
 
     Args:
         df: DataFrame potentially containing resultset rows
-        value_types_uniform: Whether the expanded result value types are
-            uniform. Streaming callers supply this as a file-level decision
-            (a batch is a subset of the file, so deciding per batch could
-            cast where the whole-file path would not). None (the default)
-            decides from this DataFrame.
+        value_cast: How to cast the expanded values. Streaming callers supply
+            this as a file-level decision (a batch is a subset of the file, so
+            deciding per batch could give another dtype than the whole-file
+            path). None (the default) decides from this DataFrame.
 
     Returns:
         DataFrame with resultset rows expanded
@@ -716,8 +714,7 @@ def _expand_resultset_rows(
     # from json_normalize, which flattens dict values into value.* columns,
     # drops empty dicts, leaves dict rows' value as NaN when dict and scalar
     # values mix, and has no value column at all when every value is null
-    # (a null value is stored by omitting the key). pandas infers the dtype
-    # from the values, as it does for json_normalize's column.
+    # (a null value is stored by omitting the key).
     result_fields = result_fields.drop(
         columns=[
             col
@@ -725,23 +722,16 @@ def _expand_resultset_rows(
             if col == "value" or col.startswith("value.")
         ]
     )
-    values = [
-        result.get("value") if isinstance(result, dict) else None
-        for result in expanded["value"]
-    ]
-    # Inference would turn integers mixed with nulls into float64, rounding
-    # those above 2**53, so keep such columns as objects with NaN for the
-    # nulls, as float64 would have.
-    numbers = [v for v in values if v is not None]
-    exact_ints = (
-        len(numbers) < len(values)
-        and all(type(v) in (int, float) for v in numbers)
-        and _has_inexact_int(numbers)
-    )
-    result_fields["value"] = (
-        pd.Series([float("nan") if v is None else v for v in values], dtype=object)
-        if exact_ints
-        else pd.Series(values)
+    value_cast = value_cast or _result_value_cast(expanded["value"])
+    result_fields["value"] = pd.Series(
+        [
+            _cast_result_value(
+                result.get("value") if isinstance(result, dict) else None,
+                value_cast.vtype,
+            )
+            for result in expanded["value"]
+        ],
+        dtype=value_cast.dtype,
     )
 
     # Drop the old result-related columns from expanded dataframe
@@ -837,12 +827,6 @@ def _expand_resultset_rows(
         # No references field, set both to empty arrays
         expanded["message_references"] = "[]"
         expanded["event_references"] = "[]"
-
-    # Apply type casting to the value column based on value_type (skipped
-    # when a file-level decision says types are mixed overall; when uniform,
-    # this frame is a uniform subset so the cast is identical)
-    if value_types_uniform is not False:
-        expanded = _cast_value_column(expanded)
 
     # NULL out scan execution fields to avoid incorrect aggregation
     # (these represent the scan execution, not individual results)

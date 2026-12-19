@@ -405,14 +405,19 @@ def _write_resultsets(tmp_path: Path, resultsets: list[list[dict[str, Any]]]) ->
     return scan_dir.as_posix()
 
 
+_BIG = 2**53 + 1
+"""An integer float64 cannot hold exactly."""
+
+
+@pytest.mark.parametrize("last", [1, _BIG])
 def test_null_beside_numbers_has_one_value_type_in_both_readers(
-    tmp_path: Path,
+    tmp_path: Path, last: int
 ) -> None:
     """Both readers type a null score beside floats and an integer the same.
 
     The default batch splits the integer off from the floats and the null.
     """
-    scores = [0.5] * 1023 + [None, 1]
+    scores = [0.5] * 1023 + [None, last]
     location = _write_resultsets(
         tmp_path, [[{"label": "score", "value": score}] for score in scores]
     )
@@ -422,10 +427,6 @@ def test_null_beside_numbers_has_one_value_type_in_both_readers(
 
     for frame in (df, batches):
         assert frame["value_type"].value_counts().to_dict() == {"number": 1025}
-
-
-_BIG = 2**53 + 1
-"""An integer float64 cannot hold exactly."""
 
 
 @pytest.mark.parametrize(

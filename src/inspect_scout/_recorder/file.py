@@ -1580,7 +1580,8 @@ def _result_value_cast(results: Iterable[Any]) -> ResultValueCast:
     Values are cast to the results' value type when it is uniform, as
     `_cast_value_column()` does. The dtype is the one pandas infers for the
     cast values, except that integers float64 cannot hold exactly keep the
-    column object rather than float64 when it has nulls or fractions.
+    column object rather than float64 when it has nulls or fractions. Nulls
+    beside numbers are NaN, as in a float64 column.
     """
     raw_kinds: set[str] = set()
     kinds_by_type: dict[str, set[str]] = {}
@@ -1593,6 +1594,7 @@ def _result_value_cast(results: Iterable[Any]) -> ResultValueCast:
     uniform = next(iter(kinds_by_type)) if len(kinds_by_type) == 1 else None
     kinds = kinds_by_type[uniform] if uniform else raw_kinds
     values = kinds - {"null"}
+    numeric = bool(values) and values <= {"int", "big", "float"}
     if values and values <= {"int", "big"} and "null" not in kinds:
         dtype: Any = "int64"
     elif values and values <= {"int", "float"}:
@@ -1603,7 +1605,7 @@ def _result_value_cast(results: Iterable[Any]) -> ResultValueCast:
         dtype = "str"
     else:
         dtype = object
-    return ResultValueCast(uniform, dtype)
+    return ResultValueCast(uniform, dtype, float("nan") if numeric else None)
 
 
 _BOOLEANS = {

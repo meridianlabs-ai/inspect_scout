@@ -723,15 +723,15 @@ def _expand_resultset_rows(
         ]
     )
     value_cast = value_cast or _result_value_cast(expanded["value"])
+    values = [
+        _cast_result_value(
+            result.get("value") if isinstance(result, dict) else None,
+            value_cast.vtype,
+        )
+        for result in expanded["value"]
+    ]
     result_fields["value"] = pd.Series(
-        [
-            _cast_result_value(
-                result.get("value") if isinstance(result, dict) else None,
-                value_cast.vtype,
-            )
-            for result in expanded["value"]
-        ],
-        dtype=value_cast.dtype,
+        [value_cast.na if v is None else v for v in values], dtype=value_cast.dtype
     )
 
     # Drop the old result-related columns from expanded dataframe

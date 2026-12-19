@@ -146,6 +146,9 @@ class ResultValueCast:
     dtype: Any
     """The dtype of the expanded value column."""
 
+    na: Any
+    """What null values become: NaN when the others are numbers, else None."""
+
 
 @dataclass
 class ScanResultsDF(Status):

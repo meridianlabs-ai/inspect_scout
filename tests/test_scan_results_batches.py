@@ -392,16 +392,21 @@ def _write_resultsets(
     tmp_path: Path,
     resultsets: list[list[dict[str, Any]]],
     row_group_size: int | None = None,
-    value_type: str = "resultset",
+    value_type: str | list[str] = "resultset",
 ) -> str:
-    """Write one `value_type` row per transcript; return the scan location."""
+    """Write one row per transcript; return the scan location.
+
+    `value_type` is the type of every row, or a list of the type of each row.
+    """
     scan_dir = tmp_path / FIXTURE_SCAN.name
     shutil.copytree(FIXTURE_SCAN, scan_dir)
     pq.write_table(
         pa.table(
             {
                 "transcript_id": [f"t{i}" for i in range(len(resultsets))],
-                "value_type": [value_type] * len(resultsets),
+                "value_type": [value_type] * len(resultsets)
+                if isinstance(value_type, str)
+                else value_type,
                 "value": [json.dumps(results) for results in resultsets],
             }
         ),
@@ -506,12 +511,21 @@ def test_resultset_values_have_one_dtype_across_batches(
         ("resultset", [{"value": 1}, {"value": "x"}], "results", 11, 1),
         ("resultset", [{"value": {"a": 1}}], "results", 11, 1),
         ("number", [], "results", 10, 0),
+        (["number"] * 9 + ["null"], [], "results", 10, 0),
+        (
+            ["number"] * 4 + ["null"] + ["resultset"] * 5,
+            [{"value": 1}, {"value": "x"}],
+            "results",
+            6,
+            1,
+        ),
     ],
+    ids=["transcripts", "mixed", "dict", "number", "late-null", "after-prefix"],
 )
 def test_first_batch_reads_values_only_until_their_dtype_is_known(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    value_type: str,
+    value_type: str | list[str],
     results: list[dict[str, Any]],
     rows: Literal["results", "transcripts"],
     type_reads: int,

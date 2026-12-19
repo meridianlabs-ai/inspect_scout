@@ -1548,14 +1548,19 @@ def _results_batches_prepass(
             resultset_value_cast=lambda: _result_value_cast([]),
         )
 
-    def value_types() -> "Iterator[pa.ChunkedArray[Any]]":
-        for row_group in range(parquet.metadata.num_row_groups):
-            yield parquet.read_row_group(row_group, columns=["value_type"]).column(
-                "value_type"
+    def value_types(start: int) -> "Iterator[tuple[int, pa.ChunkedArray[Any]]]":
+        for row_group in range(start, parquet.metadata.num_row_groups):
+            yield (
+                row_group,
+                parquet.read_row_group(row_group, columns=["value_type"]).column(
+                    "value_type"
+                ),
             )
 
     top_level_types: set[str] = set()
-    for value_type_column in value_types():
+    types_read = 0
+    for row_group, value_type_column in value_types(0):
+        types_read = row_group + 1
         top_level_types.update(
             str(v)
             for v in pc.unique(value_type_column.drop_null()).to_pylist()
@@ -1570,7 +1575,9 @@ def _results_batches_prepass(
             len(top_level_types) <= 1 and "resultset" not in top_level_types
         ):
             return
-        for row_group, value_type_column in enumerate(value_types()):
+        # groups the type pass read hold no resultset unless it saw one
+        start = 0 if "resultset" in top_level_types else types_read
+        for row_group, value_type_column in value_types(start):
             resultset_mask = pc.equal(value_type_column, pa.scalar("resultset"))
             if not pc.any(resultset_mask).as_py():
                 continue

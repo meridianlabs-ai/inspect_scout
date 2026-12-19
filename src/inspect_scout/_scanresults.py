@@ -306,10 +306,11 @@ def scan_results_batches(
 
     # same transformations (and order) as scan_results_df(), with file-scoped
     # decisions supplied by the recorder's pre-pass
+    value_cast = results.resultset_value_cast() if rows == "results" else None
     for df in results.batches:
         df = _expand_events_in_df(df)
-        if rows == "results":
-            df = _expand_resultset_rows(df, value_cast=results.resultset_value_cast)
+        if value_cast is not None:
+            df = _expand_resultset_rows(df, value_cast=value_cast)
         yield df
 
 

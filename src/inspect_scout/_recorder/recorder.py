@@ -1,5 +1,5 @@
 import abc
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from types import TracebackType
@@ -128,9 +128,9 @@ class ScanResultsBatches:
     batches: Iterator[pd.DataFrame]
     """Raw result DataFrame batches (top-level value column already cast)."""
 
-    resultset_value_cast: "ResultValueCast"
+    resultset_value_cast: Callable[[], "ResultValueCast"]
     """How results inside resultset rows have their values cast, decided over
-    the entire file so that every batch gets the dtype the single-DataFrame
+    the entire file on first call (only result rows need it) so that every batch gets the dtype the single-DataFrame
     path gives (a batch is a subset of the file, so deciding per batch could
     give another dtype).
     """

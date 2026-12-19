@@ -1518,8 +1518,8 @@ class _ResultsBatchesPrepass(NamedTuple):
     value_type_uniform: bool
     """Whether the top-level value_type column has one distinct non-null value."""
 
-    resultset_value_cast: ResultValueCast
-    """How the expanded resultset value column is cast."""
+    resultset_value_cast: Callable[[], ResultValueCast]
+    """How the expanded resultset value column is cast, read on first call."""
 
 
 def _results_batches_prepass(
@@ -1534,30 +1534,42 @@ def _results_batches_prepass(
     decisions are computed here over the whole file instead.
 
     Reads one row group at a time, keeping only the distinct types and value
-    kinds seen so far, so the pre-pass stays memory-bounded like the main read. The value
-    column is only read for row groups that contain resultset rows.
+    kinds seen so far, so the pre-pass stays memory-bounded like the main read.
+    The value column is read only on the first call of `resultset_value_cast`,
+    only for row groups that contain resultset rows, and only until the cast is
+    decided.
 
     `columns` is the post-exclusion column list: decisions must reflect the
     same columns the single-DataFrame path would see after exclusions.
     """
     if "value_type" not in columns:
         return _ResultsBatchesPrepass(
-            value_type_uniform=False, resultset_value_cast=_result_value_cast([])
+            value_type_uniform=False,
+            resultset_value_cast=lambda: _result_value_cast([]),
         )
+
+    def value_types() -> "Iterator[pa.ChunkedArray[Any]]":
+        for row_group in range(parquet.metadata.num_row_groups):
+            yield parquet.read_row_group(row_group, columns=["value_type"]).column(
+                "value_type"
+            )
+
     top_level_types: set[str] = set()
+    for value_type_column in value_types():
+        top_level_types.update(
+            str(v)
+            for v in pc.unique(value_type_column.drop_null()).to_pylist()
+            if v is not None
+        )
+        if len(top_level_types) > 1:
+            break
 
     def results() -> Iterator[dict[str, Any]]:
-        for row_group in range(parquet.metadata.num_row_groups):
-            value_type_column = parquet.read_row_group(
-                row_group, columns=["value_type"]
-            ).column("value_type")
-            top_level_types.update(
-                str(v)
-                for v in pc.unique(value_type_column.drop_null()).to_pylist()
-                if v is not None
-            )
+        if "value" not in columns:
+            return
+        for row_group, value_type_column in enumerate(value_types()):
             resultset_mask = pc.equal(value_type_column, pa.scalar("resultset"))
-            if "value" not in columns or not pc.any(resultset_mask).as_py():
+            if not pc.any(resultset_mask).as_py():
                 continue
             values = (
                 parquet.read_row_group(row_group, columns=["value"])
@@ -1568,10 +1580,13 @@ def _results_batches_prepass(
             for raw in values:
                 yield from _parse_resultset_value(raw)
 
-    value_cast = _result_value_cast(results())
     return _ResultsBatchesPrepass(
-        value_type_uniform=len(top_level_types) == 1, resultset_value_cast=value_cast
+        value_type_uniform=len(top_level_types) == 1,
+        resultset_value_cast=functools.cache(lambda: _result_value_cast(results())),
     )
+
+
+_NON_OBJECT_KINDS = ({"int", "big"}, {"int", "float"}, {"bool"}, {"str"})
 
 
 def _result_value_cast(results: Iterable[Any]) -> ResultValueCast:
@@ -1591,13 +1606,17 @@ def _result_value_cast(results: Iterable[Any]) -> ResultValueCast:
         raw_kinds.add(_value_kind(r.get("value")))
         cast = _cast_result_value(r.get("value"), vtype)
         kinds_by_type.setdefault(vtype, set()).add(_value_kind(cast))
+        if len(kinds_by_type) > 1 and not any(
+            raw_kinds - {"null"} <= kinds for kinds in _NON_OBJECT_KINDS
+        ):
+            break  # mixed types and kinds: object whatever follows
     uniform = next(iter(kinds_by_type)) if len(kinds_by_type) == 1 else None
     kinds = kinds_by_type[uniform] if uniform else raw_kinds
     values = kinds - {"null"}
-    numeric = bool(values) and values <= {"int", "big", "float"}
-    if values and values <= {"int", "big"} and "null" not in kinds:
+    numeric = values <= {"int", "big", "float"} and bool(values or uniform == "number")
+    if numeric and values <= {"int", "big"} and "null" not in kinds:
         dtype: Any = "int64"
-    elif values and values <= {"int", "float"}:
+    elif numeric and values <= {"int", "float"}:
         dtype = "float64"
     elif values == {"bool"} and "null" not in kinds and uniform != "boolean":
         dtype = "bool"

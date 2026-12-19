@@ -388,7 +388,11 @@ def test_arrow_reader_streams_remote_filesystem(
     assert counter["bytes_read"] > bytes_after_first
 
 
-def _write_resultsets(tmp_path: Path, resultsets: list[list[dict[str, Any]]]) -> str:
+def _write_resultsets(
+    tmp_path: Path,
+    resultsets: list[list[dict[str, Any]]],
+    row_group_size: int | None = None,
+) -> str:
     """Write one resultset row per transcript; return the scan location."""
     scan_dir = tmp_path / FIXTURE_SCAN.name
     shutil.copytree(FIXTURE_SCAN, scan_dir)
@@ -401,6 +405,7 @@ def _write_resultsets(tmp_path: Path, resultsets: list[list[dict[str, Any]]]) ->
             }
         ),
         scan_dir / "message_length.parquet",
+        row_group_size=row_group_size,
     )
     return scan_dir.as_posix()
 
@@ -454,6 +459,13 @@ def test_null_beside_numbers_has_one_value_type_in_both_readers(
             "int64",
             [_BIG, 7],
         ),
+        # Declared numbers of which none parse, or all null.
+        (
+            [[{"type": "number", "value": "n/a"}, {"type": "number", "value": "?"}]],
+            "float64",
+            [None, None],
+        ),
+        ([[{"type": "number"}]] * 2, "float64", [None, None]),
     ],
     ids=[
         "null-batch-after-numbers",
@@ -461,6 +473,8 @@ def test_null_beside_numbers_has_one_value_type_in_both_readers(
         "big-int-beside-nulls",
         "big-int-beside-fractions",
         "numeric-string-beside-big-int",
+        "unparseable-numbers",
+        "null-numbers",
     ],
 )
 def test_resultset_values_have_one_dtype_across_batches(
@@ -482,3 +496,28 @@ def test_resultset_values_have_one_dtype_across_batches(
     for frame in frames:
         assert str(frame["value"].dtype) == dtype
         assert [None if pd.isna(v) else v for v in frame["value"]] == values
+
+
+@pytest.mark.parametrize(("rows", "value_reads"), [("transcripts", 0), ("results", 1)])
+def test_first_batch_reads_values_only_until_their_dtype_is_known(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rows: Literal["results", "transcripts"],
+    value_reads: int,
+) -> None:
+    """Values mixed in the first row group are object, so no others are read."""
+    location = _write_resultsets(
+        tmp_path, [[{"value": 1}, {"value": "x"}]] * 10, row_group_size=1
+    )
+    reads: list[int] = []
+    read_row_group = pq.ParquetFile.read_row_group
+
+    def counting(self: pq.ParquetFile, i: int, columns: list[str]) -> pa.Table:
+        if "value" in columns:
+            reads.append(i)
+        return read_row_group(self, i, columns=columns)
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", counting)
+    next(scan_results_batches(location, "message_length", rows=rows))
+
+    assert len(reads) == value_reads

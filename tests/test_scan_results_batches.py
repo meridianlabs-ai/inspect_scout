@@ -392,15 +392,16 @@ def _write_resultsets(
     tmp_path: Path,
     resultsets: list[list[dict[str, Any]]],
     row_group_size: int | None = None,
+    value_type: str = "resultset",
 ) -> str:
-    """Write one resultset row per transcript; return the scan location."""
+    """Write one `value_type` row per transcript; return the scan location."""
     scan_dir = tmp_path / FIXTURE_SCAN.name
     shutil.copytree(FIXTURE_SCAN, scan_dir)
     pq.write_table(
         pa.table(
             {
                 "transcript_id": [f"t{i}" for i in range(len(resultsets))],
-                "value_type": ["resultset"] * len(resultsets),
+                "value_type": [value_type] * len(resultsets),
                 "value": [json.dumps(results) for results in resultsets],
             }
         ),
@@ -498,26 +499,37 @@ def test_resultset_values_have_one_dtype_across_batches(
         assert [None if pd.isna(v) else v for v in frame["value"]] == values
 
 
-@pytest.mark.parametrize(("rows", "value_reads"), [("transcripts", 0), ("results", 1)])
+@pytest.mark.parametrize(
+    ("value_type", "results", "rows", "type_reads", "value_reads"),
+    [
+        ("resultset", [{"value": 1}, {"value": "x"}], "transcripts", 10, 0),
+        ("resultset", [{"value": 1}, {"value": "x"}], "results", 11, 1),
+        ("resultset", [{"value": {"a": 1}}], "results", 11, 1),
+        ("number", [], "results", 10, 0),
+    ],
+)
 def test_first_batch_reads_values_only_until_their_dtype_is_known(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    value_type: str,
+    results: list[dict[str, Any]],
     rows: Literal["results", "transcripts"],
+    type_reads: int,
     value_reads: int,
 ) -> None:
-    """Values mixed in the first row group are object, so no others are read."""
+    """Types are read once, and values only until their dtype is known."""
     location = _write_resultsets(
-        tmp_path, [[{"value": 1}, {"value": "x"}]] * 10, row_group_size=1
+        tmp_path, [results] * 10, row_group_size=1, value_type=value_type
     )
-    reads: list[int] = []
+    reads: dict[str, list[int]] = {"value_type": [], "value": []}
     read_row_group = pq.ParquetFile.read_row_group
 
     def counting(self: pq.ParquetFile, i: int, columns: list[str]) -> pa.Table:
-        if "value" in columns:
-            reads.append(i)
+        for column in set(columns) & reads.keys():
+            reads[column].append(i)
         return read_row_group(self, i, columns=columns)
 
     monkeypatch.setattr(pq.ParquetFile, "read_row_group", counting)
     next(scan_results_batches(location, "message_length", rows=rows))
 
-    assert len(reads) == value_reads
+    assert (len(reads["value_type"]), len(reads["value"])) == (type_reads, value_reads)

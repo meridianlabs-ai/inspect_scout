@@ -1565,7 +1565,10 @@ def _results_batches_prepass(
             break
 
     def results() -> Iterator[dict[str, Any]]:
-        if "value" not in columns:
+        # at most one type means the type pass above saw the whole file
+        if "value" not in columns or (
+            len(top_level_types) <= 1 and "resultset" not in top_level_types
+        ):
             return
         for row_group, value_type_column in enumerate(value_types()):
             resultset_mask = pc.equal(value_type_column, pa.scalar("resultset"))
@@ -1606,10 +1609,11 @@ def _result_value_cast(results: Iterable[Any]) -> ResultValueCast:
         raw_kinds.add(_value_kind(r.get("value")))
         cast = _cast_result_value(r.get("value"), vtype)
         kinds_by_type.setdefault(vtype, set()).add(_value_kind(cast))
-        if len(kinds_by_type) > 1 and not any(
-            raw_kinds - {"null"} <= kinds for kinds in _NON_OBJECT_KINDS
+        if (vtype == "object" and isinstance(cast, dict)) or (
+            len(kinds_by_type) > 1
+            and not any(raw_kinds - {"null"} <= kinds for kinds in _NON_OBJECT_KINDS)
         ):
-            break  # mixed types and kinds: object whatever follows
+            break  # object, uncast whatever follows
     uniform = next(iter(kinds_by_type)) if len(kinds_by_type) == 1 else None
     kinds = kinds_by_type[uniform] if uniform else raw_kinds
     values = kinds - {"null"}

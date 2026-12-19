@@ -1,5 +1,6 @@
 """Tests for scan_results_batches and streaming parquet reads."""
 
+import json
 import shutil
 import tempfile
 from collections.abc import Iterator
@@ -7,6 +8,7 @@ from pathlib import Path
 from typing import IO, Any, Literal
 
 import pandas as pd
+import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import pytest
@@ -384,3 +386,164 @@ def test_arrow_reader_streams_remote_filesystem(
     total_rows = len(first) + sum(len(b) for b in reader)
     assert total_rows == len(table)
     assert counter["bytes_read"] > bytes_after_first
+
+
+def _write_resultsets(
+    tmp_path: Path,
+    resultsets: list[list[dict[str, Any]]],
+    row_group_size: int | None = None,
+    value_type: str | list[str] = "resultset",
+) -> str:
+    """Write one row per transcript; return the scan location.
+
+    `value_type` is the type of every row, or a list of the type of each row.
+    """
+    scan_dir = tmp_path / FIXTURE_SCAN.name
+    shutil.copytree(FIXTURE_SCAN, scan_dir)
+    pq.write_table(
+        pa.table(
+            {
+                "transcript_id": [f"t{i}" for i in range(len(resultsets))],
+                "value_type": [value_type] * len(resultsets)
+                if isinstance(value_type, str)
+                else value_type,
+                "value": [json.dumps(results) for results in resultsets],
+            }
+        ),
+        scan_dir / "message_length.parquet",
+        row_group_size=row_group_size,
+    )
+    return scan_dir.as_posix()
+
+
+_BIG = 2**53 + 1
+"""An integer float64 cannot hold exactly."""
+
+
+@pytest.mark.parametrize("last", [1, _BIG])
+def test_null_beside_numbers_has_one_value_type_in_both_readers(
+    tmp_path: Path, last: int
+) -> None:
+    """Both readers type a null score beside floats and an integer the same.
+
+    The default batch splits the integer off from the floats and the null.
+    """
+    scores = [0.5] * 1023 + [None, last]
+    location = _write_resultsets(
+        tmp_path, [[{"label": "score", "value": score}] for score in scores]
+    )
+
+    df = scan_results_df(location, scanner="message_length").scanners["message_length"]
+    batches = pd.concat(scan_results_batches(location, "message_length"))
+
+    for frame in (df, batches):
+        assert frame["value_type"].value_counts().to_dict() == {"number": 1025}
+
+
+@pytest.mark.parametrize(
+    ("resultsets", "dtype", "values"),
+    [
+        # A final null on its own in a batch (a null value is stored by
+        # omitting the key).
+        ([[{"value": 1}]] * 1024 + [[{}]], "float64", [1] * 1024 + [None]),
+        ([[{"value": "x"}]] * 1024 + [[{}]], "str", ["x"] * 1024 + [None]),
+        # A big integer in a batch apart from the nulls beside other integers.
+        (
+            [[{"value": 1}]] * 1023 + [[{}, {}], [{"value": _BIG}]],
+            "object",
+            [1] * 1023 + [None, None, _BIG],
+        ),
+        # A big integer beside fractions and no nulls.
+        (
+            [[{"value": _BIG}], [{"value": 0.5}, {"value": 0.5}]],
+            "object",
+            [_BIG, 0.5, 0.5],
+        ),
+        # A number given as a string beside a big integer.
+        (
+            [[{"type": "number", "value": _BIG}], [{"type": "number", "value": "7"}]],
+            "int64",
+            [_BIG, 7],
+        ),
+        # Declared numbers of which none parse, or all null.
+        (
+            [[{"type": "number", "value": "n/a"}, {"type": "number", "value": "?"}]],
+            "float64",
+            [None, None],
+        ),
+        ([[{"type": "number"}]] * 2, "float64", [None, None]),
+    ],
+    ids=[
+        "null-batch-after-numbers",
+        "null-batch-after-strings",
+        "big-int-beside-nulls",
+        "big-int-beside-fractions",
+        "numeric-string-beside-big-int",
+        "unparseable-numbers",
+        "null-numbers",
+    ],
+)
+def test_resultset_values_have_one_dtype_across_batches(
+    tmp_path: Path,
+    resultsets: list[list[dict[str, Any]]],
+    dtype: str,
+    values: list[Any],
+) -> None:
+    """Every batch casts the values as the whole frame does, keeping them exact."""
+    location = _write_resultsets(tmp_path, resultsets)
+
+    frames = [
+        scan_results_df(location, scanner="message_length").scanners["message_length"],
+        *(
+            pd.concat(scan_results_batches(location, "message_length", batch_size=n))
+            for n in (1, 1024)
+        ),
+    ]
+    for frame in frames:
+        assert str(frame["value"].dtype) == dtype
+        assert [None if pd.isna(v) else v for v in frame["value"]] == values
+
+
+@pytest.mark.parametrize(
+    ("value_type", "results", "rows", "type_reads", "value_reads"),
+    [
+        ("resultset", [{"value": 1}, {"value": "x"}], "transcripts", 10, 0),
+        ("resultset", [{"value": 1}, {"value": "x"}], "results", 11, 1),
+        ("resultset", [{"value": {"a": 1}}], "results", 11, 1),
+        ("number", [], "results", 10, 0),
+        (["number"] * 9 + ["null"], [], "results", 10, 0),
+        (
+            ["number"] * 4 + ["null"] + ["resultset"] * 5,
+            [{"value": 1}, {"value": "x"}],
+            "results",
+            6,
+            1,
+        ),
+    ],
+    ids=["transcripts", "mixed", "dict", "number", "late-null", "after-prefix"],
+)
+def test_first_batch_reads_values_only_until_their_dtype_is_known(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    value_type: str | list[str],
+    results: list[dict[str, Any]],
+    rows: Literal["results", "transcripts"],
+    type_reads: int,
+    value_reads: int,
+) -> None:
+    """Types are read once, and values only until their dtype is known."""
+    location = _write_resultsets(
+        tmp_path, [results] * 10, row_group_size=1, value_type=value_type
+    )
+    reads: dict[str, list[int]] = {"value_type": [], "value": []}
+    read_row_group = pq.ParquetFile.read_row_group
+
+    def counting(self: pq.ParquetFile, i: int, columns: list[str]) -> pa.Table:
+        for column in set(columns) & reads.keys():
+            reads[column].append(i)
+        return read_row_group(self, i, columns=columns)
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", counting)
+    next(scan_results_batches(location, "message_length", rows=rows))
+
+    assert (len(reads["value_type"]), len(reads["value"])) == (type_reads, value_reads)

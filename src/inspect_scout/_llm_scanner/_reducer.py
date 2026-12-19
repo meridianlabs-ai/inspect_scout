@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Hashable
 from functools import partial
 from typing import NamedTuple, cast, get_args, get_origin
 
+from inspect_ai._util.json import jsonable_python
 from inspect_ai.model import (
     CachePolicy,
     ChatMessage,
@@ -460,6 +461,39 @@ async def reduce_timeline_results(
     return as_resultset(per_span)
 
 
+def _is_segment_resultset(result: Result) -> bool:
+    """Whether a segment's result is its own unlabeled list of findings.
+
+    A labeled resultset is a named group, kept whole as one finding.
+    """
+    return result.type == "resultset" and result.label is None
+
+
+def _join_segment_resultsets(results: list[Result]) -> Result:
+    """Join the segments' findings into one single-level resultset."""
+    parsed = [
+        r.parsed
+        for r in results
+        if _is_segment_resultset(r) and isinstance(r.parsed, list)
+    ]
+    return Result(
+        value=[
+            entry
+            for r in results
+            for entry in (
+                r.value
+                if _is_segment_resultset(r) and isinstance(r.value, list)
+                else [jsonable_python(r)]
+            )
+        ],
+        type="resultset",
+        metadata=_merge_metadata(results),
+        parsed=[p for ps in parsed for p in ps]
+        if len(parsed) == len(results)
+        else None,
+    )
+
+
 async def aggregate_results(
     *,
     results: list[tuple[str | None, Result]],
@@ -477,7 +511,8 @@ async def aggregate_results(
       chunks by span and reduce within span; wrap multiple spans in a
       resultset.
     - ``(_,     True)``        → :func:`as_resultset`: the answer is
-      inherently a list of findings, so each segment stays an entry.
+      inherently a list of findings, so the segments' findings are joined
+      into one single-level resultset.
     - ``(False, False)``       → collapse all segments to one Result via
       ``reducer or default_reducer(answer)``.
 
@@ -504,7 +539,7 @@ async def aggregate_results(
         )
 
     if is_resultset_answer(answer):
-        return as_resultset(flat)
+        return _join_segment_resultsets(flat)
 
     effective_reducer = reducer or default_reducer(answer, cache)
     return await effective_reducer(flat)

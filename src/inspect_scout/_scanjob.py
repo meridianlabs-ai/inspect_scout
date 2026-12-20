@@ -6,6 +6,7 @@ from typing import (
     Any,
     Callable,
     Counter,
+    Mapping,
     Sequence,
     TypeAlias,
     TypedDict,
@@ -129,6 +130,7 @@ class ScanJob:
         self._tags = tags
         self._metadata = metadata
         self._log_level = log_level
+        self._numbered_names: dict[str, list[str]] = {}
 
         # resolve scanners and candidate names (we will ensure no duplicates)
         if isinstance(scanners, dict):
@@ -535,6 +537,8 @@ def _validation_from_config(
 # Project-to-ScanJob merging
 # ---------------------------------------------------------------------------
 
+_T = TypeVar("_T")
+
 
 def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     """Merge project defaults into a ScanJob (mutates scanjob in place).
@@ -553,6 +557,7 @@ def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     _merge_worklist(proj, scanjob)
     _merge_scanners(proj, scanjob)
     _merge_validation(proj, scanjob)
+    _number_worklist_and_validation(scanjob)
     _merge_model(proj, scanjob)
     _merge_tags(proj, scanjob)
     _merge_metadata(proj, scanjob)
@@ -663,13 +668,63 @@ def _merge_scanners(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     if isinstance(proj.scanners, list):
         # Convert list to dict using scanner names from specs
         scanner_list = scanners_from_spec_list(proj.scanners)
+        counts = Counter(spec.name for spec in proj.scanners)
+        used = set(counts)
+        numbered: dict[str, list[str]] = {}
+
         for spec, scanner in zip(proj.scanners, scanner_list, strict=True):
-            proj_scanners_dict[spec.name] = scanner
+            name = spec.name
+            if counts[name] > 1 and name not in scanjob._scanners:
+                name = _next_free_name(name, used)
+                used.add(name)
+                numbered.setdefault(spec.name, []).append(name)
+
+            proj_scanners_dict[name] = scanner
+
+        scanjob._numbered_names = numbered
     else:
         proj_scanners_dict = scanners_from_spec_dict(proj.scanners)
 
     # Merge: project scanners first, then scanjob scanners (scanjob wins on conflicts)
     scanjob._scanners = {**proj_scanners_dict, **scanjob._scanners}
+
+
+def _next_free_name(name: str, used: set[str]) -> str:
+    number = 1
+    while f"{name}_{number}" in used:
+        number += 1
+
+    return f"{name}_{number}"
+
+
+def _number_worklist_and_validation(scanjob: ScanJob) -> None:
+    if not scanjob._numbered_names:
+        return
+
+    if scanjob._worklist:
+        transcripts = {work.scanner: work.transcripts for work in scanjob._worklist}
+        scanjob._worklist = [
+            Worklist(scanner=name, transcripts=ids)
+            for name, ids in entries_for_numbered_scanners(transcripts, scanjob).items()
+        ]
+
+    if scanjob._validation:
+        scanjob._validation = entries_for_numbered_scanners(
+            scanjob._validation, scanjob
+        )
+
+
+def entries_for_numbered_scanners(
+    entries: Mapping[str, _T], scanjob: ScanJob
+) -> dict[str, _T]:
+    result = dict(entries)
+
+    for listed_name, numbered_names in scanjob._numbered_names.items():
+        if listed_name in result:
+            entry = result.pop(listed_name)
+            result = {**dict.fromkeys(numbered_names, entry), **result}
+
+    return result
 
 
 def _merge_validation(proj: "ProjectConfig", scanjob: ScanJob) -> None:

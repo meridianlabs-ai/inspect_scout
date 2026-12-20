@@ -2,11 +2,24 @@
 
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 import pytest
+from inspect_scout._transcript import caching
 from inspect_scout._transcript.eval_log import (
+    EvalLogTranscriptsView,
     _compute_cache_key_from_logs,
     _sqlite_cache,
+)
+
+# Resolved from this file rather than the working directory. The one other test
+# that drives `connect()` is gated on a log fixture that is not in the tree, so
+# it has always skipped — which is why nothing caught this.
+EVAL_LOG = (
+    Path(__file__).parent.parent
+    / "recorder"
+    / "logs"
+    / "2025-09-23T08-09-58-04-00_popularity_DN2wbX2ZvACsBpjwptzBRo.eval"
 )
 
 
@@ -123,3 +136,43 @@ def test_eval_log_view_caches_connection() -> None:
             _sqlite_cache.pop(cache_key, None)
 
     asyncio.run(run_test())
+
+
+def _nesting_trap(*args: Any, **kwargs: Any) -> Any:
+    raise AssertionError("connect() nested a coroutine runner")
+
+
+@pytest.mark.asyncio
+async def test_connect_does_not_nest_a_coroutine_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Connecting from async code must not start a nested coroutine runner.
+
+    `run_coroutine` re-enters the running loop through `nest_asyncio`, and the
+    nested run can drain handles the outer iteration has already counted,
+    leaving the caller's loop to die on `IndexError: pop from an empty deque`.
+
+    The nesting is the defect rather than its symptom: `nest_asyncio` lets the
+    inner run complete, so merely awaiting `connect()` passes on a tree without
+    the fix. Hence the trap.
+    """
+    view = EvalLogTranscriptsView(EVAL_LOG.resolve().as_posix())
+    cache_key = view._cache_key
+    assert cache_key is not None
+    # A warm L2 cache skips the indexing branch entirely, so without this the
+    # test could pass having exercised nothing.
+    assert cache_key not in _sqlite_cache, (
+        "this test needs a cache miss; something cached this log's db first"
+    )
+
+    monkeypatch.setattr(caching, "run_coroutine", _nesting_trap)
+    try:
+        await view.connect()
+        assert view._conn is not None
+        # Guards the zero-column early return, which also never indexes.
+        assert not view._is_empty
+    finally:
+        await view.disconnect()
+        cached = _sqlite_cache.pop(cache_key, None)
+        if cached is not None:
+            cached.close()

@@ -342,7 +342,7 @@ class EvalLogTranscriptsView(TranscriptsView):
             if isinstance(self._logs_input, pd.DataFrame):
                 df = self._logs_input
             else:
-                df = _index_logs(self._logs_input)
+                df = await _index_logs_async(self._logs_input)
 
             # Guard: zero-column DataFrames produce invalid SQL
             # (e.g. eval logs with no samples). Set the empty flag and

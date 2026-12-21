@@ -4,6 +4,7 @@ from typing import Any
 
 import anyio
 import pytest
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model import ChatMessageUser
 from inspect_scout import (
     Result,
@@ -419,3 +420,32 @@ def test_resumed_validation_reaches_its_scanner(
     )
 
     assert _validated(resumed) == {"count_hello": ["t0"]}
+
+
+def test_resume_error_lists_usable_override_names(
+    database: str, tmp_path: Path
+) -> None:
+    async def equals(result: Result, target: JsonValue) -> bool:
+        return result.value == target
+
+    marker = tmp_path / "marker"
+    cases = [ValidationCase(id="t0", target="first")]
+    job = ScanJob(
+        scanners=_scanners(["Same", "Same"], marker),
+        validation={"Same": ValidationSet(cases=cases, predicate=equals)},
+    )
+    first = _scan(database, tmp_path / "scans", job)
+    marker.touch()
+
+    with pytest.raises(PrerequisiteError, match="predicates: same_1, same_2$"):
+        scan_resume(
+            first.location, display="none", predicate_overrides={"Same": equals}
+        )
+
+    resumed = scan_resume(
+        first.location,
+        display="none",
+        predicate_overrides={"same_1": equals, "same_2": equals},
+    )
+
+    assert _validated(resumed) == {"same_1": ["t0"], "same_2": ["t0"]}

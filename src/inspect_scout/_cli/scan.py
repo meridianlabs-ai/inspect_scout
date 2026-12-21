@@ -1,17 +1,7 @@
 import types
 from functools import reduce
 from logging import getLogger
-from typing import (
-    Annotated,
-    Any,
-    Callable,
-    Literal,
-    TypeVar,
-    Union,
-    cast,
-    get_args,
-    get_origin,
-)
+from typing import Any, Callable, Literal, TypeVar, cast, get_args, get_origin
 
 import click
 from click.core import ParameterSource
@@ -33,9 +23,10 @@ from inspect_ai.model import (
     ModelRoles,
     ResponseSchema,
 )
-from typing_extensions import TypeAliasType, Unpack
+from typing_extensions import Unpack
 
 from inspect_scout._project._project import read_project
+from inspect_scout._util.type_hints import is_union_type
 from inspect_scout._validation import validation_set
 from inspect_scout._validation.predicates import PREDICATES, ValidationPredicate
 from inspect_scout._validation.types import ValidationSet
@@ -399,46 +390,31 @@ extra_headers_option = click.option(
 )
 
 
-def _literal_choices(annotation: Any) -> tuple[str, ...]:
-    """Extract string choices from a (possibly Optional/Union/Annotated) Literal type."""
-    if isinstance(annotation, TypeAliasType):
-        return _literal_choices(annotation.__value__)
-    origin = get_origin(annotation)
-    if origin is Annotated:
-        args = get_args(annotation)
-        if not args:
-            raise ValueError(f"Empty Annotated type: {annotation!r}")
-        return _literal_choices(args[0])
-    if origin is Literal:
-        args = get_args(annotation)
-        if not args or not all(isinstance(arg, str) for arg in args):
-            raise ValueError(f"Expected string Literal choices, got {annotation!r}")
-        return tuple(dict.fromkeys(args))
-    if origin in (Union, types.UnionType):
-        choices: list[str] = []
-        for arg in get_args(annotation):
-            if arg is types.NoneType:
-                continue
-            for choice in _literal_choices(arg):
-                if choice not in choices:
-                    choices.append(choice)
-        if not choices:
-            raise ValueError(f"No string Literal choices in {annotation!r}")
-        return tuple(choices)
-    raise ValueError(f"Expected string Literal annotation, got {annotation!r}")
+def _generate_config_choice_type(field_name: str) -> "click.ParamType[str, Any]":
+    """Derive click.Choice for a GenerateConfig string-Literal field.
 
-
-def _generate_config_choices(field_name: str) -> tuple[str, ...]:
-    """Derive click.Choice values from a GenerateConfig Literal field."""
+    Falls back to click.STRING if upstream changes the field's annotation shape
+    so importing the CLI never fails; Pydantic still validates the value.
+    """
     field = GenerateConfig.model_fields.get(field_name)
     if field is None:
-        raise ValueError(f"Unknown GenerateConfig field: {field_name!r}")
-    return _literal_choices(field.annotation)
+        return click.STRING
+    annotation = field.annotation
+    if is_union_type(annotation):
+        non_none = [arg for arg in get_args(annotation) if arg is not types.NoneType]
+        if len(non_none) != 1:
+            return click.STRING
+        annotation = non_none[0]
+    if get_origin(annotation) is Literal:
+        args = get_args(annotation)
+        if args and all(isinstance(arg, str) for arg in args):
+            return click.Choice(args)
+    return click.STRING
 
 
 reasoning_effort_option = click.option(
     "--reasoning-effort",
-    type=click.Choice(_generate_config_choices("reasoning_effort")),
+    type=_generate_config_choice_type("reasoning_effort"),
     help="Constrains effort on reasoning. Defaults vary by provider and model and not all models support all values (please consult provider documentation for details).",
     envvar="SCOUT_SCAN_REASONING_EFFORT",
 )
@@ -452,14 +428,14 @@ reasoning_tokens_option = click.option(
 
 reasoning_summary_option = click.option(
     "--reasoning-summary",
-    type=click.Choice(_generate_config_choices("reasoning_summary")),
+    type=_generate_config_choice_type("reasoning_summary"),
     help="Provide summary of reasoning steps (OpenAI reasoning models only). Use 'auto' to access the most detailed summarizer available for the current model (defaults to 'auto' if your organization is verified by OpenAI).",
     envvar="SCOUT_SCAN_REASONING_SUMMARY",
 )
 
 reasoning_history_option = click.option(
     "--reasoning-history",
-    type=click.Choice(_generate_config_choices("reasoning_history")),
+    type=_generate_config_choice_type("reasoning_history"),
     help='Include reasoning in chat message history sent to generate (defaults to "auto", which uses the recommended default for each provider)',
     envvar="SCOUT_SCAN_REASONING_HISTORY",
 )

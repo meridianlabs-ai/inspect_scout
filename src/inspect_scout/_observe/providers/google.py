@@ -80,20 +80,23 @@ def _normalize_google_tool_config_dict(tool_config: dict[str, Any]) -> dict[str,
     if "functionCallingConfig" not in out and "function_calling_config" in out:
         out["functionCallingConfig"] = out.pop("function_calling_config")
     fcc = out.get("functionCallingConfig")
-    if (
-        isinstance(fcc, dict)
-        and "allowedFunctionNames" not in fcc
-        and "allowed_function_names" in fcc
-    ):
-        fcc = dict(fcc)
-        fcc["allowedFunctionNames"] = fcc.pop("allowed_function_names")
+    if fcc is not None:
+        fcc = _dump_google_object(fcc)
+        if isinstance(fcc, dict):
+            fcc = dict(fcc)
+            if "allowedFunctionNames" not in fcc and "allowed_function_names" in fcc:
+                fcc["allowedFunctionNames"] = fcc.pop("allowed_function_names")
         out["functionCallingConfig"] = fcc
     return out
 
 
 def _coerce_google_response_schema(gen_config: dict[str, Any]) -> dict[str, Any]:
-    """Convert Python-type responseSchema values to JSON Schema dicts."""
+    """Normalize nested SDK objects and Python-type responseSchema values."""
     out = dict(gen_config)
+    for tc_key in ("thinkingConfig", "thinking_config"):
+        tc = out.get(tc_key)
+        if tc is not None and not isinstance(tc, dict):
+            out[tc_key] = _dump_google_object(tc)
     for key in ("responseSchema", "response_schema"):
         schema = out.get(key)
         if schema is not None and not isinstance(schema, dict):
@@ -110,9 +113,8 @@ def _coerce_google_response_schema(gen_config: dict[str, Any]) -> dict[str, Any]
                     out.pop(key)
                 else:
                     out.pop(key)
-                    if (
-                        "responseJsonSchema" not in out
-                        and "response_json_schema" not in out
+                    if not out.get("responseJsonSchema") and not out.get(
+                        "response_json_schema"
                     ):
                         out["responseJsonSchema"] = json_schema
     return out

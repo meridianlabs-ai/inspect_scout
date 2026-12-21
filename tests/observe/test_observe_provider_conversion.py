@@ -72,6 +72,17 @@ async def test_google_installed_wrapper_extracts_sdk_config(
     def fake_generate_content(self: Any, *args: Any, **kwargs: Any) -> Any:
         return fake_response
 
+    # Restore all four SDK methods that GoogleProvider.install() wraps.
+    for attr in (
+        "Models.generate_content",
+        "AsyncModels.generate_content",
+        "Models.generate_content_stream",
+        "AsyncModels.generate_content_stream",
+    ):
+        cls_name, method_name = attr.split(".")
+        cls = getattr(genai.models, cls_name)
+        monkeypatch.setattr(cls, method_name, getattr(cls, method_name))
+
     monkeypatch.setattr(
         "google.genai.models.Models.generate_content", fake_generate_content
     )
@@ -360,6 +371,19 @@ async def test_google_build_event_tool_choice(
         ),
         (
             {
+                "temperature": 0.3,
+                "thinking_config": genai_types.ThinkingConfig(thinking_budget=1024),
+                "response_schema": _CitySchema,
+                "response_json_schema": None,
+            },
+            {
+                "temperature": 0.3,
+                "reasoning_tokens": 1024,
+                "response_schema_prop_type": ("name", "string"),
+            },
+        ),
+        (
+            {
                 "responseJsonSchema": {
                     "type": "object",
                     "properties": {"answer": {"type": "string"}},
@@ -384,6 +408,7 @@ async def test_google_build_event_tool_choice(
         "thinking_budget_dict",
         "sdk_generate_content_config",
         "sdk_python_list_response_schema",
+        "dict_with_nested_sdk_thinking_and_null_alt_schema",
         "response_json_schema",
         "response_openapi_schema",
     ],

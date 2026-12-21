@@ -12,6 +12,7 @@ from urllib.parse import quote, unquote
 
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
+import pyarrow.parquet as pq
 import pytest
 import zstandard
 from inspect_ai._util.path import chdir
@@ -482,6 +483,44 @@ def _key(relative: str) -> str:
 
 
 class TestScans:
+    @pytest.mark.asyncio
+    async def test_reference_detail_explains_missing_input(
+        self, tmp_path: Path, recorded_scan: Path
+    ) -> None:
+        project = _scan_project(tmp_path, recorded_scan)
+        scan_dir = project / "scans" / "group" / recorded_scan.name
+        parquet = scan_dir / "bundle_test_scanner.parquet"
+        table = pq.read_table(parquet, partitioning=None)
+        ref, copied, _ = table.column("uuid").to_pylist()
+
+        storage = table.column("input_storage").to_pylist()
+        storage[0] = "reference"
+        table = table.set_column(
+            table.schema.get_field_index("input_storage"),
+            "input_storage",
+            pa.array(storage),
+        )
+        pq.write_table(table, parquet)
+        with chdir(str(project)):
+            await bundle_view(
+                config=ViewConfig(transcripts_cli="./transcripts", scans_cli="./scans"),
+                output_dir=tmp_path / "out",
+            )
+        items = tmp_path / "out" / "api" / "scans" / "items"
+        details = (
+            items
+            / _key(f"group/{recorded_scan.name}")
+            / "details"
+            / "bundle_test_scanner"
+        )
+        inline = json.loads(_decompress(details / f"{copied}.json.zst"))
+        assert inline["input"] is not None and "input_error" not in inline
+        detail = json.loads(_decompress(details / f"{ref}.json.zst"))
+        assert detail["input_storage"] == "reference"
+        assert detail["input"] is None and detail["input_data"] is None
+        assert detail["input_error"]["reason"] == "not_resolved"
+        assert detail["scan_events"] is not None
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("spelling", ["relative", "absolute"])
     async def test_nested_scans_are_keyed_by_path_relative_to_scans_dir(

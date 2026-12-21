@@ -3,7 +3,7 @@
 from typing import Any, AsyncIterator, Iterator
 
 from inspect_ai.event import Event, ModelEvent
-from inspect_ai.model import StopReason
+from inspect_ai.model import ModelOutput
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.tool._tool_choice import ToolChoice
 from inspect_ai.tool._tool_info import ToolInfo
@@ -11,34 +11,15 @@ from inspect_ai.tool._tool_info import ToolInfo
 from .provider import ObjectProxyBase, ObserveEmit
 
 
-def _stop_reason_from_openai_error(error: Exception) -> StopReason | None:
-    """Map an OpenAI ``APIError`` raised mid-stream to an inspect ``StopReason``.
+def _openai_error_output(model_name: str, error: Exception) -> ModelOutput | None:
+    """Map an OpenAI refusal or context-limit error via inspect_ai."""
+    from inspect_ai.model._openai import openai_handle_bad_request
+    from openai import APIError
 
-    Mirrors the error-code detection in
-    ``inspect_ai.model._openai.openai_handle_bad_request``.
-    """
-    code = getattr(error, "code", None)
-    if code in (
-        "invalid_prompt",
-        "content_policy_violation",
-        "content_filter",
-        "cyber_policy",
-    ):
-        return "content_filter"
-    if code == "context_length_exceeded":
-        return "model_length"
-    return None
-
-
-def _error_message(error: Exception) -> str:
-    """Extract the human-readable message from an OpenAI error.
-
-    Mirrors ``inspect_ai.model._openai.openai_handle_bad_request``.
-    """
-    body = getattr(error, "body", None)
-    if isinstance(body, dict) and "message" in body:
-        return str(body.get("message"))
-    return getattr(error, "message", None) or str(error)
+    if not isinstance(error, APIError):
+        return None
+    handled = openai_handle_bad_request(model_name, error)
+    return handled if isinstance(handled, ModelOutput) else None
 
 
 def _response_is_empty(response: Any) -> bool:
@@ -244,18 +225,24 @@ class OpenAIProvider:
             # (streaming). Synthesize the event from request + error rather than
             # validating an empty response payload.
             event = await self._build_error_event(request, error, api)
-        elif api == "responses":
+            event.error = repr(error)
+            return event
+
+        if api == "responses":
             event = await self._build_responses_event(request, response)
         else:
             event = await self._build_completions_event(request, response)
 
         if error is not None:
             event.error = repr(error)
-            stop_reason = _stop_reason_from_openai_error(error)
-            if stop_reason is not None:
+            error_output = _openai_error_output(event.model, error)
+            if error_output is not None and error_output.choices:
+                error_choice = error_output.choices[0]
                 for choice in event.output.choices:
                     if choice.stop_reason == "unknown":
-                        choice.stop_reason = stop_reason
+                        choice.stop_reason = error_choice.stop_reason
+                        if choice.stop_details is None:
+                            choice.stop_details = error_choice.stop_details
         return event
 
     async def _build_error_event(
@@ -264,13 +251,12 @@ class OpenAIProvider:
         """Build a ModelEvent from a call that produced no response payload.
 
         Triggered by a non-streaming content-policy 400 or an SSE error event
-        before the first chunk/event. Mirrors
-        ``inspect_ai.model._openai.openai_handle_bad_request``: a synthetic
-        single-choice output carrying the error message as content, with
-        stop_reason inferred from the error code. Caller sets ``event.error``.
+        before the first chunk/event. Delegates refusal and limit mapping to
+        ``inspect_ai.model._openai.openai_handle_bad_request``; unrecognized
+        errors fall back to a synthetic single-choice output with
+        ``stop_reason="unknown"``. Caller sets ``event.error``.
         """
         from inspect_ai.model import (
-            ModelOutput,
             messages_from_openai,
             messages_from_openai_responses,
         )
@@ -287,12 +273,19 @@ class OpenAIProvider:
             input_messages = await messages_from_openai(
                 request.get("messages", []), model=model
             )
-        stop_reason = _stop_reason_from_openai_error(error) or "unknown"
-        output = ModelOutput.from_content(
-            model=model,
-            content=_error_message(error),
-            stop_reason=stop_reason,
-        )
+        output = _openai_error_output(model, error)
+        if output is None:
+            body = getattr(error, "body", None)
+            content = (
+                str(body["message"])
+                if isinstance(body, dict) and "message" in body
+                else getattr(error, "message", None) or str(error)
+            )
+            output = ModelOutput.from_content(
+                model=model,
+                content=content,
+                stop_reason="unknown",
+            )
         return ModelEvent(
             model=model,
             input=input_messages,

@@ -1553,6 +1553,8 @@ def _results_batches_prepass(
 
     top_level_types: set[str] = set()
     expanded_types: set[str] = set()
+    # native types of non-null values: the dtype follows these, not the tags
+    expanded_value_types: set[str] = set()
 
     for row_group in range(parquet.metadata.num_row_groups):
         value_type_column = parquet.read_row_group(
@@ -1567,7 +1569,9 @@ def _results_batches_prepass(
         # null findings never decide a type, so every decision is final once
         # two other types are seen: stop reading row groups we can no longer
         # learn from
-        decided = len(expanded_types - {"null"}) > 1
+        decided = len(expanded_types - {"null"}) > 1 and (
+            len(expanded_value_types - {"null"}) > 1
+        )
         if len(top_level_types) > 1 and (not has_value or decided):
             break
 
@@ -1587,13 +1591,15 @@ def _results_batches_prepass(
             for result in _parse_resultset_value(raw):
                 if isinstance(result, dict):
                     expanded_types.add(_result_value_type(result))
+                    expanded_value_types.add(_value_type(result.get("value")))
 
     # other batches hold numbers (cast from uniform number findings), Arrow
     # strings (scalar rows, which stay uncast beside resultsets), or str
     expanded_types.discard("null")
-    if expanded_types == {"number"}:
+    expanded_value_types.discard("null")
+    if expanded_value_types == {"number"}:
         null_value_dtype: str | pd.ArrowDtype = "Int64"
-    elif not expanded_types and top_level_types - {"resultset", "null"}:
+    elif not expanded_value_types and top_level_types - {"resultset", "null"}:
         null_value_dtype = pd.ArrowDtype(parquet.schema_arrow.field("value").type)
     else:
         null_value_dtype = "str"
@@ -1625,9 +1631,11 @@ def _result_value_type(result: dict[str, Any]) -> str:
     both read types from the parsed Result dicts the same way.
     """
     vtype = result.get("type")
-    if vtype is not None:
-        return str(vtype)
-    value = result.get("value")
+    return str(vtype) if vtype is not None else _value_type(result.get("value"))
+
+
+def _value_type(value: Any) -> str:
+    """Value type inferred from a parsed Result value."""
     if isinstance(value, bool):
         return "boolean"
     elif isinstance(value, (int, float)):

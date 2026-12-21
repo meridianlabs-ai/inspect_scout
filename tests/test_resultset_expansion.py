@@ -896,11 +896,15 @@ def _scan_two(scanner_: Scanner[Transcript], tmp_path: Path, **kwargs: Any) -> s
 
 @scanner(name="value_or_null", messages="all")
 def value_or_null_scanner(
-    value: bool | str | int, null_id: str, type: str | None, scalar: bool
+    value: bool | str | int,
+    null_id: str,
+    type: str | None,
+    scalar: bool,
+    null_type: str | None,
 ) -> Scanner[Transcript]:
     async def scan_transcript(transcript: Transcript) -> Result | list[Result]:
         if transcript.transcript_id == null_id:
-            return [Result(label="found", value=None)] * 2
+            return [Result(label="found", value=None, type=null_type)] * 2
         found = Result(label="found", value=value, type=type)
         return found if scalar else [found]
 
@@ -908,13 +912,16 @@ def value_or_null_scanner(
 
 
 @pytest.mark.parametrize(
-    "value,mean,value_type,type,scalar",
+    "value,mean,value_type,type,scalar,null_type",
     [
-        (True, {}, "boolean", None, False),
-        ("x", {}, "string", None, False),
-        ("x", {}, "category", "category", False),
-        ("x", {}, "string", None, True),
-        (1, {"value": 1.0}, "number", None, False),
+        (True, {}, "boolean", None, False, None),
+        ("x", {}, "string", None, False, None),
+        ("x", {}, "category", "category", False, None),
+        ("x", {}, "string", None, True, None),
+        ("x", {}, "string", None, True, "string"),
+        ("x", {}, "string", None, True, "number"),
+        (1, {"value": 1.0}, "number", None, False, None),
+        (5, {"value": 5.0}, "score", "score", False, None),
     ],
     ids=repr,
 )
@@ -927,11 +934,13 @@ def test_resultset_value_beside_null_batch(
     value_type: str,
     type: str | None,
     scalar: bool,
+    null_type: str | None,
     null_id: str,
     tmp_path: Path,
 ) -> None:
     """A batch of only null findings keeps the other batch's values and types."""
-    location = _scan_two(value_or_null_scanner(value, null_id, type, scalar), tmp_path)
+    scanner_ = value_or_null_scanner(value, null_id, type, scalar, null_type)
+    location = _scan_two(scanner_, tmp_path)
 
     frames = [
         (scan_results_df(location).scanners["value_or_null"], 1),
@@ -946,13 +955,14 @@ def test_resultset_value_beside_null_batch(
     frames.append((pd.concat(scan_results_batches(location, "value_or_null")), 1024))
 
     for df, n in frames:
-        assert [v for v in df["value"] if pd.notna(v)] == [value] * n
+        found = df[df["value"].notna()]
+        assert found["value"].tolist() == [value] * n
+        assert (found["value_type"] == value_type).all()
+        assert set(df.loc[df["value"].isna(), "value_type"]) == {null_type or "null"}
         assert df[["value"]].mean(numeric_only=True).to_dict() == mean
         if isinstance(value, str):
             matches = df[df["value"].str.contains(value)]["value"].tolist()
             assert matches == [value] * n
-        assert df.loc[df["value_type"] == value_type, "value"].tolist() == [value] * n
-        assert df.loc[df["value_type"] == "null", "value"].isna().all()
 
 
 @scanner(name="value_by_id", messages="all")

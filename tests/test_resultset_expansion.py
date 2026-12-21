@@ -891,6 +891,16 @@ def test_duckdb_resultset_null_metadata_is_valid_json() -> None:
         assert json.loads(rows["with_meta"]) == {"k": "v"}
 
 
+def _first_transcript_ids(n: int) -> list[str]:
+    import asyncio
+
+    async def _read() -> list[str]:
+        async with transcripts_from(LOGS_DIR).reader() as tr:
+            return [info.transcript_id async for info in tr.index()][:n]
+
+    return asyncio.run(_read())
+
+
 def test_duckdb_resultset_nulls_validation_columns() -> None:
     """scan_results_db() NULLs parent validation_* columns on expanded resultset rows."""
     from inspect_scout import ValidationCase, ValidationSet
@@ -905,21 +915,7 @@ def test_duckdb_resultset_nulls_validation_columns() -> None:
 
         return run
 
-    # Get first transcript id from the fixture logs
-    with tempfile.TemporaryDirectory() as tmpdir:
-        probe = scan(
-            scanners=[validated_rs()],
-            transcripts=transcripts_from(LOGS_DIR),
-            scans=tmpdir,
-            limit=1,
-            max_processes=1,
-        )
-        tid = str(
-            scan_results_df(probe.location, rows="transcripts")
-            .scanners["validated_rs"]["transcript_id"]
-            .iloc[0]
-        )
-
+    tid = _first_transcript_ids(1)[0]
     validation = ValidationSet(
         cases=[ValidationCase(id=tid, labels={"a": True, "b": False})]
     )
@@ -981,25 +977,13 @@ def test_duckdb_mixed_scalar_and_resultset_keeps_scalar_validation() -> None:
 
         return run
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        probe = scan(
-            scanners=[simple_scanner_factory()],
-            transcripts=transcripts_from(LOGS_DIR),
-            scans=tmpdir,
-            limit=2,
-            max_processes=1,
-        )
-        tids = (
-            scan_results_df(probe.location)
-            .scanners["simple_scanner"]["transcript_id"]
-            .tolist()
-        )
-        assert len(tids) == 2
+    tids = _first_transcript_ids(2)
+    assert len(tids) == 2
 
     validation = ValidationSet(
         cases=[
-            ValidationCase(id=str(tids[0]), target=True),
-            ValidationCase(id=str(tids[1]), target=True),
+            ValidationCase(id=tids[0], target=True),
+            ValidationCase(id=tids[1], target=True),
         ]
     )
 

@@ -62,7 +62,7 @@ from .spool import BlobSpool, ByteSpool, ItemSpool
 # in load_filtered.py minus _SECTION_TIMELINES (streaming skips timelines --
 # see the note on `elif prefix[0] == "t":` below). Keep both constant blocks
 # and both classify/dispatch loops (the HOT PATH comment below, and the one in
-# load_filtered.py's `_parse_and_filter`) in sync when either changes.
+# load_filtered.py's `_sample_parser`) in sync when either changes.
 #
 # load_filtered.py decides how much of the attachment table to retain from
 # `state.events_seen`; this path decides it up front from `events_config`
@@ -339,7 +339,7 @@ async def stream_parse_to_spool(
                     # HOT PATH: this classification runs 56M+ times per large parse.
                     # Avoid string slicing, startswith, or any allocation in common
                     # paths. Profile before changing. Mirrored in
-                    # load_filtered.py's `_parse_and_filter` (which also handles
+                    # load_filtered.py's `_sample_parser` (which also handles
                     # _SECTION_TIMELINES -- streaming has no such branch, see
                     # below). A change to this decision tree needs the same
                     # change there.

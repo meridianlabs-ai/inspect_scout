@@ -1,9 +1,9 @@
 import io
 import json
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Iterable
 from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import IO, Any, Callable
+from typing import IO, Any, Callable, NamedTuple
 
 import ijson
 from inspect_ai._util.async_bytes_reader import AsyncBytesReader, adapt_to_reader
@@ -19,7 +19,11 @@ from ..types import (
     TranscriptContent,
     TranscriptInfo,
 )
-from ..util import filter_transcript, merge_metadata
+from ..util import (
+    filter_transcript,
+    merge_metadata,
+    resolve_timelines_and_filter_events,
+)
 from .hydrate import hydrate_nested_tool_events
 from .reducer import (
     ATTACHMENT_PREFIX,
@@ -37,6 +41,7 @@ from .reducer import (
     TARGET_PREFIX,
     TIMELINES_ITEM_PREFIX,
     CoroutineGen,
+    EventTuple,
     ListProcessingConfig,
     ParseState,
     attachments_coroutine,
@@ -199,6 +204,16 @@ async def _load_with_json5_fallback(
             io_source.write(chunk)
     else:
         io_source = sample_bytes
+    return _parse_json5(io_source, t, messages, events, metadata)
+
+
+def _parse_json5(
+    io_source: IO[bytes],
+    t: TranscriptInfo,
+    messages: MessageFilter,
+    events: EventFilter,
+    metadata: bool,
+) -> Transcript:
     io_source.seek(0)
     data = json.load(io.TextIOWrapper(io_source, encoding="utf-8"))
     message_pool, call_pool = _pools_from_dict(data)
@@ -285,6 +300,22 @@ def _merge_unthinned_from_dict(
     return merge_metadata(base, overrides)
 
 
+def load_bounded_transcript(
+    payload: bytes, t: TranscriptInfo, content: TranscriptContent
+) -> Transcript:
+    """Parse a size-checked sample on the worker that materializes it."""
+    events = "all" if content.timeline is not None else content.events
+    metadata = content.metadata is not False
+    source = io.BytesIO(payload)
+    try:
+        parser = _sample_parser(content.messages, events, metadata)
+        parser.consume(ijson.parse(source, use_float=True))
+        transcript = _resolve_attachments(*_finish_parse(t, parser.state))
+    except ijson.JSONError:
+        transcript = _parse_json5(source, t, content.messages, events, metadata)
+    return resolve_timelines_and_filter_events(transcript, content)
+
+
 async def _parse_and_filter(
     sample_json: AsyncBytesReader,
     t: TranscriptInfo,
@@ -294,11 +325,26 @@ async def _parse_and_filter(
     metadata: bool = True,
     on_early_exit: Callable[[], None] | None = None,
 ) -> tuple[RawTranscript, dict[str, str]]:
-    """Single-pass stream parse, filter, and collect attachment references.
+    """Return the filtered transcript and its attachment references."""
+    parser = _sample_parser(messages_filter, events_filter, metadata, on_early_exit)
+    async with aclosing(json_event_batches(sample_json, ijson)) as batches:
+        async for batch in batches:
+            if parser.consume(batch):
+                break
+    return _finish_parse(t, parser.state)
 
-    Returns:
-        Tuple of (partial transcript, attachment references dict)
-    """
+
+class _SampleParser(NamedTuple):
+    state: ParseState
+    consume: Callable[[Iterable[EventTuple]], bool]
+
+
+def _sample_parser(
+    messages_filter: MessageFilter,
+    events_filter: EventFilter,
+    metadata: bool,
+    on_early_exit: Callable[[], None] | None = None,
+) -> _SampleParser:
     messages_config = (
         ListProcessingConfig(
             array_item_prefix="messages.item",
@@ -332,8 +378,7 @@ async def _parse_and_filter(
     metadata_coro = metadata_coroutine(state) if metadata else None
     target_coro: CoroutineGen | None = target_coroutine(state) if metadata else None
     scores_coro: CoroutineGen | None = scores_coroutine(state) if metadata else None
-    # One coroutine per pool prefix (see reducer.py for the two shapes);
-    # both target the same state field, so only the matching one activates.
+    # Both pool layouts feed the same state fields.
     message_pool_coros = (
         [
             message_pool_item_coroutine(state, MESSAGE_POOL_ITEM_PREFIX),
@@ -358,149 +403,147 @@ async def _parse_and_filter(
     last_prefix = ""
     current_section = _SECTION_OTHER
 
-    early_exit = False
-    async with aclosing(json_event_batches(sample_json, ijson)) as batches:
-        async for batch in batches:
-            for prefix, event, value in batch:
-                if prefix == "" and event == "map_key":
-                    pending_fields.discard(value)
+    def consume(batch: Iterable[EventTuple]) -> bool:
+        """Return true when no more JSON events are needed."""
+        nonlocal last_prefix, current_section, target_coro
+        for prefix, event, value in batch:
+            if prefix == "" and event == "map_key":
+                pending_fields.discard(value)
 
-                # Earlier top-level fields are complete when the events array starts.
-                if (
-                    events_coro is None
-                    and prefix == "events"
-                    and event == "start_array"
-                    and not state.attachment_refs
-                    and not pending_fields
-                ):
-                    if on_early_exit is not None:
-                        on_early_exit()
-                    early_exit = True
-                    break
+            # Earlier top-level fields are complete when the events array starts.
+            if (
+                events_coro is None
+                and prefix == "events"
+                and event == "start_array"
+                and not state.attachment_refs
+                and not pending_fields
+            ):
+                if on_early_exit is not None:
+                    on_early_exit()
+                return True
 
-                # HOT PATH: this classification runs 56M+ times per large parse. Avoid
-                # string slicing, startswith, or any allocation in common paths.
-                # Profile before changing. Mirrored in json/stream_parse.py's
-                # `stream_parse_to_spool` (minus the _SECTION_TIMELINES branch, which
-                # streaming skips -- see its own comment). A change to this decision
-                # tree needs the same change there.
-                if prefix != last_prefix:
-                    last_prefix = prefix
-                    p_len = len(prefix)
-                    if p_len == 0 or prefix[0] not in ("m", "e", "a", "t", "s", "c"):
-                        current_section = _SECTION_OTHER
-                    elif p_len < _MIN_SECTION_PREFIX_LEN:
-                        # Short prefixes: "events" (6), "scores" (6), "target" (6)
-                        if prefix == "scores":
-                            current_section = _SECTION_SCORES
-                        elif prefix == "target":
-                            current_section = _SECTION_TARGET
-                        elif prefix == "events":
-                            # The section's own start_array, which fires even for an
-                            # empty array -- unlike "events.item".
-                            state.events_seen = True
-                            current_section = _SECTION_OTHER
-                        else:
-                            current_section = _SECTION_OTHER
-                    elif prefix[0] == "m":
-                        # "messages" vs "metadata": both start "me", discriminate on 3rd char.
-                        if (
-                            p_len >= _MESSAGES_ITEM_PREFIX_LEN
-                            and prefix[2] == "s"
-                            and prefix[:_MESSAGES_ITEM_PREFIX_LEN]
-                            == MESSAGES_ITEM_PREFIX
-                        ):
-                            current_section = _SECTION_MESSAGES
-                        elif prefix[2] == "t" and (
-                            prefix == "metadata" or prefix.startswith(METADATA_PREFIX)
-                        ):
-                            current_section = _SECTION_METADATA
-                        elif (
-                            p_len >= _MESSAGE_POOL_ITEM_PREFIX_LEN
-                            and prefix[:_MESSAGE_POOL_ITEM_PREFIX_LEN]
-                            == MESSAGE_POOL_ITEM_PREFIX
-                        ):
-                            current_section = _SECTION_MESSAGE_POOL
-                        else:
-                            current_section = _SECTION_OTHER
-                    elif prefix[0] == "e":
-                        # events array, or an events_data.* pool sub-array.
-                        if (
-                            p_len >= _EVENTS_ITEM_PREFIX_LEN
-                            and prefix[:_EVENTS_ITEM_PREFIX_LEN] == EVENTS_ITEM_PREFIX
-                        ):
-                            current_section = _SECTION_EVENTS
-                        elif (
-                            p_len >= _EVENTS_DATA_MESSAGES_ITEM_PREFIX_LEN
-                            and prefix[:_EVENTS_DATA_MESSAGES_ITEM_PREFIX_LEN]
-                            == EVENTS_DATA_MESSAGES_ITEM_PREFIX
-                        ):
-                            current_section = _SECTION_MESSAGE_POOL
-                        elif (
-                            p_len >= _EVENTS_DATA_CALLS_ITEM_PREFIX_LEN
-                            and prefix[:_EVENTS_DATA_CALLS_ITEM_PREFIX_LEN]
-                            == EVENTS_DATA_CALLS_ITEM_PREFIX
-                        ):
-                            current_section = _SECTION_CALL_POOL
-                        else:
-                            current_section = _SECTION_OTHER
-                    elif (
-                        prefix[0] == "a"
-                        and p_len >= _ATTACHMENTS_PREFIX_LEN
-                        and prefix[:_ATTACHMENTS_PREFIX_LEN] == ATTACHMENTS_PREFIX
-                    ):
-                        current_section = _SECTION_ATTACHMENTS
-                    elif (
-                        prefix[0] == "c"
-                        and p_len >= _CALL_POOL_ITEM_PREFIX_LEN
-                        and prefix[:_CALL_POOL_ITEM_PREFIX_LEN] == CALL_POOL_ITEM_PREFIX
-                    ):
-                        current_section = _SECTION_CALL_POOL
-                    elif prefix[0] == "t":
-                        if prefix[1] == _TARGET_CHAR1:
-                            current_section = _SECTION_TARGET
-                        elif (
-                            p_len >= _TIMELINES_ITEM_PREFIX_LEN
-                            and prefix[:_TIMELINES_ITEM_PREFIX_LEN]
-                            == TIMELINES_ITEM_PREFIX
-                        ):
-                            current_section = _SECTION_TIMELINES
-                        else:
-                            current_section = _SECTION_OTHER
-                    elif (
-                        prefix[0] == "s"
-                        and prefix[:_SCORES_PREFIX_LEN] == SCORES_PREFIX
-                    ):
+            # HOT PATH: this classification runs 56M+ times per large parse. Avoid
+            # string slicing, startswith, or any allocation in common paths.
+            # Profile before changing. Mirrored in json/stream_parse.py's
+            # `stream_parse_to_spool` (minus the _SECTION_TIMELINES branch, which
+            # streaming skips -- see its own comment). A change to this decision
+            # tree needs the same change there.
+            if prefix != last_prefix:
+                last_prefix = prefix
+                p_len = len(prefix)
+                if p_len == 0 or prefix[0] not in ("m", "e", "a", "t", "s", "c"):
+                    current_section = _SECTION_OTHER
+                elif p_len < _MIN_SECTION_PREFIX_LEN:
+                    # Short prefixes: "events" (6), "scores" (6), "target" (6)
+                    if prefix == "scores":
                         current_section = _SECTION_SCORES
+                    elif prefix == "target":
+                        current_section = _SECTION_TARGET
+                    elif prefix == "events":
+                        # The section's own start_array, which fires even for an
+                        # empty array -- unlike "events.item".
+                        state.events_seen = True
+                        current_section = _SECTION_OTHER
                     else:
                         current_section = _SECTION_OTHER
+                elif prefix[0] == "m":
+                    # "messages" vs "metadata": both start "me", discriminate on 3rd char.
+                    if (
+                        p_len >= _MESSAGES_ITEM_PREFIX_LEN
+                        and prefix[2] == "s"
+                        and prefix[:_MESSAGES_ITEM_PREFIX_LEN] == MESSAGES_ITEM_PREFIX
+                    ):
+                        current_section = _SECTION_MESSAGES
+                    elif prefix[2] == "t" and (
+                        prefix == "metadata" or prefix.startswith(METADATA_PREFIX)
+                    ):
+                        current_section = _SECTION_METADATA
+                    elif (
+                        p_len >= _MESSAGE_POOL_ITEM_PREFIX_LEN
+                        and prefix[:_MESSAGE_POOL_ITEM_PREFIX_LEN]
+                        == MESSAGE_POOL_ITEM_PREFIX
+                    ):
+                        current_section = _SECTION_MESSAGE_POOL
+                    else:
+                        current_section = _SECTION_OTHER
+                elif prefix[0] == "e":
+                    if (
+                        p_len >= _EVENTS_ITEM_PREFIX_LEN
+                        and prefix[:_EVENTS_ITEM_PREFIX_LEN] == EVENTS_ITEM_PREFIX
+                    ):
+                        current_section = _SECTION_EVENTS
+                    elif (
+                        p_len >= _EVENTS_DATA_MESSAGES_ITEM_PREFIX_LEN
+                        and prefix[:_EVENTS_DATA_MESSAGES_ITEM_PREFIX_LEN]
+                        == EVENTS_DATA_MESSAGES_ITEM_PREFIX
+                    ):
+                        current_section = _SECTION_MESSAGE_POOL
+                    elif (
+                        p_len >= _EVENTS_DATA_CALLS_ITEM_PREFIX_LEN
+                        and prefix[:_EVENTS_DATA_CALLS_ITEM_PREFIX_LEN]
+                        == EVENTS_DATA_CALLS_ITEM_PREFIX
+                    ):
+                        current_section = _SECTION_CALL_POOL
+                    else:
+                        current_section = _SECTION_OTHER
+                elif (
+                    prefix[0] == "a"
+                    and p_len >= _ATTACHMENTS_PREFIX_LEN
+                    and prefix[:_ATTACHMENTS_PREFIX_LEN] == ATTACHMENTS_PREFIX
+                ):
+                    current_section = _SECTION_ATTACHMENTS
+                elif (
+                    prefix[0] == "c"
+                    and p_len >= _CALL_POOL_ITEM_PREFIX_LEN
+                    and prefix[:_CALL_POOL_ITEM_PREFIX_LEN] == CALL_POOL_ITEM_PREFIX
+                ):
+                    current_section = _SECTION_CALL_POOL
+                elif prefix[0] == "t":
+                    if prefix[1] == _TARGET_CHAR1:
+                        current_section = _SECTION_TARGET
+                    elif (
+                        p_len >= _TIMELINES_ITEM_PREFIX_LEN
+                        and prefix[:_TIMELINES_ITEM_PREFIX_LEN] == TIMELINES_ITEM_PREFIX
+                    ):
+                        current_section = _SECTION_TIMELINES
+                    else:
+                        current_section = _SECTION_OTHER
+                elif prefix[0] == "s" and prefix[:_SCORES_PREFIX_LEN] == SCORES_PREFIX:
+                    current_section = _SECTION_SCORES
+                else:
+                    current_section = _SECTION_OTHER
 
-                if current_section == _SECTION_MESSAGES and messages_coro:
-                    messages_coro.send((prefix, event, value))
-                elif current_section == _SECTION_EVENTS and events_coro:
-                    events_coro.send((prefix, event, value))
-                elif current_section == _SECTION_ATTACHMENTS:
-                    attachments_coro.send((prefix, event, value))
-                elif current_section == _SECTION_METADATA and metadata_coro:
-                    metadata_coro.send((prefix, event, value))
-                elif current_section == _SECTION_TARGET and target_coro is not None:
-                    try:
-                        target_coro.send((prefix, event, value))
-                    except StopIteration:
-                        target_coro = None
-                elif current_section == _SECTION_TIMELINES and timelines_coro:
-                    timelines_coro.send((prefix, event, value))
-                elif current_section == _SECTION_SCORES and scores_coro:
-                    scores_coro.send((prefix, event, value))
-                elif current_section == _SECTION_MESSAGE_POOL and message_pool_coros:
-                    for coro in message_pool_coros:
-                        coro.send((prefix, event, value))
-                elif current_section == _SECTION_CALL_POOL and call_pool_coros:
-                    for coro in call_pool_coros:
-                        coro.send((prefix, event, value))
-            if early_exit:
-                break
+            if current_section == _SECTION_MESSAGES and messages_coro:
+                messages_coro.send((prefix, event, value))
+            elif current_section == _SECTION_EVENTS and events_coro:
+                events_coro.send((prefix, event, value))
+            elif current_section == _SECTION_ATTACHMENTS:
+                attachments_coro.send((prefix, event, value))
+            elif current_section == _SECTION_METADATA and metadata_coro:
+                metadata_coro.send((prefix, event, value))
+            elif current_section == _SECTION_TARGET and target_coro is not None:
+                try:
+                    target_coro.send((prefix, event, value))
+                except StopIteration:
+                    target_coro = None
+            elif current_section == _SECTION_TIMELINES and timelines_coro:
+                timelines_coro.send((prefix, event, value))
+            elif current_section == _SECTION_SCORES and scores_coro:
+                scores_coro.send((prefix, event, value))
+            elif current_section == _SECTION_MESSAGE_POOL and message_pool_coros:
+                for coro in message_pool_coros:
+                    coro.send((prefix, event, value))
+            elif current_section == _SECTION_CALL_POOL and call_pool_coros:
+                for coro in call_pool_coros:
+                    coro.send((prefix, event, value))
+        return False
 
+    return _SampleParser(state=state, consume=consume)
+
+
+def _finish_parse(
+    t: TranscriptInfo, state: ParseState
+) -> tuple[RawTranscript, dict[str, str]]:
     return (
         RawTranscript(
             id=t.transcript_id,

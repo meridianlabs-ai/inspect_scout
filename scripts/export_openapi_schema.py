@@ -34,6 +34,7 @@ def main() -> None:
     from inspect_scout._view._api_v2_transcripts import (
         RawEncoding as _RawEncoding,
     )
+    from inspect_scout._view._input_reference import InputReferenceReason
     from inspect_scout._view.invalidationTopics import (
         InvalidationTopic as _InvalidationTopic,
     )
@@ -45,12 +46,19 @@ def main() -> None:
     class RawEncoding(RootModel[_RawEncoding]):
         pass
 
+    class InputReferenceError(BaseModel):
+        """Why a reference row's input is not shown."""
+
+        reason: InputReferenceReason
+        message: str
+
     class ScannerInputResponse(BaseModel):
         """Schema-only type for scanner input column values."""
 
         input_type: ScannerInputNames
         input: ScannerInput | None = None
         input_data: EventsData | None = None
+        input_error: InputReferenceError | None = None
 
     # Create the real app, then add stub endpoints for scout-specific types.
     app = v2_api_app()

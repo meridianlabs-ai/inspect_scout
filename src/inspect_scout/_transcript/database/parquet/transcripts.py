@@ -9,6 +9,7 @@ from logging import getLogger
 from pathlib import Path
 from typing import Any, AsyncIterable, AsyncIterator, Iterable, cast
 
+import anyio
 import duckdb
 import pandas as pd
 import pyarrow as pa
@@ -45,7 +46,7 @@ from ...._util.duckdb import (
     restrict_external_access,
     to_arrow_table,
 )
-from ...json.load_filtered import load_filtered_transcript
+from ...json.load_filtered import load_bounded_transcript, load_filtered_transcript
 from ...transcripts import (
     Transcripts,
     TranscriptsReader,
@@ -89,7 +90,9 @@ class _ParquetStreamContextManager:
         self,
         parquet_path: str,
         transcript_id: str,
+        available: set[str],
     ) -> None:
+        self._available = available
         self._parquet_path = parquet_path
         self._transcript_id = transcript_id
         self._conn: duckdb.DuckDBPyConnection | None = None
@@ -129,60 +132,21 @@ class _ParquetStreamContextManager:
         """Stream JSON chunks from DuckDB query result."""
         assert self._conn is not None
 
-        try:
-            sql = (
-                "SELECT messages, events, events_data, timelines"
-                " FROM read_parquet(?, union_by_name=true)"
-                " WHERE transcript_id = ?"
-            )
-            result = fetch_one(
-                self._conn,
-                sql,
-                [escape_duckdb_glob(self._parquet_path), self._transcript_id],
-            )
-        except duckdb.BinderException:
-            # Old file missing events_data/timelines columns — retry without
-            try:
-                sql = (
-                    "SELECT messages, events, events_data"
-                    " FROM read_parquet(?, union_by_name=true)"
-                    " WHERE transcript_id = ?"
-                )
-                result = fetch_one(
-                    self._conn,
-                    sql,
-                    [escape_duckdb_glob(self._parquet_path), self._transcript_id],
-                )
-            except duckdb.BinderException:
-                try:
-                    sql = (
-                        "SELECT messages, events"
-                        " FROM read_parquet(?, union_by_name=true)"
-                        " WHERE transcript_id = ?"
-                    )
-                    result = fetch_one(
-                        self._conn,
-                        sql,
-                        [
-                            escape_duckdb_glob(self._parquet_path),
-                            self._transcript_id,
-                        ],
-                    )
-                except duckdb.BinderException:
-                    result = None
-
-        messages_json: str | None = None
-        events_json: str | None = None
-        events_data_json: str | None = None
-        timelines_json: str | None = None
-
-        if result:
-            messages_json = result[0]
-            events_json = result[1]
-            if len(result) > 2:
-                events_data_json = result[2]
-            if len(result) > 3:
-                timelines_json = result[3]
+        columns = ", ".join(
+            quote_identifier(name) if name in self._available else "NULL"
+            for name in ("messages", "events", "events_data", "timelines")
+        )
+        result = fetch_one(
+            self._conn,
+            f"SELECT {columns} FROM read_parquet(?) WHERE transcript_id = ?",
+            [escape_duckdb_glob(self._parquet_path), self._transcript_id],
+        )
+        messages_json, events_json, events_data_json, timelines_json = result or (
+            None,
+            None,
+            None,
+            None,
+        )
 
         yield b'{"messages": '
         if messages_json:
@@ -653,27 +617,22 @@ class ParquetTranscriptsDB(TranscriptsDB):
             return transcript_ids
 
     def _get_content_size(self, full_path: str, transcript_id: str) -> int:
-        """Get decompressed size of messages+events+events_data columns for a transcript."""
+        """Count UTF-8 bytes across the transcript's stored content columns."""
         assert self._conn is not None
-        try:
-            result = fetch_one(
-                self._conn,
-                """
-                SELECT COALESCE(LENGTH(messages), 0) + COALESCE(LENGTH(events), 0)
-                     + COALESCE(LENGTH(events_data), 0)
-                FROM read_parquet(?) WHERE transcript_id = ?
-                """,
-                [escape_duckdb_glob(full_path), transcript_id],
-            )
-        except duckdb.BinderException:
-            result = fetch_one(
-                self._conn,
-                """
-                SELECT COALESCE(LENGTH(messages), 0) + COALESCE(LENGTH(events), 0)
-                FROM read_parquet(?) WHERE transcript_id = ?
-                """,
-                [escape_duckdb_glob(full_path), transcript_id],
-            )
+        columns = CONTENT_COLUMNS.intersection(
+            self._get_available_content_columns(full_path)
+        )
+        if not columns:
+            return 0
+        size = " + ".join(
+            f"COALESCE(strlen({quote_identifier(column)}), 0)"
+            for column in sorted(columns)
+        )
+        result = fetch_one(
+            self._conn,
+            f"SELECT {size} FROM read_parquet(?) WHERE transcript_id = ?",
+            [escape_duckdb_glob(full_path), transcript_id],
+        )
         return result[0] if result else 0
 
     @override
@@ -732,7 +691,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
             # needs the events even when none were requested.
             need_events = content.events is not None or need_timelines
 
-            if not need_messages and not need_events and not need_timelines:
+            if not need_messages and not need_events and max_bytes is None:
                 # No content needed - use model_construct to preserve LazyJSONDict
                 return transcript_no_content()
 
@@ -772,6 +731,9 @@ class ParquetTranscriptsDB(TranscriptsDB):
                     raise TranscriptTooLargeError(
                         t.transcript_id, content_size, max_bytes
                     )
+
+            if not columns:
+                return transcript_no_content()
 
             # Try optimistic read first (fast path for files with all columns)
             try:
@@ -866,6 +828,12 @@ class ParquetTranscriptsDB(TranscriptsDB):
 
                 yield b"}"
 
+            if max_bytes is not None:
+                payload = b"".join([chunk async for chunk in stream_content_bytes()])
+                return await anyio.to_thread.run_sync(
+                    load_bounded_transcript, payload, t, content
+                )
+
             # When timelines are requested, load all events so that
             # stored timeline UUID references can be resolved (stored
             # timelines may reference any event type, not just the
@@ -936,7 +904,11 @@ class ParquetTranscriptsDB(TranscriptsDB):
         content_size = self._get_content_size(full_path, t.transcript_id)
 
         return TranscriptMessagesAndEvents(
-            data=_ParquetStreamContextManager(full_path, t.transcript_id),
+            data=_ParquetStreamContextManager(
+                full_path,
+                t.transcript_id,
+                self._get_available_content_columns(full_path),
+            ),
             compression_method=None,
             uncompressed_size=content_size,
         )
@@ -1928,11 +1900,8 @@ class ParquetTranscriptsDB(TranscriptsDB):
         """
         assert self._location is not None
 
-        # For local backends, if the location doesn't yet exist, create
-        # it (so subsequent writes succeed) and short-circuit to an empty
-        # result. Remote backends (S3/HF) don't get this treatment: we
-        # don't pre-create remote dirs, and listing errors propagate.
-        if not (self._is_s3() or self._is_hf()):
+        # Let fsspec resolve read-only paths, including "~/" and file URIs.
+        if not self._read_only and not (self._is_s3() or self._is_hf()):
             location_path = UPath(self._location)
             if not location_path.exists():
                 location_path.mkdir(parents=True, exist_ok=True)
@@ -2268,41 +2237,6 @@ class ParquetTranscriptsDB(TranscriptsDB):
         # The location picks the filesystem: a file name may contain "::".
         return str(filesystem(location).fs._strip_protocol(full_path))
 
-    def _to_relative_filename(self, absolute_path: str) -> str:
-        """Convert absolute path to filename relative to database location.
-
-        Inverse of _full_parquet_path(). Used for comparing discovered parquet
-        files against filenames stored in the index.
-
-        Args:
-            absolute_path: Full path (e.g., '/path/to/db/file.parquet' or
-                          's3://bucket/db/file.parquet')
-
-        Returns:
-            Relative filename (e.g., 'file.parquet')
-        """
-        if self._location is None:
-            return absolute_path
-
-        # For local paths, resolve to absolute so a relative `self._location`
-        # (e.g. passed via `-T transcripts`) still matches the absolute paths
-        # that fsspec returns from `iter_files`. The view server also sends
-        # `file://` URIs as the location, so strip that scheme first. S3/HF
-        # locations are URIs and must not be touched by Path().
-        if self._is_s3() or self._is_hf():
-            location_str = str(UPath(self._location))
-        else:
-            loc = self._location
-            if loc.startswith("file://"):
-                loc = loc[len("file://") :]
-            location_str = str(Path(loc).absolute())
-        location_prefix = location_str + "/"
-        if absolute_path.startswith(location_prefix):
-            return absolute_path[len(location_prefix) :]
-
-        # Already relative or different prefix - return as-is
-        return absolute_path
-
     async def _check_index_coverage(self) -> None:
         """Warn if parquet files exist that aren't in the index.
 
@@ -2317,9 +2251,15 @@ class ParquetTranscriptsDB(TranscriptsDB):
         ).fetchall()
         indexed_filenames = {row[0] for row in result}
 
-        # Discover actual parquet files and normalize to relative paths
         actual_files = await self._discover_parquet_files()
-        actual_filenames = {self._to_relative_filename(f) for f in actual_files}
+        # Match fsspec discovery for "~/" and file URIs.
+        location = self._location
+        if self._is_s3() or self._is_hf():
+            directory = str(UPath(location))
+        else:
+            directory = str(filesystem(location).fs._strip_protocol(location))
+        prefix = directory.rstrip("/") + "/"
+        actual_filenames = {path.removeprefix(prefix) for path in actual_files}
 
         # Check for unindexed files
         unindexed = actual_filenames - indexed_filenames

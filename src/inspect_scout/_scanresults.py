@@ -12,13 +12,8 @@ from upath import UPath
 
 from ._query import Column
 from ._recorder.factory import scan_recorder_type_for_location
-from ._recorder.file import (
-    LazyScannerMapping,
-    _cast_result_value,
-    _result_value_cast,
-)
+from ._recorder.file import LazyScannerMapping, _cast_value_column
 from ._recorder.recorder import (
-    ResultValueCast,
     ScanResultsArrow,
     ScanResultsDB,
     ScanResultsDF,
@@ -306,11 +301,12 @@ def scan_results_batches(
 
     # same transformations (and order) as scan_results_df(), with file-scoped
     # decisions supplied by the recorder's pre-pass
-    value_cast = results.resultset_value_cast() if rows == "results" else None
     for df in results.batches:
         df = _expand_events_in_df(df)
-        if value_cast is not None:
-            df = _expand_resultset_rows(df, value_cast=value_cast)
+        if rows == "results":
+            df = _expand_resultset_rows(
+                df, value_types_uniform=results.resultset_value_types_uniform
+            )
         yield df
 
 
@@ -639,7 +635,7 @@ def _resolve_attachment_refs(value: Any, attachments: dict[str, str]) -> Any:
 
 
 def _expand_resultset_rows(
-    df: pd.DataFrame, *, value_cast: ResultValueCast | None = None
+    df: pd.DataFrame, *, value_types_uniform: bool | None = None
 ) -> pd.DataFrame:
     """
     Expand rows where value_type == "resultset" into multiple rows.
@@ -653,10 +649,11 @@ def _expand_resultset_rows(
 
     Args:
         df: DataFrame potentially containing resultset rows
-        value_cast: How to cast the expanded values. Streaming callers supply
-            this as a file-level decision (a batch is a subset of the file, so
-            deciding per batch could give another dtype than the whole-file
-            path). None (the default) decides from this DataFrame.
+        value_types_uniform: Whether the expanded result value types are
+            uniform. Streaming callers supply this as a file-level decision
+            (a batch is a subset of the file, so deciding per batch could
+            cast where the whole-file path would not). None (the default)
+            decides from this DataFrame.
 
     Returns:
         DataFrame with resultset rows expanded
@@ -711,29 +708,22 @@ def _expand_resultset_rows(
     # Use max_level=1 to prevent deep flattening of nested structures within value
     result_fields = pd.json_normalize(expanded["value"].tolist(), max_level=1)
 
-    # Take the value column straight from the parsed Result dicts rather than
-    # from json_normalize, which flattens dict values into value.* columns,
-    # drops empty dicts, leaves dict rows' value as NaN when dict and scalar
-    # values mix, and has no value column at all when every value is null
-    # (a null value is stored by omitting the key).
-    result_fields = result_fields.drop(
-        columns=[
-            col
-            for col in result_fields.columns
-            if col == "value" or col.startswith("value.")
+    # Handle case where value field is an object/dict that got flattened.
+    # Even with max_level=1, pd.json_normalize flattens first-level dicts,
+    # creating columns like value.confidence, value.message_numbers. Take the
+    # value column straight from the parsed Result dicts instead: normalize
+    # only reliably produces a plain "value" column when no result in the
+    # frame is dict-valued, and when results mix dict and scalar values it
+    # leaves the dict rows' "value" as NaN (their contents stranded in the
+    # flattened columns), which would otherwise be inferred as "number".
+    value_cols = [col for col in result_fields.columns if col.startswith("value.")]
+    if value_cols:
+        result_fields["value"] = [
+            result.get("value") if isinstance(result, dict) else None
+            for result in expanded["value"]
         ]
-    )
-    value_cast = value_cast or _result_value_cast(expanded["value"])
-    values = [
-        _cast_result_value(
-            result.get("value") if isinstance(result, dict) else None,
-            value_cast.vtype,
-        )
-        for result in expanded["value"]
-    ]
-    result_fields["value"] = pd.Series(
-        [value_cast.na if v is None else v for v in values], dtype=value_cast.dtype
-    )
+        # Drop the flattened columns now that we've restored value
+        result_fields = result_fields.drop(columns=value_cols)
 
     # Drop the old result-related columns from expanded dataframe
     columns_to_drop = [
@@ -829,6 +819,12 @@ def _expand_resultset_rows(
         expanded["message_references"] = "[]"
         expanded["event_references"] = "[]"
 
+    # Apply type casting to the value column based on value_type (skipped
+    # when a file-level decision says types are mixed overall; when uniform,
+    # this frame is a uniform subset so the cast is identical)
+    if value_types_uniform is not False:
+        expanded = _cast_value_column(expanded)
+
     # NULL out scan execution fields to avoid incorrect aggregation
     # (these represent the scan execution, not individual results)
     if "scan_total_tokens" in expanded.columns:
@@ -845,7 +841,13 @@ def _expand_resultset_rows(
         synthetic_rows = synthetic_rows.drop(columns=[_RESULTSET_INDEX])
 
     # Combine with other rows (including synthetic rows)
-    return _concat_aligned([other_rows, expanded, synthetic_rows])
+    combined = _concat_aligned([other_rows, expanded, synthetic_rows])
+
+    # normalize makes no value column when every value is null (stored by
+    # omitting the key); give it NaN, as concat does for a frame without one
+    if "value" not in combined.columns:
+        combined["value"] = float("nan")
+    return combined
 
 
 def _concat_aligned(frames: list[pd.DataFrame]) -> pd.DataFrame:
@@ -894,13 +896,6 @@ def _concat_aligned(frames: list[pd.DataFrame]) -> pd.DataFrame:
             elif df_aligned[col].isna().all() and col in column_dtypes:
                 # All-NA pyarrow column → non-nullable numpy numeric fails on
                 # int(pd.NA); fall back to object so concat can handle it.
-                # Casting nulls to NumPy bool would make them False, so keep
-                # them; nullable booleans keep nulls and stay maskable.
-                dtype = column_dtypes[col]
-                if pd.api.types.is_bool_dtype(dtype) and not isinstance(
-                    dtype, pd.api.extensions.ExtensionDtype
-                ):
-                    continue
                 try:
                     df_aligned[col] = df_aligned[col].astype(column_dtypes[col])
                 except (TypeError, ValueError):

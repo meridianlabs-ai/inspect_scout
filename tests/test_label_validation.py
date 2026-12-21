@@ -687,5 +687,5 @@ def test_split_scan_validates_null_finding(target: bool, tmp_path: Path) -> None
     results = scan_results_df(status.location).scanners["flag"]
     batches = pd.concat(scan_results_batches(status.location, "flag"))
     for frame in (results, batches):
-        assert frame["value"].tolist() == [None] * calls
+        assert frame["value"].isna().all()
         assert frame["value_type"].tolist() == ["null"] * calls

@@ -5,7 +5,7 @@ import os
 import secrets
 import stat
 import tempfile
-from collections.abc import AsyncIterator, Generator, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from logging import getLogger
 from pathlib import Path
@@ -61,7 +61,6 @@ from .._transcript.types import TranscriptInfo
 from .._util._async import as_value
 from .._util.duckdb import create_parquet_view, fetch_one, restrict_external_access
 from .recorder import (
-    ResultValueCast,
     ScanRecorder,
     ScanResultsArrow,
     ScanResultsBatches,
@@ -685,7 +684,7 @@ class FileRecorder(ScanRecorder):
 
         return ScanResultsBatches(
             batches=batches(),
-            resultset_value_cast=prepass.resultset_value_cast,
+            resultset_value_types_uniform=prepass.resultset_value_types_uniform,
         )
 
     @override
@@ -1518,8 +1517,8 @@ class _ResultsBatchesPrepass(NamedTuple):
     value_type_uniform: bool
     """Whether the top-level value_type column has one distinct non-null value."""
 
-    resultset_value_cast: Callable[[], ResultValueCast]
-    """How the expanded resultset value column is cast, read on first call."""
+    resultset_value_types_uniform: bool
+    """Whether the expanded resultset result value types are uniform."""
 
 
 def _results_batches_prepass(
@@ -1529,145 +1528,62 @@ def _results_batches_prepass(
 
     The single-DataFrame path decides value casting over the whole frame:
     `_cast_value_column()` keys off the distinct value_type values it sees,
-    and resultset expansion decides how to cast the *expanded* result values
-    from all of them. Streamed batches are subsets of the file, so both
-    decisions are computed here over the whole file instead.
+    and resultset expansion applies the same logic to the *expanded* result
+    value types. Streamed batches are subsets of the file, so both decisions
+    are computed here over the whole file instead.
 
-    Reads one row group at a time, keeping only the distinct types and value
-    kinds seen so far, so the pre-pass stays memory-bounded like the main read.
-    The value column is read only on the first call of `resultset_value_cast`,
-    only for row groups that contain resultset rows, and only until the cast is
-    decided.
+    Reads one row group at a time, keeping only the distinct types seen so
+    far, so the pre-pass stays memory-bounded like the main read. The value
+    column is only read for row groups that contain resultset rows.
 
     `columns` is the post-exclusion column list: decisions must reflect the
     same columns the single-DataFrame path would see after exclusions.
     """
     if "value_type" not in columns:
         return _ResultsBatchesPrepass(
-            value_type_uniform=False,
-            resultset_value_cast=lambda: _result_value_cast([]),
+            value_type_uniform=False, resultset_value_types_uniform=False
         )
-
-    def value_types(start: int) -> "Iterator[tuple[int, pa.ChunkedArray[Any]]]":
-        for row_group in range(start, parquet.metadata.num_row_groups):
-            yield (
-                row_group,
-                parquet.read_row_group(row_group, columns=["value_type"]).column(
-                    "value_type"
-                ),
-            )
+    has_value = "value" in columns
 
     top_level_types: set[str] = set()
-    types_read = 0
-    for row_group, value_type_column in value_types(0):
-        types_read = row_group + 1
+    expanded_types: set[str] = set()
+
+    for row_group in range(parquet.metadata.num_row_groups):
+        value_type_column = parquet.read_row_group(
+            row_group, columns=["value_type"]
+        ).column("value_type")
         top_level_types.update(
             str(v)
             for v in pc.unique(value_type_column.drop_null()).to_pylist()
             if v is not None
         )
-        if len(top_level_types) > 1:
+
+        # both decisions are "mixed" for good once two distinct types are
+        # seen, so stop reading row groups we can no longer learn from
+        if len(top_level_types) > 1 and (not has_value or len(expanded_types) > 1):
             break
 
-    def results() -> Iterator[dict[str, Any]]:
-        # at most one type means the type pass above saw the whole file
-        if "value" not in columns or (
-            len(top_level_types) <= 1 and "resultset" not in top_level_types
-        ):
-            return
-        # groups the type pass read hold no resultset unless it saw one
-        start = 0 if "resultset" in top_level_types else types_read
-        for row_group, value_type_column in value_types(start):
-            resultset_mask = pc.equal(value_type_column, pa.scalar("resultset"))
-            if not pc.any(resultset_mask).as_py():
-                continue
-            values = (
-                parquet.read_row_group(row_group, columns=["value"])
-                .filter(resultset_mask)
-                .column("value")
-                .to_pylist()
-            )
-            for raw in values:
-                yield from _parse_resultset_value(raw)
+        # expanded types are only needed until two distinct values are seen
+        if not has_value or len(expanded_types) > 1:
+            continue
+        resultset_mask = pc.equal(value_type_column, pa.scalar("resultset"))
+        if not pc.any(resultset_mask).as_py():
+            continue
+        values = (
+            parquet.read_row_group(row_group, columns=["value"])
+            .filter(resultset_mask)
+            .column("value")
+            .to_pylist()
+        )
+        for raw in values:
+            for result in _parse_resultset_value(raw):
+                if isinstance(result, dict):
+                    expanded_types.add(_result_value_type(result))
 
     return _ResultsBatchesPrepass(
         value_type_uniform=len(top_level_types) == 1,
-        resultset_value_cast=functools.cache(lambda: _result_value_cast(results())),
+        resultset_value_types_uniform=len(expanded_types) == 1,
     )
-
-
-_NON_OBJECT_KINDS = ({"int", "big"}, {"int", "float"}, {"bool"}, {"str"})
-
-
-def _result_value_cast(results: Iterable[Any]) -> ResultValueCast:
-    """Decide how to cast the values of the given resultset results.
-
-    Values are cast to the results' value type when it is uniform, as
-    `_cast_value_column()` does. The dtype is the one pandas infers for the
-    cast values, except that integers float64 cannot hold exactly keep the
-    column object rather than float64 when it has nulls or fractions. Nulls
-    beside numbers are NaN, as in a float64 column.
-    """
-    raw_kinds: set[str] = set()
-    kinds_by_type: dict[str, set[str]] = {}
-    for result in results:
-        r = result if isinstance(result, dict) else {}
-        vtype = _result_value_type(r)
-        raw_kinds.add(_value_kind(r.get("value")))
-        cast = _cast_result_value(r.get("value"), vtype)
-        kinds_by_type.setdefault(vtype, set()).add(_value_kind(cast))
-        if (vtype == "object" and isinstance(cast, dict)) or (
-            len(kinds_by_type) > 1
-            and not any(raw_kinds - {"null"} <= kinds for kinds in _NON_OBJECT_KINDS)
-        ):
-            break  # object, uncast whatever follows
-    uniform = next(iter(kinds_by_type)) if len(kinds_by_type) == 1 else None
-    kinds = kinds_by_type[uniform] if uniform else raw_kinds
-    values = kinds - {"null"}
-    numeric = values <= {"int", "big", "float"} and bool(values or uniform == "number")
-    if numeric and values <= {"int", "big"} and "null" not in kinds:
-        dtype: Any = "int64"
-    elif numeric and values <= {"int", "float"}:
-        dtype = "float64"
-    elif values == {"bool"} and "null" not in kinds and uniform != "boolean":
-        dtype = "bool"
-    elif values == {"str"}:
-        dtype = "str"
-    else:
-        dtype = object
-    return ResultValueCast(uniform, dtype, float("nan") if numeric else None)
-
-
-_BOOLEANS = {
-    "true": True,
-    "false": False,
-    "True": True,
-    "False": False,
-    True: True,
-    False: False,
-}
-
-
-def _cast_result_value(value: Any, vtype: str | None) -> Any:
-    """A result's value cast to `vtype` as `_cast_value_column()` casts it."""
-    if vtype == "boolean":
-        return None if isinstance(value, list | dict) else _BOOLEANS.get(value)
-    if vtype == "number" and isinstance(value, str):
-        return pd.to_numeric([value], errors="coerce").tolist()[0]
-    return value
-
-
-def _value_kind(value: Any) -> str:
-    """The kind of value that decides the dtype pandas infers."""
-    if value is None or (isinstance(value, float) and pd.isna(value)):
-        return "null"
-    if isinstance(value, bool | str | float):
-        return type(value).__name__
-    if isinstance(value, int):
-        return (
-            "int" if abs(value) <= 2**53 else "big" if abs(value) < 2**63 else "other"
-        )
-    return "other"
 
 
 def _parse_resultset_value(raw: Any) -> list[Any]:
@@ -1793,7 +1709,17 @@ def _cast_value_column(df: pd.DataFrame) -> pd.DataFrame:
                 # Handle string representations of booleans (parquet stores
                 # values as strings) as well as actual bools (resultset
                 # expansion parses JSON into native True/False).
-                df["value"] = df["value"].map({**_BOOLEANS, None: None})
+                df["value"] = df["value"].map(
+                    {
+                        "true": True,
+                        "false": False,
+                        "True": True,
+                        "False": False,
+                        True: True,
+                        False: False,
+                        None: None,
+                    }
+                )
             elif vtype == "number":
                 # Use nullable Int64/Float64 to preserve NaN
                 # Try int first, fall back to float

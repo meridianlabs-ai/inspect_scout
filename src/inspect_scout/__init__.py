@@ -90,6 +90,7 @@ from ._transcript.types import (
     Transcript,
     TranscriptContent,
     TranscriptInfo,
+    TranscriptTooLargeError,
 )
 from ._util.refusal import RefusalError
 from ._validation import (
@@ -151,6 +152,7 @@ __all__ = [
     "TranscriptsReader",
     "Transcript",
     "TranscriptInfo",
+    "TranscriptTooLargeError",
     "TranscriptHandle",
     "Column",
     "Condition",

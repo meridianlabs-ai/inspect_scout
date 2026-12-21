@@ -9,7 +9,16 @@ from typing import Any, Callable
 
 import pytest
 from click.testing import CliRunner
-from inspect_scout import Result, ScanJob, Scanner, Status, Transcript, scan, scanner
+from inspect_scout import (
+    Result,
+    ScanJob,
+    Scanner,
+    Status,
+    Transcript,
+    scan,
+    scanjob,
+    scanner,
+)
 from inspect_scout._cli.main import scout
 from inspect_scout._scanspec import Worklist
 
@@ -213,3 +222,167 @@ def test_api_scan_worklist_override_and_job_reuse(
         display="none",
     )
     assert override.spec.worklist == [Worklist(scanner="noop", transcripts=["api_t1"])]
+
+
+def test_api_scan_reused_job_across_projects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reusing a caller-owned `ScanJob` across two projects merges each project cleanly."""
+
+    @scanner(messages="all")
+    def base_scanner() -> Scanner[Transcript]:
+        async def _scan(transcript: Transcript) -> Result:
+            return Result(value=True)
+
+        return _scan
+
+    scanner_a = tmp_path / "scanner_a.py"
+    scanner_a.write_text(
+        "from inspect_scout import Result, Scanner, Transcript, scanner\n"
+        "@scanner(messages='all')\n"
+        "def proj_a_scanner() -> Scanner[Transcript]:\n"
+        "    async def _scan(t: Transcript) -> Result:\n"
+        "        return Result(value=True)\n"
+        "    return _scan\n"
+    )
+    scanner_b = tmp_path / "scanner_b.py"
+    scanner_b.write_text(
+        "from inspect_scout import Result, Scanner, Transcript, scanner\n"
+        "@scanner(messages='all')\n"
+        "def proj_b_scanner() -> Scanner[Transcript]:\n"
+        "    async def _scan(t: Transcript) -> Result:\n"
+        "        return Result(value=True)\n"
+        "    return _scan\n"
+    )
+
+    proj_a = tmp_path / "proj_a"
+    proj_b = tmp_path / "proj_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+
+    job = ScanJob(scanners=[base_scanner()])
+
+    _setup_project_dir(
+        proj_a,
+        monkeypatch,
+        f"transcripts: {LOGS_DIR}\n"
+        "tags: [tag_a]\n"
+        "worklist:\n"
+        "  - scanner: base_scanner\n"
+        "    transcripts: [a_1]\n"
+        "scanners:\n"
+        f"  - file: {scanner_a}\n"
+        "    name: proj_a_scanner\n",
+    )
+    status_a = scan(
+        job,
+        scans=str(proj_a / "scans"),
+        model="mockllm/model",
+        dry_run=True,
+        display="none",
+    )
+    assert status_a.spec.worklist == [
+        Worklist(scanner="base_scanner", transcripts=["a_1"])
+    ]
+    assert set(status_a.spec.scanners) == {"base_scanner", "proj_a_scanner"}
+    assert status_a.spec.tags == ["tag_a"]
+
+    _setup_project_dir(
+        proj_b,
+        monkeypatch,
+        f"transcripts: {LOGS_DIR}\n"
+        "tags: [tag_b]\n"
+        "worklist:\n"
+        "  - scanner: base_scanner\n"
+        "    transcripts: [b_1]\n"
+        "scanners:\n"
+        f"  - file: {scanner_b}\n"
+        "    name: proj_b_scanner\n",
+    )
+    status_b = scan(
+        job,
+        scans=str(proj_b / "scans"),
+        model="mockllm/model",
+        dry_run=True,
+        display="none",
+    )
+    assert status_b.spec.worklist == [
+        Worklist(scanner="base_scanner", transcripts=["b_1"])
+    ]
+    assert set(status_b.spec.scanners) == {"base_scanner", "proj_b_scanner"}
+    assert status_b.spec.tags == ["tag_b"]
+
+    # Caller-owned job was not mutated by either scan.
+    assert job.worklist is None
+    assert set(job.scanners) == {"base_scanner"}
+    assert job.tags is None
+    assert job.transcripts is None
+
+
+def test_api_scan_reused_job_after_missing_transcripts_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed `scan(job)` before transcripts are configured does not block a retry."""
+
+    @scanner(messages="all")
+    def noop() -> Scanner[Transcript]:
+        async def _scan(transcript: Transcript) -> Result:
+            return Result(value=True)
+
+        return _scan
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("")
+    for name in list(os.environ):
+        if name.startswith("SCOUT_"):
+            monkeypatch.delenv(name)
+    job = ScanJob(scanners=[noop()])
+
+    with pytest.raises(ValueError, match="No 'transcripts' specified for scan"):
+        scan(
+            job,
+            scans=str(tmp_path / "s1"),
+            model="mockllm/model",
+            dry_run=True,
+            display="none",
+        )
+
+    (tmp_path / "scout.yaml").write_text(f"transcripts: {LOGS_DIR}\n")
+    status = scan(
+        job,
+        scans=str(tmp_path / "s2"),
+        model="mockllm/model",
+        dry_run=True,
+        display="none",
+    )
+    assert status.complete
+
+
+def test_api_scan_preserves_registered_scanjob_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Copying a `@scanjob`-decorated job for a scan preserves its registry metadata."""
+
+    @scanner(messages="all")
+    def noop() -> Scanner[Transcript]:
+        async def _scan(transcript: Transcript) -> Result:
+            return Result(value=True)
+
+        return _scan
+
+    @scanjob
+    def custom_job(tag: str = "v1") -> ScanJob:
+        return ScanJob(scanners=[noop()], tags=[tag])
+
+    _setup_project_dir(tmp_path, monkeypatch, f"transcripts: {LOGS_DIR}\n")
+    status = scan(
+        custom_job(tag="v2"),
+        scans=str(tmp_path / "s1"),
+        model="mockllm/model",
+        dry_run=True,
+        display="none",
+    )
+    assert status.spec.scan_name == "custom_job"
+    assert status.spec.scan_args == {"tag": "v2"}
+    assert status.spec.scan_file is not None
+    assert status.spec.tags == ["v2"]

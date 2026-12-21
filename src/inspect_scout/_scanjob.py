@@ -1,3 +1,4 @@
+import copy
 import inspect
 import re
 from functools import wraps
@@ -129,7 +130,6 @@ class ScanJob:
         self._tags = tags
         self._metadata = metadata
         self._log_level = log_level
-        self._project_merged = False
 
         # resolve scanners and candidate names (we will ensure no duplicates)
         if isinstance(scanners, dict):
@@ -537,12 +537,29 @@ def _validation_from_config(
 # ---------------------------------------------------------------------------
 
 
+def copy_scanjob(scanjob: ScanJob) -> ScanJob:
+    """Return a per-call shallow copy of `scanjob` so merges do not mutate the caller's job."""
+    cloned = copy.copy(scanjob)
+    cloned._scanners = dict(scanjob._scanners)
+    if scanjob._worklist is not None:
+        cloned._worklist = list(scanjob._worklist)
+    if scanjob._validation is not None:
+        cloned._validation = dict(scanjob._validation)
+    if scanjob._model_args is not None:
+        cloned._model_args = dict(scanjob._model_args)
+    if scanjob._generate_config is not None:
+        cloned._generate_config = scanjob._generate_config.model_copy()
+    if scanjob._model_roles is not None:
+        cloned._model_roles = dict(scanjob._model_roles)
+    if scanjob._tags is not None:
+        cloned._tags = list(scanjob._tags)
+    if scanjob._metadata is not None:
+        cloned._metadata = dict(scanjob._metadata)
+    return cloned
+
+
 def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     """Merge project defaults into a ScanJob (mutates scanjob in place).
-
-    Idempotent per ScanJob instance: subsequent calls are no-ops so callers that
-    pre-merge (such as the CLI) or reuse a ScanJob do not duplicate project
-    worklists or re-instantiate project scanners.
 
     - Simple fields: project value used as fallback when scanjob value is None
     - Union fields: worklist, validation, scanners, tags, metadata combined
@@ -552,9 +569,6 @@ def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:
         proj: The project configuration providing defaults.
         scanjob: The ScanJob to merge into (modified in place).
     """
-    if scanjob._project_merged:
-        return
-
     _apply_simple_fallbacks(proj, scanjob)
     _merge_name(proj, scanjob)
     _merge_transcripts(proj, scanjob)
@@ -564,7 +578,6 @@ def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     _merge_model(proj, scanjob)
     _merge_tags(proj, scanjob)
     _merge_metadata(proj, scanjob)
-    scanjob._project_merged = True
 
 
 def _merge_name(proj: "ProjectConfig", scanjob: ScanJob) -> None:

@@ -2,6 +2,7 @@ import json
 import os
 import traceback
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from functools import partial
 from logging import getLogger
@@ -62,7 +63,11 @@ from typing_extensions import Unpack
 
 from inspect_scout._concurrency._mp_common import set_log_level
 from inspect_scout._project import read_project
-from inspect_scout._scanjob import merge_project_into_scanjob, project_model_roles
+from inspect_scout._scanjob import (
+    copy_scanjob,
+    merge_project_into_scanjob,
+    project_model_roles,
+)
 from inspect_scout._scanner.metrics import metrics_accumulators
 from inspect_scout._transcript.local_files_cache import (
     cleanup_task_files_cache,
@@ -145,6 +150,23 @@ if TYPE_CHECKING:
     from inspect_ai.log._transcript import Transcript as InspectTranscript
 
 logger = getLogger(__name__)
+
+# Tracks a ScanJob whose project merge was already performed by the CLI for the
+# current `scan()` call, so `scan_async()` skips a duplicate merge without
+# marking the ScanJob permanently.
+_premerged_scanjob: ContextVar[ScanJob | None] = ContextVar(
+    "_premerged_scanjob", default=None
+)
+
+
+@contextmanager
+def _project_already_merged(scanjob: ScanJob) -> Iterator[None]:
+    """Scope a pre-merged `ScanJob` to one CLI `scan()` call."""
+    token = _premerged_scanjob.set(scanjob)
+    try:
+        yield
+    finally:
+        _premerged_scanjob.reset(token)
 
 
 def scan(
@@ -317,9 +339,11 @@ async def scan_async(
         show_results_warning()
         scans = results_deprecated
 
-    # resolve scanjob
+    # resolve scanjob (copy caller-owned ScanJob so per-call merges and
+    # overrides do not mutate it across calls)
+    premerged = isinstance(scanners, ScanJob) and _premerged_scanjob.get() is scanners
     if isinstance(scanners, ScanJob):
-        scanjob = scanners
+        scanjob = copy_scanjob(scanners)
     elif isinstance(scanners, ScanJobConfig):
         scanjob = ScanJob.from_config(scanners)
     else:
@@ -328,7 +352,8 @@ async def scan_async(
     # Apply project defaults and merging (handles transcripts, results, model,
     # worklist union, scanners union, validation union, tags union, metadata union,
     # generate_config merge)
-    merge_project_into_scanjob(project, scanjob)
+    if not premerged:
+        merge_project_into_scanjob(project, scanjob)
 
     # Apply function parameter overrides on top of merged values
     if worklist is not None:

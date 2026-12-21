@@ -29,7 +29,7 @@ from inspect_scout._validation import validation_set
 from inspect_scout._validation.predicates import PREDICATES, ValidationPredicate
 from inspect_scout._validation.types import ValidationSet
 
-from .._scan import scan
+from .._scan import _project_already_merged, scan
 from .._scanjob import (
     ScanJob,
     merge_project_into_scanjob,
@@ -778,29 +778,31 @@ def scan_command(
         ctx, "log_level", common.get("log_level", None), scanjob.log_level
     )
 
-    # run scan
-    status = scan(
-        scanners=scanjob,
-        transcripts=tx,
-        scans=scans,
-        worklist=scan_worklist,
-        validation=scan_validation,
-        model=scan_model,
-        model_config=scan_model_config,
-        model_base_url=scan_model_base_url,
-        model_args=scan_model_args,
-        model_roles=scan_model_roles,
-        max_transcripts=scan_max_transcripts,
-        max_processes=scan_max_processes,
-        limit=scan_limit,
-        shuffle=scan_shuffle,
-        results_buffer=scan_results_buffer,
-        tags=scan_tags,
-        metadata=scan_metadata,
-        fail_on_error=common["fail_on_error"],
-        log_level=scan_log_level,
-        dry_run=dry_run,
-    )
+    # run scan (the project was already merged into `scanjob` above so CLI
+    # resolution could honor CLI > job/project > env precedence)
+    with _project_already_merged(scanjob):
+        status = scan(
+            scanners=scanjob,
+            transcripts=tx,
+            scans=scans,
+            worklist=scan_worklist,
+            validation=scan_validation,
+            model=scan_model,
+            model_config=scan_model_config,
+            model_base_url=scan_model_base_url,
+            model_args=scan_model_args,
+            model_roles=scan_model_roles,
+            max_transcripts=scan_max_transcripts,
+            max_processes=scan_max_processes,
+            limit=scan_limit,
+            shuffle=scan_shuffle,
+            results_buffer=scan_results_buffer,
+            tags=scan_tags,
+            metadata=scan_metadata,
+            fail_on_error=common["fail_on_error"],
+            log_level=scan_log_level,
+            dry_run=dry_run,
+        )
 
     # exit non-zero when the user asked us to fail on error and the scan
     # didn't complete cleanly

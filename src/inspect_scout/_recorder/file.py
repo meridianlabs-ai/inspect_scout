@@ -1564,14 +1564,15 @@ def _results_batches_prepass(
             if v is not None
         )
 
-        # every decision is "mixed" for good once two distinct (non-null)
-        # types are seen, so stop reading row groups we can no longer learn from
-        mixed = len(expanded_types - {"null"}) > 1
-        if len(top_level_types) > 1 and (not has_value or mixed):
+        # every decision is final once two types are seen and one of them is
+        # neither null nor string, so stop reading row groups we can no
+        # longer learn from
+        decided = len(expanded_types) > 1 and bool(expanded_types - {"null", "string"})
+        if len(top_level_types) > 1 and (not has_value or decided):
             break
 
-        # expanded types are only needed until two distinct non-null are seen
-        if not has_value or mixed:
+        # expanded types are only needed until every decision is final
+        if not has_value or decided:
             continue
         resultset_mask = pc.equal(value_type_column, pa.scalar("resultset"))
         if not pc.any(resultset_mask).as_py():

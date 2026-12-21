@@ -540,6 +540,10 @@ def _validation_from_config(
 def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     """Merge project defaults into a ScanJob (mutates scanjob in place).
 
+    Idempotent per ScanJob instance: subsequent calls are no-ops so callers that
+    pre-merge (such as the CLI) or reuse a ScanJob do not duplicate project
+    worklists or re-instantiate project scanners.
+
     - Simple fields: project value used as fallback when scanjob value is None
     - Union fields: worklist, validation, scanners, tags, metadata combined
     - generate_config: Uses GenerateConfig.merge()
@@ -548,6 +552,9 @@ def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:
         proj: The project configuration providing defaults.
         scanjob: The ScanJob to merge into (modified in place).
     """
+    if scanjob._project_merged:
+        return
+
     _apply_simple_fallbacks(proj, scanjob)
     _merge_name(proj, scanjob)
     _merge_transcripts(proj, scanjob)
@@ -557,6 +564,7 @@ def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     _merge_model(proj, scanjob)
     _merge_tags(proj, scanjob)
     _merge_metadata(proj, scanjob)
+    scanjob._project_merged = True
 
 
 def _merge_name(proj: "ProjectConfig", scanjob: ScanJob) -> None:

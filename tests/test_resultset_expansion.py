@@ -7,6 +7,7 @@ from typing import Any
 
 import pandas as pd
 import pyarrow as pa
+import pytest
 from inspect_scout import (
     Result,
     Scanner,
@@ -849,6 +850,24 @@ def test_resultset_expansion_keeps_null_beside_synthetic_label_row() -> None:
     assert expanded["value_type"].tolist() == ["null", "boolean"]
 
 
+def test_resultset_expansion_keeps_empty_dict_beside_omitted_value() -> None:
+    """An empty dict value survives when no finding's value has keys."""
+    df = pd.DataFrame(
+        [
+            {
+                "transcript_id": "t1",
+                "value": json.dumps([{"label": "a", "value": {}}, {"label": "b"}]),
+                "value_type": "resultset",
+            }
+        ]
+    )
+
+    expanded = _expand_resultset_rows(df)
+
+    assert expanded["value"].tolist() == [{}, None]
+    assert expanded["value_type"].tolist() == ["object", "null"]
+
+
 # A transcript that succeeded and one that failed.
 _SUCCEEDED, _FAILED = "DJzR94sVYzE4LgeWoPXMYg", "Ste9j3khXDorLNCtuMqDow"
 
@@ -867,25 +886,34 @@ def _scan_two(scanner_: Scanner[Transcript], tmp_path: Path, **kwargs: Any) -> s
     return status.location
 
 
-@scanner(name="score_or_null", messages="all")
-def score_or_null_scanner() -> Scanner[Transcript]:
+@scanner(name="value_or_null", messages="all")
+def value_or_null_scanner(value: bool | str | int, null_id: str) -> Scanner[Transcript]:
     async def scan_transcript(transcript: Transcript) -> list[Result]:
-        value = 1 if transcript.transcript_id == _SUCCEEDED else None
-        return [Result(label="score", value=value)]
+        found = None if transcript.transcript_id == null_id else value
+        return [Result(label="found", value=found)]
 
     return scan_transcript
 
 
-def test_resultset_scores_beside_null_batch_stay_numeric(tmp_path: Path) -> None:
-    """A batch of only null findings does not make the scores non-numeric."""
-    location = _scan_two(score_or_null_scanner(), tmp_path)
+@pytest.mark.parametrize(
+    "value,mean", [(True, {}), ("x", {}), (1, {"value": 1.0})], ids=repr
+)
+@pytest.mark.parametrize(
+    "null_id", [_FAILED, _SUCCEEDED], ids=["null_first", "null_last"]
+)
+def test_resultset_value_beside_null_batch(
+    value: bool | str | int, mean: dict[str, float], null_id: str, tmp_path: Path
+) -> None:
+    """A batch of only null findings keeps the other batch's values and means."""
+    location = _scan_two(value_or_null_scanner(value, null_id), tmp_path)
 
     frames = [
-        scan_results_df(location).scanners["score_or_null"],
-        pd.concat(scan_results_batches(location, "score_or_null", batch_size=1)),
+        scan_results_df(location).scanners["value_or_null"],
+        pd.concat(scan_results_batches(location, "value_or_null", batch_size=1)),
     ]
     for df in frames:
-        assert df[["value"]].mean(numeric_only=True).to_dict() == {"value": 1.0}
+        assert [v for v in df["value"] if pd.notna(v)] == [value]
+        assert df[["value"]].mean(numeric_only=True).to_dict() == mean
 
 
 @scanner(name="tagged_values", messages="all")

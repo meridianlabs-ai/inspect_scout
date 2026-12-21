@@ -5,6 +5,7 @@ from logging import getLogger
 from typing import Any, Literal
 
 import pandas as pd
+import pyarrow as pa
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.json import to_json_str_safe
 from inspect_ai.log import expand_events
@@ -717,7 +718,11 @@ def _expand_resultset_rows(
     # leaves the dict rows' "value" as NaN (their contents stranded in the
     # flattened columns), which would otherwise be inferred as "number".
     value_cols = [col for col in result_fields.columns if col.startswith("value.")]
-    if value_cols:
+    # an empty dict value makes no column at all, so also check the entries
+    if value_cols or any(
+        isinstance(result, dict) and isinstance(result.get("value"), dict)
+        for result in expanded["value"]
+    ):
         result_fields["value"] = [
             result.get("value") if isinstance(result, dict) else None
             for result in expanded["value"]
@@ -844,9 +849,13 @@ def _expand_resultset_rows(
     combined = _concat_aligned([other_rows, expanded, synthetic_rows])
 
     # normalize makes no value column when every value is null (stored by
-    # omitting the key); give it NaN so numeric batches concat as numbers
+    # omitting the key); Arrow's null type concats as the other batches' type
     if "value" not in combined.columns:
-        combined["value"] = float("nan")
+        combined["value"] = pd.Series(
+            [None] * len(combined),
+            index=combined.index,
+            dtype=pd.ArrowDtype(pa.null()),
+        )
     return combined
 
 

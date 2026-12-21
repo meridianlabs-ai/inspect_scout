@@ -330,8 +330,9 @@ async def scan_async(
 
     # Apply project defaults and merging (handles transcripts, results, model,
     # worklist union, scanners union, validation union, tags union, metadata union,
-    # generate_config merge)
-    merge_project_into_scanjob(project, scanjob)
+    # generate_config merge). Skip if the CLI already merged the project.
+    if not scanjob._project_merged:
+        merge_project_into_scanjob(project, scanjob)
 
     # Apply function parameter overrides on top of merged values
     if transcripts:

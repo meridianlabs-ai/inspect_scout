@@ -129,6 +129,7 @@ class ScanJob:
         self._tags = tags
         self._metadata = metadata
         self._log_level = log_level
+        self._project_merged = False
 
         # resolve scanners and candidate names (we will ensure no duplicates)
         if isinstance(scanners, dict):

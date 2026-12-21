@@ -12,14 +12,19 @@ from .provider import ObjectProxyBase, ObserveEmit
 
 
 def _openai_error_output(model_name: str, error: Exception) -> ModelOutput | None:
-    """Map an OpenAI refusal or context-limit error via inspect_ai."""
-    from inspect_ai.model._openai import openai_handle_bad_request
-    from openai import APIError
+    """Map an OpenAI bad-request or mid-stream refusal error via inspect_ai."""
+    from inspect_ai.model._openai import (
+        openai_handle_bad_request,
+        openai_handle_stream_error,
+    )
+    from openai import APIError, BadRequestError
 
-    if not isinstance(error, APIError):
-        return None
-    handled = openai_handle_bad_request(model_name, error)
-    return handled if isinstance(handled, ModelOutput) else None
+    if isinstance(error, BadRequestError):
+        handled = openai_handle_bad_request(model_name, error)
+        return handled if isinstance(handled, ModelOutput) else None
+    if isinstance(error, APIError):
+        return openai_handle_stream_error(model_name, error)
+    return None
 
 
 def _response_is_empty(response: Any) -> bool:
@@ -235,6 +240,13 @@ class OpenAIProvider:
 
         if error is not None:
             event.error = repr(error)
+            if api == "responses" and getattr(response, "status", None) in (
+                "in_progress",
+                "queued",
+                "failed",
+            ):
+                for choice in event.output.choices:
+                    choice.stop_reason = "unknown"
             error_output = _openai_error_output(event.model, error)
             if error_output is not None and error_output.choices:
                 error_choice = error_output.choices[0]

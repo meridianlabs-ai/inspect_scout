@@ -3,17 +3,12 @@
 import logging
 from typing import Any, AsyncIterator, Iterator
 
-from inspect_ai.agent._bridge._errors import BridgePolicyError
-from inspect_ai.agent._bridge.google_api_impl import (
-    generate_config_from_google,
-    tool_choice_from_google_tool_config,
-    tools_from_google_tools,
-)
 from inspect_ai.event import Event, ModelEvent
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.tool._tool_choice import ToolChoice
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_util import tool_to_tool_info
+from pydantic import PydanticUserError, TypeAdapter
 
 from .provider import ObserveEmit
 
@@ -25,8 +20,17 @@ _GOOGLE_TOOL_KEY_ALIASES: dict[str, str] = {
     "computer_use": "computerUse",
 }
 
+_GOOGLE_SCHEMA_KEYS = (
+    "responseSchema",
+    "response_schema",
+    "responseJsonSchema",
+    "response_json_schema",
+)
+
 
 def _dump_google_object(obj: Any) -> Any:
+    if isinstance(obj, type):
+        return obj
     if hasattr(obj, "model_dump"):
         return obj.model_dump(by_alias=True, exclude_none=True)
     if hasattr(obj, "to_dict"):
@@ -53,11 +57,21 @@ def _normalize_google_tool_dict(tool: dict[str, Any]) -> dict[str, Any]:
             normalized[target_key] = value
     for decl_key in ("functionDeclarations", "function_declarations"):
         decls = normalized.get(decl_key)
-        if isinstance(decls, list):
-            normalized[decl_key] = [
-                _normalize_google_func_decl(d) if isinstance(d, dict) else d
-                for d in decls
-            ]
+        if decls is not None:
+            if not isinstance(decls, list):
+                raise TypeError(
+                    f"Google tool '{decl_key}' must be a list, got {type(decls).__name__}"
+                )
+            normalized_decls: list[dict[str, Any]] = []
+            for d in decls:
+                dumped = _dump_google_object(d)
+                if not isinstance(dumped, dict):
+                    raise TypeError(
+                        "Google function declaration must be a dict, "
+                        f"got {type(dumped).__name__}"
+                    )
+                normalized_decls.append(_normalize_google_func_decl(dumped))
+            normalized[decl_key] = normalized_decls
     return normalized
 
 
@@ -74,6 +88,33 @@ def _normalize_google_tool_config_dict(tool_config: dict[str, Any]) -> dict[str,
         fcc = dict(fcc)
         fcc["allowedFunctionNames"] = fcc.pop("allowed_function_names")
         out["functionCallingConfig"] = fcc
+    return out
+
+
+def _coerce_google_response_schema(gen_config: dict[str, Any]) -> dict[str, Any]:
+    """Convert Python-type responseSchema values to JSON Schema dicts."""
+    out = dict(gen_config)
+    for key in ("responseSchema", "response_schema"):
+        schema = out.get(key)
+        if schema is not None and not isinstance(schema, dict):
+            dumped = _dump_google_object(schema)
+            if isinstance(dumped, dict):
+                out[key] = dumped
+            else:
+                try:
+                    json_schema = TypeAdapter(schema).json_schema()
+                except (PydanticUserError, TypeError, ValueError) as e:
+                    logger.warning(
+                        f"Failed to convert Google {key} to JSON schema: {e}"
+                    )
+                    out.pop(key)
+                else:
+                    out.pop(key)
+                    if (
+                        "responseJsonSchema" not in out
+                        and "response_json_schema" not in out
+                    ):
+                        out["responseJsonSchema"] = json_schema
     return out
 
 
@@ -393,6 +434,12 @@ class GoogleProvider:
 
     async def build_event(self, data: dict[str, Any]) -> Event:
         """Build ModelEvent from captured Google GenAI request/response."""
+        from inspect_ai.agent._bridge._errors import BridgePolicyError
+        from inspect_ai.agent._bridge.google_api_impl import (
+            generate_config_from_google,
+            tool_choice_from_google_tool_config,
+            tools_from_google_tools,
+        )
         from inspect_ai.model import messages_from_google, model_output_from_google
 
         request = data["request"]
@@ -400,6 +447,14 @@ class GoogleProvider:
         error = data.get("error")
         # For streaming, we accumulate parts across chunks
         accumulated_parts = data.get("accumulated_parts")
+
+        # google-genai passes tools, tool_config, and generation parameters inside
+        # `config` (GenerateContentConfig or dict); also accept top-level keys.
+        raw_config = request.get("config")
+        dumped_config_arg = (
+            _dump_google_object(raw_config) if raw_config is not None else None
+        )
+        config_dict = dumped_config_arg if isinstance(dumped_config_arg, dict) else {}
 
         # Extract system instruction if present
         system_instruction = request.get("system_instruction")
@@ -430,7 +485,9 @@ class GoogleProvider:
 
         # Extract tools
         try:
-            google_tools = request.get("tools", [])
+            google_tools = request.get("tools")
+            if google_tools is None:
+                google_tools = config_dict.get("tools")
             if google_tools:
                 tool_dicts: list[dict[str, Any]] = []
                 for tool in google_tools:
@@ -449,20 +506,48 @@ class GoogleProvider:
         # Extract tool choice
         try:
             tool_config = request.get("tool_config")
+            if tool_config is None:
+                tool_config = config_dict.get("toolConfig")
+            if tool_config is None:
+                tool_config = config_dict.get("tool_config")
             if tool_config:
-                dumped_config = _dump_google_object(tool_config)
-                if isinstance(dumped_config, dict):
-                    dumped_config = _normalize_google_tool_config_dict(dumped_config)
-                tool_choice = tool_choice_from_google_tool_config(dumped_config)
+                dumped_tool_config = _dump_google_object(tool_config)
+                if isinstance(dumped_tool_config, dict):
+                    dumped_tool_config = _normalize_google_tool_config_dict(
+                        dumped_tool_config
+                    )
+                tool_choice = tool_choice_from_google_tool_config(dumped_tool_config)
         except (BridgePolicyError, ValueError, TypeError, KeyError) as e:
             logger.warning(f"Failed to extract Google tool choice from request: {e}")
 
         # Extract generation config
         try:
             gen_config = request.get("generation_config")
-            if gen_config:
-                dumped_gen = _dump_google_object(gen_config)
-                config = generate_config_from_google(dumped_gen)
+            dumped_gen = (
+                _dump_google_object(gen_config)
+                if gen_config is not None
+                else dumped_config_arg
+            )
+            if dumped_gen:
+                if isinstance(dumped_gen, dict):
+                    dumped_gen = _coerce_google_response_schema(dumped_gen)
+                try:
+                    config = generate_config_from_google(dumped_gen)
+                except BridgePolicyError as e:
+                    if isinstance(dumped_gen, dict) and any(
+                        k in dumped_gen for k in _GOOGLE_SCHEMA_KEYS
+                    ):
+                        logger.warning(
+                            f"Failed to extract Google response schema from request: {e}"
+                        )
+                        without_schema = {
+                            k: v
+                            for k, v in dumped_gen.items()
+                            if k not in _GOOGLE_SCHEMA_KEYS
+                        }
+                        config = generate_config_from_google(without_schema)
+                    else:
+                        raise
         except (BridgePolicyError, ValueError, TypeError, KeyError) as e:
             logger.warning(
                 f"Failed to extract Google generation config from request: {e}"

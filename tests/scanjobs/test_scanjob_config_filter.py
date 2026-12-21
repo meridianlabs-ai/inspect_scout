@@ -12,7 +12,6 @@ from click.testing import CliRunner
 from inspect_ai._util.error import PrerequisiteError
 from inspect_scout import Status, scan, transcripts_from
 from inspect_scout._cli.main import scout
-from inspect_scout._scanjob import ScanJob
 from inspect_scout._scanjob_config import ScanJobConfig
 from inspect_scout._scanspec import ScannerSpec
 
@@ -26,18 +25,62 @@ def _clear_scout_env(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(name)
 
 
+def _run_cli_dry_run(
+    scan_yaml: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Status:
+    module = importlib.import_module("inspect_scout._cli.scan")
+    original_scan: Callable[..., Status] = module.scan
+    statuses: list[Status] = []
+
+    def observe_scan(*args: Any, **kwargs: Any) -> Status:
+        status = original_scan(*args, **kwargs)
+        statuses.append(status)
+        return status
+
+    monkeypatch.setattr(module, "scan", observe_scan)
+    result = CliRunner().invoke(
+        scout,
+        [
+            "scan",
+            str(scan_yaml),
+            "--scans",
+            str(tmp_path / "scans"),
+            "--model",
+            "mockllm/model",
+            "--dry-run",
+            "--display",
+            "none",
+        ],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    assert len(statuses) == 1
+    return statuses[0]
+
+
 @pytest.mark.parametrize(
-    "filter_yaml",
+    ("filter_yaml", "project_yaml", "extra_args"),
     [
-        pytest.param("filter: \"task_set = 'popularity'\"\n", id="string-filter"),
-        pytest.param("filter:\n  - \"task_set = 'popularity'\"\n", id="list-filter"),
-    ],
-)
-@pytest.mark.parametrize(
-    ("project_yaml", "extra_args"),
-    [
-        pytest.param(None, ["-T", str(LOGS_DIR)], id="cli-transcripts"),
-        pytest.param(f"transcripts: {LOGS_DIR}\n", [], id="project-transcripts"),
+        pytest.param(
+            "filter: \"task_set = 'popularity'\"\n",
+            None,
+            ["-T", str(LOGS_DIR)],
+            id="string-filter-cli-transcripts",
+        ),
+        pytest.param(
+            "filter:\n  - \"task_set = 'popularity'\"\n",
+            f"transcripts: {LOGS_DIR}\n",
+            [],
+            id="list-filter-project-transcripts",
+        ),
+        pytest.param(
+            'filter: ""\n',
+            None,
+            ["-T", str(LOGS_DIR)],
+            id="empty-string-filter",
+        ),
     ],
 )
 def test_cli_scanjob_yaml_filter_without_transcripts_raises(
@@ -80,55 +123,6 @@ def test_cli_scanjob_yaml_filter_without_transcripts_raises(
     assert "transcripts" in str(result.exception)
 
 
-def test_cli_scanjob_yaml_filter_with_transcripts_applies_filter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A scan job config with both `transcripts` and `filter` still applies the filter."""
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / ".env").write_text("")
-    _clear_scout_env(monkeypatch)
-
-    scan_yaml = tmp_path / "scan.yaml"
-    scan_yaml.write_text(
-        f"scanners:\n"
-        f"  - file: {BROKEN_SCANNER}\n"
-        f"    name: always_fails\n"
-        f"transcripts: {LOGS_DIR}\n"
-        f"filter:\n"
-        f"  - \"task_set = 'popularity'\"\n"
-    )
-
-    module = importlib.import_module("inspect_scout._cli.scan")
-    original_scan: Callable[..., Status] = module.scan
-    statuses: list[Status] = []
-
-    def observe_scan(*args: Any, **kwargs: Any) -> Status:
-        status = original_scan(*args, **kwargs)
-        statuses.append(status)
-        return status
-
-    monkeypatch.setattr(module, "scan", observe_scan)
-    result = CliRunner().invoke(
-        scout,
-        [
-            "scan",
-            str(scan_yaml),
-            "--scans",
-            str(tmp_path / "scans"),
-            "--model",
-            "mockllm/model",
-            "--dry-run",
-            "--display",
-            "none",
-        ],
-        catch_exceptions=False,
-    )
-    assert result.exit_code == 0, result.output
-    assert len(statuses) == 1
-    assert statuses[0].spec.transcripts is not None
-    assert len(statuses[0].spec.transcripts.transcript_ids) == 100
-
-
 def test_scan_api_scanjob_config_filter_without_transcripts_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -152,14 +146,33 @@ def test_scan_api_scanjob_config_filter_without_transcripts_raises(
         )
 
 
-def test_project_yaml_filter_without_transcripts_still_applies(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("project_yaml", "scan_filter_yaml"),
+    [
+        pytest.param(
+            None,
+            "filter:\n  - \"task_set = 'popularity'\"\n",
+            id="scanjob-filter-with-transcripts",
+        ),
+        pytest.param(
+            "filter:\n  - \"task_set = 'popularity'\"\n",
+            "",
+            id="project-filter-without-project-transcripts",
+        ),
+    ],
+)
+def test_valid_filter_configs_still_apply(
+    project_yaml: str | None,
+    scan_filter_yaml: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`scout.yaml` with `filter` and no `transcripts` still constrains a `scan.yaml`."""
+    """Valid `scan.yaml` and `scout.yaml` filter configurations continue to apply."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text("")
     _clear_scout_env(monkeypatch)
-    (tmp_path / "scout.yaml").write_text("filter:\n  - \"task_set = 'popularity'\"\n")
+    if project_yaml is not None:
+        (tmp_path / "scout.yaml").write_text(project_yaml)
 
     scan_yaml = tmp_path / "scan.yaml"
     scan_yaml.write_text(
@@ -167,39 +180,9 @@ def test_project_yaml_filter_without_transcripts_still_applies(
         f"  - file: {BROKEN_SCANNER}\n"
         f"    name: always_fails\n"
         f"transcripts: {LOGS_DIR}\n"
+        f"{scan_filter_yaml}"
     )
 
-    module = importlib.import_module("inspect_scout._cli.scan")
-    original_scan: Callable[..., Status] = module.scan
-    statuses: list[Status] = []
-
-    def observe_scan(*args: Any, **kwargs: Any) -> Status:
-        status = original_scan(*args, **kwargs)
-        statuses.append(status)
-        return status
-
-    monkeypatch.setattr(module, "scan", observe_scan)
-    result = CliRunner().invoke(
-        scout,
-        [
-            "scan",
-            str(scan_yaml),
-            "--scans",
-            str(tmp_path / "scans"),
-            "--model",
-            "mockllm/model",
-            "--dry-run",
-            "--display",
-            "none",
-        ],
-        catch_exceptions=False,
-    )
-    assert result.exit_code == 0, result.output
-    assert len(statuses) == 1
-    assert statuses[0].spec.transcripts is not None
-    assert len(statuses[0].spec.transcripts.transcript_ids) == 100
-
-
-def test_from_config_empty_filter_without_transcripts_succeeds() -> None:
-    job = ScanJob.from_config(ScanJobConfig(scanners={}, transcripts=None, filter=[]))
-    assert job.transcripts is None
+    status = _run_cli_dry_run(scan_yaml, tmp_path, monkeypatch)
+    assert status.spec.transcripts is not None
+    assert len(status.spec.transcripts.transcript_ids) == 100

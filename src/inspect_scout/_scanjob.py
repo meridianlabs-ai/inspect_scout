@@ -185,8 +185,9 @@ class ScanJob:
         elif filters:
             raise PrerequisiteError(
                 "Scan job config specifies 'filter' without 'transcripts'. "
-                "Set 'transcripts' alongside 'filter' in the scan job config, "
-                "or pass '-F'/'--filter' on the command line."
+                "Define 'transcripts' in the config (without overriding it via "
+                "'-T'/'transcripts='), or remove 'filter' from the config and "
+                "apply it to the transcripts source instead."
             )
 
         # keep Worklist objects (model_dump made them dicts)

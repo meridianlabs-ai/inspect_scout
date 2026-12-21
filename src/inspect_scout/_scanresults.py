@@ -12,7 +12,11 @@ from upath import UPath
 
 from ._query import Column
 from ._recorder.factory import scan_recorder_type_for_location
-from ._recorder.file import LazyScannerMapping, _cast_value_column
+from ._recorder.file import (
+    LazyScannerMapping,
+    _cast_value_column,
+    _result_value_type,
+)
 from ._recorder.recorder import (
     ScanResultsArrow,
     ScanResultsDB,
@@ -305,7 +309,9 @@ def scan_results_batches(
         df = _expand_events_in_df(df)
         if rows == "results":
             df = _expand_resultset_rows(
-                df, value_types_uniform=results.resultset_value_types_uniform
+                df,
+                value_types_uniform=results.resultset_value_types_uniform,
+                values_strings=results.resultset_values_strings,
             )
         yield df
 
@@ -635,7 +641,10 @@ def _resolve_attachment_refs(value: Any, attachments: dict[str, str]) -> Any:
 
 
 def _expand_resultset_rows(
-    df: pd.DataFrame, *, value_types_uniform: bool | None = None
+    df: pd.DataFrame,
+    *,
+    value_types_uniform: bool | None = None,
+    values_strings: bool = False,
 ) -> pd.DataFrame:
     """
     Expand rows where value_type == "resultset" into multiple rows.
@@ -654,6 +663,9 @@ def _expand_resultset_rows(
             (a batch is a subset of the file, so deciding per batch could
             cast where the whole-file path would not). None (the default)
             decides from this DataFrame.
+        values_strings: Whether every non-null result value in the file is a
+            string (streaming only), so an all-null value column concatenates
+            with the other batches as strings.
 
     Returns:
         DataFrame with resultset rows expanded
@@ -706,7 +718,8 @@ def _expand_resultset_rows(
     # Normalize the Result objects into columns
     # Each Result has: uuid, label, value, type, answer, explanation, metadata
     # Use max_level=1 to prevent deep flattening of nested structures within value
-    result_fields = pd.json_normalize(expanded["value"].tolist(), max_level=1)
+    results = expanded["value"].tolist()
+    result_fields = pd.json_normalize(results, max_level=1)
 
     # Handle case where value field is an object/dict that got flattened.
     # Even with max_level=1, pd.json_normalize flattens first-level dicts,
@@ -750,30 +763,12 @@ def _expand_resultset_rows(
     if "type" in expanded.columns:
         expanded = expanded.rename(columns={"type": "value_type"})
 
-    # Ensure value_type column exists and infer types for missing values
-    if "value_type" not in expanded.columns:
-        expanded["value_type"] = None
-
-    # Infer value_type from value when not specified
-    def infer_value_type(row: pd.Series) -> str:
-        vtype = row.get("value_type")
-        if pd.notna(vtype):
-            return str(vtype)
-        value = row.get("value")
-        if isinstance(value, bool):
-            return "boolean"
-        elif isinstance(value, (int, float)):
-            return "number"
-        elif isinstance(value, str):
-            return "string"
-        elif isinstance(value, list):
-            return "array"
-        elif isinstance(value, dict):
-            return "object"
-        else:
-            return "null"
-
-    expanded["value_type"] = expanded.apply(infer_value_type, axis=1)
+    # types come from the parsed Result dicts: normalize fills omitted (null)
+    # values with NaN, which would otherwise be read as numbers
+    expanded["value_type"] = [
+        _result_value_type(result) if isinstance(result, dict) else "null"
+        for result in results
+    ]
 
     # Handle metadata: convert to JSON string and handle None values
     if "metadata" not in expanded.columns:
@@ -851,7 +846,8 @@ def _expand_resultset_rows(
     # omitting the key); nullable Int64 concats with other batches without
     # turning booleans into numbers or forcing big integers through Arrow
     if "value" not in combined.columns:
-        combined["value"] = pd.Series(pd.NA, index=combined.index, dtype="Int64")
+        dtype = "str" if values_strings else "Int64"
+        combined["value"] = pd.Series(None, index=combined.index, dtype=dtype)
     return combined
 
 

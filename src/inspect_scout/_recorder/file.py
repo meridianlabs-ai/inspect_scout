@@ -685,6 +685,7 @@ class FileRecorder(ScanRecorder):
         return ScanResultsBatches(
             batches=batches(),
             resultset_value_types_uniform=prepass.resultset_value_types_uniform,
+            resultset_values_strings=prepass.resultset_values_strings,
         )
 
     @override
@@ -1520,6 +1521,9 @@ class _ResultsBatchesPrepass(NamedTuple):
     resultset_value_types_uniform: bool
     """Whether the expanded resultset result value types are uniform."""
 
+    resultset_values_strings: bool
+    """Whether every non-null expanded resultset result value is a string."""
+
 
 def _results_batches_prepass(
     parquet: pq.ParquetFile, columns: list[str]
@@ -1541,7 +1545,9 @@ def _results_batches_prepass(
     """
     if "value_type" not in columns:
         return _ResultsBatchesPrepass(
-            value_type_uniform=False, resultset_value_types_uniform=False
+            value_type_uniform=False,
+            resultset_value_types_uniform=False,
+            resultset_values_strings=False,
         )
     has_value = "value" in columns
 
@@ -1558,13 +1564,14 @@ def _results_batches_prepass(
             if v is not None
         )
 
-        # both decisions are "mixed" for good once two distinct types are
-        # seen, so stop reading row groups we can no longer learn from
-        if len(top_level_types) > 1 and (not has_value or len(expanded_types) > 1):
+        # every decision is "mixed" for good once two distinct (non-null)
+        # types are seen, so stop reading row groups we can no longer learn from
+        mixed = len(expanded_types - {"null"}) > 1
+        if len(top_level_types) > 1 and (not has_value or mixed):
             break
 
-        # expanded types are only needed until two distinct values are seen
-        if not has_value or len(expanded_types) > 1:
+        # expanded types are only needed until two distinct non-null are seen
+        if not has_value or mixed:
             continue
         resultset_mask = pc.equal(value_type_column, pa.scalar("resultset"))
         if not pc.any(resultset_mask).as_py():
@@ -1583,6 +1590,7 @@ def _results_batches_prepass(
     return _ResultsBatchesPrepass(
         value_type_uniform=len(top_level_types) == 1,
         resultset_value_types_uniform=len(expanded_types) == 1,
+        resultset_values_strings=expanded_types - {"null"} == {"string"},
     )
 
 
@@ -1601,12 +1609,10 @@ def _parse_resultset_value(raw: Any) -> list[Any]:
 
 
 def _result_value_type(result: dict[str, Any]) -> str:
-    """Value type of a raw Result dict, mirroring expansion's inference.
+    """Value type of a raw Result dict (its declared type, else inferred).
 
-    Mirrors `infer_value_type()` inside `_expand_resultset_rows()`, which
-    takes the value straight from the parsed Result dict just as this does,
-    so dict-valued results infer "object" on both paths.
-    Used by the file-level pre-pass to decide expanded value-type uniformity.
+    Used by `_expand_resultset_rows()` and by the file-level pre-pass, so
+    both read types from the parsed Result dicts the same way.
     """
     vtype = result.get("type")
     if vtype is not None:

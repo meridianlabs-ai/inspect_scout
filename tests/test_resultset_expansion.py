@@ -901,24 +901,35 @@ def value_or_null_scanner(value: bool | str | int, null_id: str) -> Scanner[Tran
 
 
 @pytest.mark.parametrize(
-    "value,mean", [(True, {}), ("x", {}), (1, {"value": 1.0})], ids=repr
+    "value,mean,value_type",
+    [(True, {}, "boolean"), ("x", {}, "string"), (1, {"value": 1.0}, "number")],
+    ids=repr,
 )
 @pytest.mark.parametrize(
     "null_id", [_FAILED, _SUCCEEDED], ids=["null_first", "null_last"]
 )
 def test_resultset_value_beside_null_batch(
-    value: bool | str | int, mean: dict[str, float], null_id: str, tmp_path: Path
+    value: bool | str | int,
+    mean: dict[str, float],
+    value_type: str,
+    null_id: str,
+    tmp_path: Path,
 ) -> None:
-    """A batch of only null findings keeps the other batch's values and means."""
+    """A batch of only null findings keeps the other batch's values and types."""
     location = _scan_two(value_or_null_scanner(value, null_id), tmp_path)
 
     frames = [
         scan_results_df(location).scanners["value_or_null"],
+        pd.concat(scan_results_batches(location, "value_or_null")),
         pd.concat(scan_results_batches(location, "value_or_null", batch_size=1)),
     ]
     for df in frames:
         assert [v for v in df["value"] if pd.notna(v)] == [value]
         assert df[["value"]].mean(numeric_only=True).to_dict() == mean
+        if isinstance(value, str):
+            assert df[df["value"].str.contains(value)]["value"].tolist() == [value]
+        assert df.loc[df["value_type"] == value_type, "value"].tolist() == [value]
+        assert df.loc[df["value_type"] == "null", "value"].isna().all()
 
 
 @scanner(name="value_by_id", messages="all")

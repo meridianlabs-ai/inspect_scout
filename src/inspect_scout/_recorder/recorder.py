@@ -138,6 +138,10 @@ class ScanResultsBatches:
     deciding per batch could cast where the whole-file path would not).
     """
 
+    resultset_values_strings: bool
+    """Whether every non-null resultset result value is a string, so a
+    batch of only null results gets a string-compatible value column."""
+
 
 @dataclass
 class ScanResultsDF(Status):

@@ -7,6 +7,7 @@ import stat
 import tempfile
 from collections.abc import AsyncIterator, Generator, Iterator, Mapping
 from contextlib import contextmanager
+from enum import Enum
 from logging import getLogger
 from pathlib import Path
 from typing import (
@@ -17,6 +18,7 @@ from typing import (
     Literal,
     NamedTuple,
     Sequence,
+    assert_never,
     cast,
 )
 from urllib.parse import quote
@@ -1268,6 +1270,56 @@ def _has_resultsets(conn: duckdb.DuckDBPyConnection, source_view: str) -> bool:
     return result is not None and result[0] > 0
 
 
+_EXPANDED_SCAN_EXECUTION_FIELDS = frozenset({"scan_total_tokens", "scan_model_usage"})
+_EXPANDED_VALIDATION_FIELDS = frozenset(
+    {
+        "validation_target",
+        "validation_result",
+        "validation_predicate",
+        "validation_split",
+    }
+)
+
+
+class _ExpandedColumnKind(Enum):
+    BASE = "base"
+    NULL_IN_EXPANDED = "null_in_expanded"
+    UUID = "uuid"
+    LABEL = "label"
+    VALUE = "value"
+    VALUE_TYPE = "value_type"
+    ANSWER = "answer"
+    EXPLANATION = "explanation"
+    METADATA = "metadata"
+    MESSAGE_REFERENCES = "message_references"
+    EVENT_REFERENCES = "event_references"
+
+
+_EXPANDED_RESULT_FIELD_KINDS: dict[str, _ExpandedColumnKind] = {
+    "uuid": _ExpandedColumnKind.UUID,
+    "label": _ExpandedColumnKind.LABEL,
+    "value": _ExpandedColumnKind.VALUE,
+    "value_type": _ExpandedColumnKind.VALUE_TYPE,
+    "answer": _ExpandedColumnKind.ANSWER,
+    "explanation": _ExpandedColumnKind.EXPLANATION,
+    "metadata": _ExpandedColumnKind.METADATA,
+    "message_references": _ExpandedColumnKind.MESSAGE_REFERENCES,
+    "event_references": _ExpandedColumnKind.EVENT_REFERENCES,
+}
+
+
+def _classify_expanded_column(col: str) -> _ExpandedColumnKind:
+    if kind := _EXPANDED_RESULT_FIELD_KINDS.get(col):
+        return kind
+    if (
+        col in _EXPANDED_SCAN_EXECUTION_FIELDS
+        or col in _EXPANDED_VALIDATION_FIELDS
+        or col.startswith("validation_result_")
+    ):
+        return _ExpandedColumnKind.NULL_IN_EXPANDED
+    return _ExpandedColumnKind.BASE
+
+
 def _create_expanded_view_sql(
     conn: duckdb.DuckDBPyConnection, source_view: str, scanner_name: str
 ) -> str:
@@ -1296,34 +1348,6 @@ def _create_expanded_view_sql(
     ).description
     all_columns = [col[0] for col in result]
 
-    # These are the Result fields that need special handling during expansion
-    result_fields = {
-        "uuid",
-        "label",
-        "value",
-        "value_type",
-        "answer",
-        "explanation",
-        "metadata",
-        "message_references",
-        "event_references",
-    }
-
-    # These columns should be NULL in expanded rows to avoid incorrect aggregation
-    # (they represent the scan execution, not individual results)
-    scan_execution_fields = {"scan_total_tokens", "scan_model_usage"}
-
-    # Validation columns should also be NULL in expanded rows because:
-    # 1. Label-based validation can't create synthetic rows in SQL (too complex)
-    # 2. Without synthetic rows, validation results would be incomplete/misleading
-    # 3. Users should use Pandas (rows="results") for full validation support
-    validation_fields = {
-        "validation_target",
-        "validation_result",
-        "validation_predicate",
-        "validation_split",
-    }
-
     # Build the non-resultset rows query with explicit column selection
     non_resultset_cols = ", ".join(quote_identifier(column) for column in all_columns)
     non_resultset_query = f"""
@@ -1331,75 +1355,78 @@ def _create_expanded_view_sql(
     WHERE value_type != 'resultset' OR value_type IS NULL
     """
 
-    # Build the expanded resultset rows query
-    # Base columns are everything except the result fields and scan execution fields
-    base_columns = [
-        col
-        for col in all_columns
-        if col not in result_fields and col not in scan_execution_fields
-    ]
-
     # Extract value as string — downstream _cast_value_column() (Python) and
     # castValue() (TypeScript) handle typed conversion. Kept as string to avoid
     # DuckDB 1.5 mixed-type CASE expression errors.
     cast_value_expr = "json_extract_string(CAST(elem AS JSON), '$.value')"
 
     # Build column selects for expanded query in the same order as all_columns
-    expanded_col_selects = []
+    expanded_col_selects: list[str] = []
     for col in all_columns:
-        if col in base_columns:
-            # Base columns from the parquet table
-            expanded_col_selects.append(f"base_row.{quote_identifier(col)}")
-        elif col in scan_execution_fields:
-            # NULL out scan execution fields to avoid incorrect aggregation
-            expanded_col_selects.append(f"NULL AS {quote_identifier(col)}")
-        elif col in validation_fields or col.startswith("validation_result_"):
-            # NULL out validation fields in expanded rows because:
-            # 1. Label-based validation can't create synthetic rows in SQL
-            # 2. Without synthetic rows, validation results are incomplete/misleading
-            expanded_col_selects.append(f"NULL AS {quote_identifier(col)}")
-        elif col == "uuid":
-            expanded_col_selects.append(
-                "json_extract_string(CAST(elem AS JSON), '$.uuid') AS uuid"
-            )
-        elif col == "label":
-            expanded_col_selects.append(
-                "json_extract_string(CAST(elem AS JSON), '$.label') AS label"
-            )
-        elif col == "value":
-            expanded_col_selects.append(f"({cast_value_expr}) AS value")
-        elif col == "value_type":
-            expanded_col_selects.append(
-                "COALESCE(json_extract_string(CAST(elem AS JSON), '$.type'), 'null') AS value_type"
-            )
-        elif col == "answer":
-            expanded_col_selects.append(
-                "json_extract_string(CAST(elem AS JSON), '$.answer') AS answer"
-            )
-        elif col == "explanation":
-            expanded_col_selects.append(
-                "json_extract_string(CAST(elem AS JSON), '$.explanation') AS explanation"
-            )
-        elif col == "metadata":
-            expanded_col_selects.append(
-                "COALESCE(json_extract_string(CAST(elem AS JSON), '$.metadata'), '{{}}') AS metadata"
-            )
-        elif col == "message_references":
-            # Extract references array and filter by type="message"
-            # Use CASE to handle NULL references, scalar subquery to filter
-            expanded_col_selects.append(
-                "CAST(CASE WHEN json_extract(CAST(elem AS JSON), '$.references') IS NULL THEN '[]'::JSON "
-                "ELSE (SELECT COALESCE(to_json(list(ref)), '[]'::JSON) FROM UNNEST(CAST(json_extract(CAST(elem AS JSON), '$.references') AS JSON[])) AS t(ref) "
-                "WHERE json_extract_string(CAST(ref AS JSON), '$.type') = 'message') END AS JSON) AS message_references"
-            )
-        elif col == "event_references":
-            # Extract references array and filter by type="event"
-            # Use CASE to handle NULL references, scalar subquery to filter
-            expanded_col_selects.append(
-                "CAST(CASE WHEN json_extract(CAST(elem AS JSON), '$.references') IS NULL THEN '[]'::JSON "
-                "ELSE (SELECT COALESCE(to_json(list(ref)), '[]'::JSON) FROM UNNEST(CAST(json_extract(CAST(elem AS JSON), '$.references') AS JSON[])) AS t(ref) "
-                "WHERE json_extract_string(CAST(ref AS JSON), '$.type') = 'event') END AS JSON) AS event_references"
-            )
+        kind = _classify_expanded_column(col)
+        match kind:
+            case _ExpandedColumnKind.BASE:
+                expanded_col_selects.append(f"base_row.{quote_identifier(col)}")
+            case _ExpandedColumnKind.NULL_IN_EXPANDED:
+                # NULL out scan execution fields (avoid double-counting) and
+                # validation fields (SQL cannot synthesize absent-label rows;
+                # use scan_results_df for full label validation)
+                expanded_col_selects.append(f"NULL AS {quote_identifier(col)}")
+            case _ExpandedColumnKind.UUID:
+                expanded_col_selects.append(
+                    "json_extract_string(CAST(elem AS JSON), '$.uuid') AS uuid"
+                )
+            case _ExpandedColumnKind.LABEL:
+                expanded_col_selects.append(
+                    "json_extract_string(CAST(elem AS JSON), '$.label') AS label"
+                )
+            case _ExpandedColumnKind.VALUE:
+                expanded_col_selects.append(f"({cast_value_expr}) AS value")
+            case _ExpandedColumnKind.VALUE_TYPE:
+                expanded_col_selects.append(
+                    "COALESCE("
+                    "json_extract_string(CAST(elem AS JSON), '$.type'), "
+                    "CASE json_type(json_extract(CAST(elem AS JSON), '$.value')) "
+                    "WHEN 'BOOLEAN' THEN 'boolean' "
+                    "WHEN 'UBIGINT' THEN 'number' "
+                    "WHEN 'BIGINT' THEN 'number' "
+                    "WHEN 'DOUBLE' THEN 'number' "
+                    "WHEN 'VARCHAR' THEN 'string' "
+                    "WHEN 'ARRAY' THEN 'array' "
+                    "WHEN 'OBJECT' THEN 'object' "
+                    "ELSE 'null' END"
+                    ") AS value_type"
+                )
+            case _ExpandedColumnKind.ANSWER:
+                expanded_col_selects.append(
+                    "json_extract_string(CAST(elem AS JSON), '$.answer') AS answer"
+                )
+            case _ExpandedColumnKind.EXPLANATION:
+                expanded_col_selects.append(
+                    "json_extract_string(CAST(elem AS JSON), '$.explanation') AS explanation"
+                )
+            case _ExpandedColumnKind.METADATA:
+                expanded_col_selects.append(
+                    "COALESCE(json_extract_string(CAST(elem AS JSON), '$.metadata'), '{}') AS metadata"
+                )
+            case _ExpandedColumnKind.MESSAGE_REFERENCES:
+                # Extract references array and filter by type="message"
+                # Use CASE to handle NULL references, scalar subquery to filter
+                expanded_col_selects.append(
+                    "CAST(CASE WHEN json_extract(CAST(elem AS JSON), '$.references') IS NULL THEN '[]'::JSON "
+                    "ELSE (SELECT COALESCE(to_json(list(ref)), '[]'::JSON) FROM UNNEST(CAST(json_extract(CAST(elem AS JSON), '$.references') AS JSON[])) AS t(ref) "
+                    "WHERE json_extract_string(CAST(ref AS JSON), '$.type') = 'message') END AS JSON) AS message_references"
+                )
+            case _ExpandedColumnKind.EVENT_REFERENCES:
+                # Extract references array and filter by type="event"
+                # Use CASE to handle NULL references, scalar subquery to filter
+                expanded_col_selects.append(
+                    "CAST(CASE WHEN json_extract(CAST(elem AS JSON), '$.references') IS NULL THEN '[]'::JSON "
+                    "ELSE (SELECT COALESCE(to_json(list(ref)), '[]'::JSON) FROM UNNEST(CAST(json_extract(CAST(elem AS JSON), '$.references') AS JSON[])) AS t(ref) "
+                    "WHERE json_extract_string(CAST(ref AS JSON), '$.type') = 'event') END AS JSON) AS event_references"
+                )
+            case _:
+                assert_never(kind)
 
     expanded_resultset_query = f"""
     SELECT

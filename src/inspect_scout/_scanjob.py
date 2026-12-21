@@ -173,13 +173,21 @@ class ScanJob:
             kwargs["scanners"] = scanners_from_spec_dict(config.scanners)
 
         # realize transcripts
+        filters = (
+            [config.filter] if isinstance(config.filter, str) else list(config.filter)
+        )
+        kwargs.pop("filter", None)
         if config.transcripts is not None:
             transcripts = transcripts_from(config.transcripts)
-            for filter in (
-                config.filter if isinstance(config.filter, list) else [config.filter]
-            ):
-                transcripts = transcripts.where(filter)
+            for clause in filters:
+                transcripts = transcripts.where(clause)
             kwargs["transcripts"] = transcripts
+        elif filters:
+            raise PrerequisiteError(
+                "Scan job config specifies 'filter' without 'transcripts'. "
+                "Set 'transcripts' alongside 'filter' in the scan job config, "
+                "or pass '-F'/'--filter' on the command line."
+            )
 
         # keep Worklist objects (model_dump made them dicts)
         if config.worklist is not None:

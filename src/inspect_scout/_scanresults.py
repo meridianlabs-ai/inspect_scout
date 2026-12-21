@@ -5,7 +5,6 @@ from logging import getLogger
 from typing import Any, Literal
 
 import pandas as pd
-import pyarrow as pa
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.json import to_json_str_safe
 from inspect_ai.log import expand_events
@@ -849,13 +848,10 @@ def _expand_resultset_rows(
     combined = _concat_aligned([other_rows, expanded, synthetic_rows])
 
     # normalize makes no value column when every value is null (stored by
-    # omitting the key); Arrow's null type concats as the other batches' type
+    # omitting the key); nullable Int64 concats with other batches without
+    # turning booleans into numbers or forcing big integers through Arrow
     if "value" not in combined.columns:
-        combined["value"] = pd.Series(
-            [None] * len(combined),
-            index=combined.index,
-            dtype=pd.ArrowDtype(pa.null()),
-        )
+        combined["value"] = pd.Series(pd.NA, index=combined.index, dtype="Int64")
     return combined
 
 

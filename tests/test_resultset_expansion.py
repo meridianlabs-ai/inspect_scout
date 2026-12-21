@@ -870,6 +870,12 @@ def test_resultset_expansion_keeps_empty_dict_beside_omitted_value() -> None:
 
 # A transcript that succeeded and one that failed.
 _SUCCEEDED, _FAILED = "DJzR94sVYzE4LgeWoPXMYg", "Ste9j3khXDorLNCtuMqDow"
+# Three transcripts in the order a scan reports them.
+_FIRST, _SECOND, _THIRD = (
+    "RPwen98ZVF6Dw9Aknws3Lz",
+    "mTiLhkqVEN7PTKpDjLjeAi",
+    "MUBxLNC9YwakjPFXaFuEZ4",
+)
 
 
 def _scan_two(scanner_: Scanner[Transcript], tmp_path: Path, **kwargs: Any) -> str:
@@ -914,6 +920,36 @@ def test_resultset_value_beside_null_batch(
     for df in frames:
         assert [v for v in df["value"] if pd.notna(v)] == [value]
         assert df[["value"]].mean(numeric_only=True).to_dict() == mean
+
+
+@scanner(name="value_by_id", messages="all")
+def value_by_id_scanner(values: dict[str, float | None]) -> Scanner[Transcript]:
+    async def scan_transcript(transcript: Transcript) -> list[Result]:
+        return [Result(label="found", value=values[transcript.transcript_id])]
+
+    return scan_transcript
+
+
+@pytest.mark.parametrize(
+    "values", [[None, 2**54, 0.5], [0.5, 2**54, None]], ids=["null_first", "null_last"]
+)
+def test_resultset_null_batch_concats_with_int_and_fraction_batches(
+    values: list[float | None], tmp_path: Path
+) -> None:
+    """A null-only batch concatenates with an integer batch and a fraction batch."""
+    ids = [_FIRST, _SECOND, _THIRD]
+    status = scan(
+        [value_by_id_scanner(dict(zip(ids, values, strict=True)))],
+        transcripts=transcripts_from(LOGS_DIR).where(columns.transcript_id.in_(ids)),
+        scans=str(tmp_path),
+        max_processes=1,
+        display="none",
+    )
+
+    df = pd.concat(scan_results_batches(status.location, "value_by_id", batch_size=1))
+
+    assert df["transcript_id"].tolist() == ids
+    assert [None if pd.isna(v) else v for v in df["value"]] == values
 
 
 @scanner(name="tagged_values", messages="all")

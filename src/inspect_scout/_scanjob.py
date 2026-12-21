@@ -144,17 +144,23 @@ class ScanJob:
                 for scanner in scanners
             ]
 
+        self._named_scanners = named_scanners
+        self._project_scanners: dict[str, Scanner[Any]] = {}
+        self._name_scanners()
+
+    def _name_scanners(self) -> None:
         # now built the dict, adding a numeric suffix for duplicated names
-        self._scanners: dict[str, Scanner[Any]] = {}
-        self._given_names: dict[str, str] = {}
-        name_counts = Counter(safe_scanner_name(t[0]) for t in named_scanners)
+        self._scanners: dict[str, Scanner[Any]] = dict(self._project_scanners)
+        self._given_names = {name: name for name in self._project_scanners}
+        name_counts = Counter(safe_scanner_name(t[0]) for t in self._named_scanners)
+        taken = {*name_counts, *self._project_scanners}
         current_counts: dict[str, int] = {k: 0 for k in name_counts.keys()}
-        for given_name, scanner in named_scanners:
+        for given_name, scanner in self._named_scanners:
             name = safe_scanner_name(given_name)
 
             if name_counts[name] > 1:
                 current_counts[name] = current_counts[name] + 1
-                while f"{name}_{current_counts[name]}" in name_counts:
+                while f"{name}_{current_counts[name]}" in taken:
                     current_counts[name] = current_counts[name] + 1
                 name = f"{name}_{current_counts[name]}"
 
@@ -722,11 +728,8 @@ def _merge_scanners(proj: "ProjectConfig", scanjob: ScanJob) -> None:
         proj_scanners_dict = scanners_from_spec_dict(proj.scanners)
 
     # Merge: project scanners first, then scanjob scanners (scanjob wins on conflicts)
-    scanjob._scanners = {**proj_scanners_dict, **scanjob._scanners}
-    scanjob._given_names = {
-        **{name: name for name in proj_scanners_dict},
-        **scanjob._given_names,
-    }
+    scanjob._project_scanners = {**proj_scanners_dict, **scanjob._project_scanners}
+    scanjob._name_scanners()
 
 
 def _merge_validation(proj: "ProjectConfig", scanjob: ScanJob) -> None:

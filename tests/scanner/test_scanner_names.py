@@ -259,8 +259,8 @@ def test_empty_worklist_scans_nothing(database: str, tmp_path: Path) -> None:
             "gave_up_1",
             ["Gave-Up", "gave-up"],
             "Gave-Up",
-            {"gave_up_1": "first: t0"},
-            id="replaced-by-the-job",
+            {"gave_up_2": "first: t0"},
+            id="job-numbers-around-it",
         ),
     ],
 )
@@ -283,6 +283,22 @@ def test_project_worklist_reaches_project_and_job_scanners(
     status = _scan(database, tmp_path / "scans", _scanners(job_names))
 
     assert _results(status) == expected
+
+
+def test_job_numbers_around_a_project_scanner_name(
+    database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = {"scanners": {"a_b_1": {"name": "tagged", "params": {"tag": "project"}}}}
+    (tmp_path / "scout.yaml").write_text(json.dumps(project))
+    monkeypatch.chdir(tmp_path)
+
+    status = _scan(database, tmp_path / "scans", _scanners(["a-b", "a_b"]))
+
+    assert _results(status) == {
+        "a_b_1": "project: t0 t1 t2 t3",
+        "a_b_2": "first: t0 t1 t2 t3",
+        "a_b_3": "second: t0 t1 t2 t3",
+    }
 
 
 @pytest.mark.parametrize(

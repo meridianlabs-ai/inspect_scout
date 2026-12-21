@@ -32,6 +32,17 @@ def parquet_db_location(tmp_path: Path) -> Path:
     return db_path
 
 
+@pytest.mark.asyncio
+async def test_only_writable_database_creates_missing_location(tmp_path: Path) -> None:
+    location = tmp_path / "missing" / "database"
+    async with transcripts_view(str(location), source_type="database") as view:
+        assert [info async for info in view.select()] == []
+    assert not location.parent.exists()
+
+    async with transcripts_db(str(location)):
+        assert location.is_dir()
+
+
 def test_transcripts_view_returns_parquet_for_database(
     parquet_db_location: Path,
 ) -> None:

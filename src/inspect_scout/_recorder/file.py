@@ -685,7 +685,7 @@ class FileRecorder(ScanRecorder):
         return ScanResultsBatches(
             batches=batches(),
             resultset_value_types_uniform=prepass.resultset_value_types_uniform,
-            resultset_values_strings=prepass.resultset_values_strings,
+            resultset_null_value_dtype=prepass.resultset_null_value_dtype,
         )
 
     @override
@@ -1519,10 +1519,10 @@ class _ResultsBatchesPrepass(NamedTuple):
     """Whether the top-level value_type column has one distinct non-null value."""
 
     resultset_value_types_uniform: bool
-    """Whether the expanded resultset result value types are uniform."""
+    """Whether the non-null expanded resultset result value types are uniform."""
 
-    resultset_values_strings: bool
-    """Whether every non-null expanded resultset result value is a string."""
+    resultset_null_value_dtype: str | pd.ArrowDtype
+    """Value dtype for a batch of only null expanded results."""
 
 
 def _results_batches_prepass(
@@ -1547,7 +1547,7 @@ def _results_batches_prepass(
         return _ResultsBatchesPrepass(
             value_type_uniform=False,
             resultset_value_types_uniform=False,
-            resultset_values_strings=False,
+            resultset_null_value_dtype="str",
         )
     has_value = "value" in columns
 
@@ -1564,10 +1564,10 @@ def _results_batches_prepass(
             if v is not None
         )
 
-        # every decision is final once two types are seen and one of them is
-        # neither null nor string, so stop reading row groups we can no
-        # longer learn from
-        decided = len(expanded_types) > 1 and bool(expanded_types - {"null", "string"})
+        # null findings never decide a type, so every decision is final once
+        # two other types are seen: stop reading row groups we can no longer
+        # learn from
+        decided = len(expanded_types - {"null"}) > 1
         if len(top_level_types) > 1 and (not has_value or decided):
             break
 
@@ -1588,10 +1588,19 @@ def _results_batches_prepass(
                 if isinstance(result, dict):
                     expanded_types.add(_result_value_type(result))
 
+    # other batches hold numbers (cast from uniform number findings), Arrow
+    # strings (scalar rows, which stay uncast beside resultsets), or str
+    expanded_types.discard("null")
+    if expanded_types == {"number"}:
+        null_value_dtype: str | pd.ArrowDtype = "Int64"
+    elif not expanded_types and top_level_types - {"resultset", "null"}:
+        null_value_dtype = pd.ArrowDtype(parquet.schema_arrow.field("value").type)
+    else:
+        null_value_dtype = "str"
     return _ResultsBatchesPrepass(
         value_type_uniform=len(top_level_types) == 1,
         resultset_value_types_uniform=len(expanded_types) == 1,
-        resultset_values_strings=expanded_types - {"null"} == {"string"},
+        resultset_null_value_dtype=null_value_dtype,
     )
 
 

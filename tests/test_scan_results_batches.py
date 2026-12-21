@@ -391,7 +391,7 @@ def test_arrow_reader_streams_remote_filesystem(
 
 @pytest.mark.parametrize(
     "values,value_reads",
-    [([None, 1], 1), ([None, "x"], 3), ([1, "x"], 1), ([1, 2], 3)],
+    [([None, 1], 3), ([None, "x"], 3), ([1, "x"], 1), ([1, 2], 3)],
     ids=repr,
 )
 def test_prepass_stops_reading_values_once_decided(

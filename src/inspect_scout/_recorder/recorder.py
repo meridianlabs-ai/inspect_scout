@@ -138,9 +138,9 @@ class ScanResultsBatches:
     deciding per batch could cast where the whole-file path would not).
     """
 
-    resultset_values_strings: bool
-    """Whether every non-null resultset result value is a string, so a
-    batch of only null results gets a string-compatible value column."""
+    resultset_null_value_dtype: str | pd.ArrowDtype
+    """Value dtype for a batch of only null results, matching the dtype the
+    file's non-null values have in other batches."""
 
 
 @dataclass

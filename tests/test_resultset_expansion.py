@@ -2,11 +2,13 @@
 
 import json
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from inspect_scout import (
     Result,
@@ -23,6 +25,7 @@ from inspect_scout._scanresults import (
 )
 from inspect_scout._transcript.factory import transcripts_from
 from inspect_scout._transcript.types import Transcript
+from inspect_scout.aio import scan_results_df_async
 
 # Test data location
 LOGS_DIR = Path(__file__).parent.parent / "examples" / "scanner" / "logs"
@@ -892,17 +895,27 @@ def _scan_two(scanner_: Scanner[Transcript], tmp_path: Path, **kwargs: Any) -> s
 
 
 @scanner(name="value_or_null", messages="all")
-def value_or_null_scanner(value: bool | str | int, null_id: str) -> Scanner[Transcript]:
-    async def scan_transcript(transcript: Transcript) -> list[Result]:
-        found = None if transcript.transcript_id == null_id else value
-        return [Result(label="found", value=found)]
+def value_or_null_scanner(
+    value: bool | str | int, null_id: str, type: str | None, scalar: bool
+) -> Scanner[Transcript]:
+    async def scan_transcript(transcript: Transcript) -> Result | list[Result]:
+        if transcript.transcript_id == null_id:
+            return [Result(label="found", value=None)] * 2
+        found = Result(label="found", value=value, type=type)
+        return found if scalar else [found]
 
     return scan_transcript
 
 
 @pytest.mark.parametrize(
-    "value,mean,value_type",
-    [(True, {}, "boolean"), ("x", {}, "string"), (1, {"value": 1.0}, "number")],
+    "value,mean,value_type,type,scalar",
+    [
+        (True, {}, "boolean", None, False),
+        ("x", {}, "string", None, False),
+        ("x", {}, "category", "category", False),
+        ("x", {}, "string", None, True),
+        (1, {"value": 1.0}, "number", None, False),
+    ],
     ids=repr,
 )
 @pytest.mark.parametrize(
@@ -912,23 +925,33 @@ def test_resultset_value_beside_null_batch(
     value: bool | str | int,
     mean: dict[str, float],
     value_type: str,
+    type: str | None,
+    scalar: bool,
     null_id: str,
     tmp_path: Path,
 ) -> None:
     """A batch of only null findings keeps the other batch's values and types."""
-    location = _scan_two(value_or_null_scanner(value, null_id), tmp_path)
+    location = _scan_two(value_or_null_scanner(value, null_id, type, scalar), tmp_path)
 
     frames = [
-        scan_results_df(location).scanners["value_or_null"],
-        pd.concat(scan_results_batches(location, "value_or_null")),
-        pd.concat(scan_results_batches(location, "value_or_null", batch_size=1)),
+        (scan_results_df(location).scanners["value_or_null"], 1),
+        (pd.concat(scan_results_batches(location, "value_or_null", batch_size=1)), 1),
     ]
-    for df in frames:
-        assert [v for v in df["value"] if pd.notna(v)] == [value]
+    # a default-size batch of each transcript's rows, in transcript order
+    path = Path(location) / "value_or_null.parquet"
+    table = pq.read_table(path).sort_by("transcript_id")
+    pq.write_table(
+        table.take([i for i in range(len(table)) for _ in range(1024)]), path
+    )
+    frames.append((pd.concat(scan_results_batches(location, "value_or_null")), 1024))
+
+    for df, n in frames:
+        assert [v for v in df["value"] if pd.notna(v)] == [value] * n
         assert df[["value"]].mean(numeric_only=True).to_dict() == mean
         if isinstance(value, str):
-            assert df[df["value"].str.contains(value)]["value"].tolist() == [value]
-        assert df.loc[df["value_type"] == value_type, "value"].tolist() == [value]
+            matches = df[df["value"].str.contains(value)]["value"].tolist()
+            assert matches == [value] * n
+        assert df.loc[df["value_type"] == value_type, "value"].tolist() == [value] * n
         assert df.loc[df["value_type"] == "null", "value"].isna().all()
 
 
@@ -986,3 +1009,38 @@ def test_resultset_boolean_type_keeps_list_and_dict_values(tmp_path: Path) -> No
     ]
     for df in frames:
         assert df["value"].tolist() == [{"acc": True}, [True, False]] * 2
+
+
+@scanner(name="numbers", messages="all")
+def numbers_scanner(values: dict[str, Sequence[str | None]]) -> Scanner[Transcript]:
+    async def scan_transcript(transcript: Transcript) -> list[Result]:
+        return [
+            Result(label="n", value=v, type=None if v is None else "number")
+            for v in values[transcript.transcript_id]
+        ]
+
+    return scan_transcript
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first,second", [(_SUCCEEDED, _FAILED), (_FAILED, _SUCCEEDED)], ids=repr
+)
+async def test_resultset_null_finding_keeps_numeric_cast(
+    first: str, second: str, tmp_path: Path
+) -> None:
+    """An omitted value is tagged null and does not block the numeric cast."""
+    scanner_ = numbers_scanner({first: ["5", None], second: ["6"]})
+    location = _scan_two(scanner_, tmp_path)
+
+    frames = [
+        scan_results_df(location).scanners["numbers"],
+        (await scan_results_df_async(location)).scanners["numbers"],
+        pd.concat(scan_results_batches(location, "numbers")),
+        pd.concat(scan_results_batches(location, "numbers", batch_size=1)),
+    ]
+    for df in frames:
+        assert df[["value"]].mean(numeric_only=True).to_dict() == {"value": 5.5}
+        tags = df.set_index("value_type")["value"]
+        assert sorted(tags["number"].tolist()) == [5, 6]
+        assert pd.isna(tags["null"])

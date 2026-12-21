@@ -311,7 +311,7 @@ def scan_results_batches(
             df = _expand_resultset_rows(
                 df,
                 value_types_uniform=results.resultset_value_types_uniform,
-                values_strings=results.resultset_values_strings,
+                null_value_dtype=results.resultset_null_value_dtype,
             )
         yield df
 
@@ -644,7 +644,7 @@ def _expand_resultset_rows(
     df: pd.DataFrame,
     *,
     value_types_uniform: bool | None = None,
-    values_strings: bool = False,
+    null_value_dtype: str | pd.ArrowDtype = "str",
 ) -> pd.DataFrame:
     """
     Expand rows where value_type == "resultset" into multiple rows.
@@ -663,9 +663,8 @@ def _expand_resultset_rows(
             (a batch is a subset of the file, so deciding per batch could
             cast where the whole-file path would not). None (the default)
             decides from this DataFrame.
-        values_strings: Whether every non-null result value in the file is a
-            string (streaming only), so an all-null value column concatenates
-            with the other batches as strings.
+        null_value_dtype: Value dtype when every result is null (streaming
+            supplies the file's dtype so the batch concatenates with others).
 
     Returns:
         DataFrame with resultset rows expanded
@@ -820,9 +819,12 @@ def _expand_resultset_rows(
 
     # Apply type casting to the value column based on value_type (skipped
     # when a file-level decision says types are mixed overall; when uniform,
-    # this frame is a uniform subset so the cast is identical)
-    if value_types_uniform is not False:
-        expanded = _cast_value_column(expanded)
+    # this frame is a uniform subset so the cast is identical). Null findings
+    # never decide the type.
+    if value_types_uniform is not False and "value" in expanded.columns:
+        value_type = expanded["value_type"]
+        typed = expanded.assign(value_type=value_type.mask(value_type == "null"))
+        expanded["value"] = _cast_value_column(typed)["value"]
 
     # NULL out scan execution fields to avoid incorrect aggregation
     # (these represent the scan execution, not individual results)
@@ -843,11 +845,11 @@ def _expand_resultset_rows(
     combined = _concat_aligned([other_rows, expanded, synthetic_rows])
 
     # normalize makes no value column when every value is null (stored by
-    # omitting the key); nullable Int64 concats with other batches without
-    # turning booleans into numbers or forcing big integers through Arrow
+    # omitting the key)
     if "value" not in combined.columns:
-        dtype = "str" if values_strings else "Int64"
-        combined["value"] = pd.Series(None, index=combined.index, dtype=dtype)
+        combined["value"] = pd.Series(
+            None, index=combined.index, dtype=null_value_dtype
+        )
     return combined
 
 

@@ -25,7 +25,8 @@ from inspect_scout._scanresults import (
 )
 from inspect_scout._transcript.factory import transcripts_from
 from inspect_scout._transcript.types import Transcript
-from inspect_scout.aio import scan_results_df_async
+from inspect_scout.aio import scan_results_batches_async, scan_results_df_async
+from pydantic import JsonValue
 
 # Test data location
 LOGS_DIR = Path(__file__).parent.parent / "examples" / "scanner" / "logs"
@@ -1054,3 +1055,93 @@ async def test_resultset_null_finding_keeps_numeric_cast(
         tags = df.set_index("value_type")["value"]
         assert sorted(tags["number"].tolist()) == [5, 6]
         assert pd.isna(tags["null"])
+
+
+@scanner(name="tagged", messages="all")
+def tagged_scanner(
+    results: dict[str, list[tuple[JsonValue, str | None]]],
+) -> Scanner[Transcript]:
+    async def scan_transcript(transcript: Transcript) -> list[Result]:
+        return [
+            Result(label="found", value=value, type=type)
+            for value, type in results[transcript.transcript_id]
+        ]
+
+    return scan_transcript
+
+
+async def _read_every_way(location: str, name: str) -> list[tuple[pd.DataFrame, int]]:
+    """Each reader's frame and how many times it holds each stored row.
+
+    Batches are read at size one and, after repeating each transcript's row
+    1,024 times, at the default size, so every batch is one transcript's rows.
+    """
+    frames = [
+        (scan_results_df(location).scanners[name], 1),
+        ((await scan_results_df_async(location)).scanners[name], 1),
+        (pd.concat(scan_results_batches(location, name, batch_size=1)), 1),
+        (
+            pd.concat(
+                [
+                    b
+                    async for b in scan_results_batches_async(
+                        location, name, batch_size=1
+                    )
+                ]
+            ),
+            1,
+        ),
+    ]
+    path = Path(location) / f"{name}.parquet"
+    table = pq.read_table(path).sort_by("transcript_id")
+    pq.write_table(
+        table.take([i for i in range(len(table)) for _ in range(1024)]), path
+    )
+    frames.append((pd.concat(scan_results_batches(location, name)), 1024))
+    frames.append(
+        (pd.concat([b async for b in scan_results_batches_async(location, name)]), 1024)
+    )
+    return frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["5", "5.5"])
+@pytest.mark.parametrize(
+    "null_id", [_FAILED, _SUCCEEDED], ids=["null_first", "null_last"]
+)
+async def test_resultset_number_text_beside_tagged_null_is_numeric(
+    value: str, null_id: str, tmp_path: Path
+) -> None:
+    """Number-tagged text is numeric in every reader beside a number-tagged null."""
+    other_id = _SUCCEEDED if null_id == _FAILED else _FAILED
+    scanner_ = tagged_scanner(
+        {other_id: [(value, "number")], null_id: [(None, "number")]}
+    )
+    location = _scan_two(scanner_, tmp_path)
+
+    for df, _ in await _read_every_way(location, "tagged"):
+        assert df[["value"]].mean(numeric_only=True).to_dict() == {
+            "value": float(value)
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structured", [{"acc": 1}, [1, 2]], ids=repr)
+@pytest.mark.parametrize(
+    "null_id", [_FAILED, _SUCCEEDED], ids=["null_first", "null_last"]
+)
+async def test_resultset_number_tag_keeps_structured_values_beside_null(
+    structured: JsonValue, null_id: str, tmp_path: Path
+) -> None:
+    """Lists and dicts tagged number, and the ints beside them, are kept as stored."""
+    other_id = _SUCCEEDED if null_id == _FAILED else _FAILED
+    big = 2**65 + 1
+    scanner_ = tagged_scanner(
+        {other_id: [(structured, "number"), (big, "number")], null_id: [(None, None)]}
+    )
+    location = _scan_two(scanner_, tmp_path)
+
+    for df, n in await _read_every_way(location, "tagged"):
+        found = df[df["value_type"] == "number"]["value"].tolist()
+        assert found[::2] == [structured] * n
+        assert [int(cell) for cell in found[1::2]] == [big] * n

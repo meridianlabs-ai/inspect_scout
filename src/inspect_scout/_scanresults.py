@@ -820,8 +820,12 @@ def _expand_resultset_rows(
     # Apply type casting to the value column based on value_type (skipped
     # when a file-level decision says types are mixed overall; when uniform,
     # this frame is a uniform subset so the cast is identical). Null findings
-    # never decide the type.
-    if value_types_uniform is not False and "value" in expanded.columns:
+    # never decide the type, and lists and dicts are never cast.
+    if (
+        value_types_uniform is not False
+        and "value" in expanded.columns
+        and not expanded["value"].map(lambda v: isinstance(v, (list, dict))).any()
+    ):
         value_type = expanded["value_type"]
         typed = expanded.assign(value_type=value_type.mask(value_type == "null"))
         expanded["value"] = _cast_value_column(typed)["value"]

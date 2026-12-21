@@ -2,5 +2,5 @@
 # requiring code-owner review on them gates *release* PRs to the owners below.
 # Pair with the branch ruleset's "Require review from Code Owners".
 
-/CHANGELOG.md                    @jjallaire @dragonstyle @epatey
-/.release-please-manifest.json   @jjallaire @dragonstyle @epatey
+/CHANGELOG.md                    @dragonstyle @epatey
+/.release-please-manifest.json   @dragonstyle @epatey

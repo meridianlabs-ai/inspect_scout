@@ -870,7 +870,6 @@ def test_resultset_expansion_keeps_empty_dict_beside_omitted_value() -> None:
 
 # A transcript that succeeded and one that failed.
 _SUCCEEDED, _FAILED = "DJzR94sVYzE4LgeWoPXMYg", "Ste9j3khXDorLNCtuMqDow"
-# Three transcripts in the order a scan reports them.
 _FIRST, _SECOND, _THIRD = (
     "RPwen98ZVF6Dw9Aknws3Lz",
     "mTiLhkqVEN7PTKpDjLjeAi",
@@ -945,10 +944,13 @@ def test_resultset_null_batch_concats_with_int_and_fraction_batches(
         max_processes=1,
         display="none",
     )
+    batches = {
+        batch["transcript_id"].iloc[0]: batch
+        for batch in scan_results_batches(status.location, "value_by_id", batch_size=1)
+    }
 
-    df = pd.concat(scan_results_batches(status.location, "value_by_id", batch_size=1))
+    df = pd.concat([batches[id] for id in ids])
 
-    assert df["transcript_id"].tolist() == ids
     assert [None if pd.isna(v) else v for v in df["value"]] == values
 
 

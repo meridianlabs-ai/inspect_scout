@@ -844,7 +844,7 @@ def _expand_resultset_rows(
     combined = _concat_aligned([other_rows, expanded, synthetic_rows])
 
     # normalize makes no value column when every value is null (stored by
-    # omitting the key); give it NaN, as concat does for a frame without one
+    # omitting the key); give it NaN so numeric batches concat as numbers
     if "value" not in combined.columns:
         combined["value"] = float("nan")
     return combined

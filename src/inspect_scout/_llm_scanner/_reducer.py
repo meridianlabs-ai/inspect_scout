@@ -510,7 +510,7 @@ async def aggregate_results(
     - ``(True,  False)``       → :func:`reduce_timeline_results`: group
       chunks by span and reduce within span; wrap multiple spans in a
       resultset.
-    - ``(_,     True)``        → :func:`as_resultset`: the answer is
+    - ``(_,     True)``        → :func:`_join_segment_resultsets`: the answer is
       inherently a list of findings, so the segments' findings are joined
       into one single-level resultset.
     - ``(False, False)``       → collapse all segments to one Result via

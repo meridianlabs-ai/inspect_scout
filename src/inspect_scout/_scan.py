@@ -152,8 +152,7 @@ if TYPE_CHECKING:
 logger = getLogger(__name__)
 
 # Tracks a ScanJob whose project merge was already performed by the CLI for the
-# current `scan()` call, so `scan_async()` skips a duplicate merge without
-# marking the ScanJob permanently.
+# current `scan()` call, so `scan_async()` skips a duplicate merge.
 _premerged_scanjob: ContextVar[ScanJob | None] = ContextVar(
     "_premerged_scanjob", default=None
 )

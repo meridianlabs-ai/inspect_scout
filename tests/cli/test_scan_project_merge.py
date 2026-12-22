@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 import pytest
 from click.testing import CliRunner
+from inspect_ai.model import GenerateConfig
 from inspect_scout import (
     Result,
     ScanJob,
@@ -36,6 +37,7 @@ def _setup_project_dir(
     for name in list(os.environ):
         if name.startswith("SCOUT_"):
             monkeypatch.delenv(name)
+    monkeypatch.delenv("INSPECT_LOG_DIR", raising=False)
     (tmp_path / "scout.yaml").write_text(project_yaml)
 
 
@@ -176,7 +178,7 @@ def test_cli_project_scanner_instantiated_once(
 def test_api_scan_worklist_override_and_job_reuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Python `scan()` matches CLI: explicit `worklist=` overrides `scout.yaml`, and reusing a `ScanJob` merges once."""
+    """Python `scan()` matches CLI: explicit `worklist=` overrides `scout.yaml`, and reusing a `ScanJob` does not duplicate project settings."""
     _setup_project_dir(
         tmp_path,
         monkeypatch,
@@ -336,6 +338,7 @@ def test_api_scan_reused_job_after_missing_transcripts_error(
     for name in list(os.environ):
         if name.startswith("SCOUT_"):
             monkeypatch.delenv(name)
+    monkeypatch.delenv("INSPECT_LOG_DIR", raising=False)
     job = ScanJob(scanners=[noop()])
 
     with pytest.raises(ValueError, match="No 'transcripts' specified for scan"):
@@ -386,3 +389,72 @@ def test_api_scan_preserves_registered_scanjob_metadata(
     assert status.spec.scan_args == {"tag": "v2"}
     assert status.spec.scan_file is not None
     assert status.spec.tags == ["v2"]
+
+
+def test_api_scan_reused_job_does_not_mutate_generate_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reusing a `ScanJob` with `generate_config` does not leak `max_connections` across calls."""
+
+    @scanner(messages="all")
+    def noop() -> Scanner[Transcript]:
+        async def _scan(transcript: Transcript) -> Result:
+            return Result(value=True)
+
+        return _scan
+
+    _setup_project_dir(tmp_path, monkeypatch, f"transcripts: {LOGS_DIR}\n")
+    job = ScanJob(scanners=[noop()], generate_config=GenerateConfig(temperature=0.2))
+
+    first = scan(
+        job,
+        scans=str(tmp_path / "s1"),
+        model="mockllm/model",
+        max_transcripts=5,
+        dry_run=True,
+        display="none",
+    )
+    second = scan(
+        job,
+        scans=str(tmp_path / "s2"),
+        model="mockllm/model",
+        max_transcripts=10,
+        dry_run=True,
+        display="none",
+    )
+    assert first.spec.generate_config is not None
+    assert second.spec.generate_config is not None
+    assert first.spec.generate_config.max_connections == 5
+    assert second.spec.generate_config.max_connections == 10
+    assert job.generate_config is not None
+    assert job.generate_config.max_connections is None
+
+
+def test_api_scan_accepts_model_args_file_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Copying a `ScanJob` tolerates a JSON/YAML file path in `model_args`."""
+
+    @scanner(messages="all")
+    def noop() -> Scanner[Transcript]:
+        async def _scan(transcript: Transcript) -> Result:
+            return Result(value=True)
+
+        return _scan
+
+    _setup_project_dir(tmp_path, monkeypatch, f"transcripts: {LOGS_DIR}\n")
+    args_file = tmp_path / "model_args.yaml"
+    args_file.write_text("custom_arg: value\n")
+    model_args_path: Any = str(args_file)
+    job = ScanJob(scanners=[noop()], model_args=model_args_path)
+
+    status = scan(
+        job,
+        scans=str(tmp_path / "s1"),
+        model="mockllm/model",
+        dry_run=True,
+        display="none",
+    )
+    assert status.complete
+    assert status.spec.model is not None
+    assert status.spec.model.args == {"custom_arg": "value"}

@@ -148,30 +148,51 @@ class ScanJob:
             ]
 
         self._named_scanners = named_scanners
+        self._replay_aliases: dict[str, str] = {}
         self._project_scanners: dict[str, list[Scanner[Any]]] = {}
         self._name_scanners()
 
-    def _job_scanner_name(self, name: str) -> str:
+    def _job_scanner_name(self, name: str, numbered: set[str]) -> str:
         # A saved spec uses the project's original spelling, including the
         # numbered names of scanners listed more than once.
         if name in self._project_scanners:
             return name
         base, _, suffix = name.rpartition("_")
-        if len(self._project_scanners.get(base, [])) > 1 and re.fullmatch(
-            r"[1-9][0-9]*", suffix
-        ):
+        if base in numbered and re.fullmatch(r"[1-9][0-9]*", suffix):
             return name
         return safe_scanner_name(name)
 
     def _name_scanners(self) -> None:
-        names = {name: self._job_scanner_name(name) for name, _ in self._named_scanners}
-        name_counts = Counter(names[name].lower() for name, _ in self._named_scanners)
-        project_names = {name.lower() for name in self._project_scanners}
-        taken = set(name_counts) | project_names
+        # Case-only aliases share an output path on case-insensitive filesystems.
+        project_names = Counter(name.lower() for name in self._project_scanners)
+        numbered = {
+            name
+            for name, scanners in self._project_scanners.items()
+            if len(scanners) > 1 or project_names[name.lower()] > 1
+        }
+        aliases = {
+            alias
+            for name, alias in self._replay_aliases.items()
+            if name in self._project_scanners and alias not in self._project_scanners
+        }
+        entries = [
+            (name, scanner)
+            for name, scanner in self._named_scanners
+            if name not in aliases
+        ]
+        names = {name: self._job_scanner_name(name, numbered) for name, _ in entries}
+        name_counts = Counter(names[name].lower() for name, _ in entries)
+        taken = set(name_counts) | project_names.keys()
         job_scanners: dict[str, Scanner[Any]] = {}
         job_names: dict[str, str] = {}
-        for given_name, scanner in self._named_scanners:
+        overrides: dict[str, list[Scanner[Any]]] = {}
+        for given_name, scanner in entries:
             name = names[given_name]
+            # Old specs used the unnumbered project keys. Apply exact overrides
+            # before assigning distinct output names to case-only collisions.
+            if given_name in self._project_scanners and project_names[name.lower()] > 1:
+                overrides.setdefault(name, []).append(scanner)
+                continue
             if name_counts[name.lower()] > 1 or (
                 name.lower() in project_names and name not in self._project_scanners
             ):
@@ -189,11 +210,11 @@ class ScanJob:
         project_scanners: dict[str, Scanner[Any]] = {}
         numbered_names: dict[str, str] = {}
         for given_name, scanners in self._project_scanners.items():
-            if len(scanners) == 1 or given_name in job_scanners:
+            if given_name not in numbered or given_name in job_scanners:
                 project_scanners[given_name] = scanners[0]
                 continue
 
-            for scanner in scanners:
+            for scanner in overrides.get(given_name, scanners):
                 same_scanner = _names_of_same_scanner(scanner, own_names)
                 reusable = same_scanner - numbered_names.keys()
                 name = _numbered_name(given_name, taken, reusable)
@@ -260,7 +281,14 @@ class ScanJob:
                 config.generate_config
             )
 
-        return ScanJob(**kwargs)
+        job = ScanJob(**kwargs)
+        if isinstance(config.scanners, dict):
+            # Older specs can contain both a project name and its sanitized copy.
+            for name, spec in config.scanners.items():
+                alias = _safe_form(name)
+                if alias != name and config.scanners.get(alias) == spec:
+                    job._replay_aliases[name] = alias
+        return job
 
     @property
     def name(self) -> str | None:

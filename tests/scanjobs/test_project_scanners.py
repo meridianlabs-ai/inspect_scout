@@ -287,6 +287,59 @@ def test_job_entry_for_a_scanner_the_project_lists_too() -> None:
     }
 
 
+@pytest.mark.parametrize("pattern", ["error", "timeout"])
+def test_replay_with_legacy_alias(pattern: str) -> None:
+    first = _scan(
+        "scanners:\n  - {name: inspect_scout/grep_scanner, params: {pattern: error}}\n"
+    )
+    saved = first.spec.scanners.copy()
+    original = saved["inspect_scout/grep_scanner"]
+    saved["inspect_scout_grep_scanner"] = original.model_copy(
+        update={"params": {"pattern": pattern}}
+    )
+    again = scan(
+        scanners=ScanJobConfig(scanners=saved),
+        transcripts=transcripts_from("transcripts"),
+        scans="scans",
+        max_processes=1,
+        display="none",
+    )
+    expected = first.spec.scanners if pattern == "error" else saved
+    assert {name: spec.params for name, spec in again.spec.scanners.items()} == {
+        name: spec.params for name, spec in expected.items()
+    }
+
+
+def test_case_colliding_project_names_survive_replay() -> None:
+    status = _scan(
+        "scanners:\n"
+        "  Tagged: {name: tagged, file: scanners.py, params: {tag: a}}\n"
+        "  tagged: {name: tagged, file: scanners.py, params: {tag: b}}\n"
+    )
+    expected = {name: spec.params for name, spec in status.spec.scanners.items()}
+    assert set(expected) == {"Tagged_1", "tagged_2", "other"}
+    saved = status.spec.scanners.copy()
+    # Before numbering, a saved spec used the original project keys.
+    saved["Tagged"] = saved.pop("Tagged_1")
+    saved["tagged"] = saved.pop("tagged_2")
+    for attempt in range(3):
+        if attempt:
+            status = scan(
+                scanners=ScanJobConfig(scanners=saved),
+                transcripts=transcripts_from("transcripts"),
+                scans="scans",
+                max_processes=1,
+                display="none",
+            )
+            saved = status.spec.scanners
+        actual = {name: spec.params for name, spec in status.spec.scanners.items()}
+        assert actual == expected
+        results = scan_results_df(status.location).scanners
+        assert sorted(
+            list(df["value"]) for name, df in results.items() if name != "other"
+        ) == [["a", "a"], ["b", "b"]]
+
+
 @pytest.mark.parametrize(
     "project",
     [
@@ -295,12 +348,22 @@ def test_job_entry_for_a_scanner_the_project_lists_too() -> None:
         "scanners:\n"
         "  tag-a: {name: tagged, file: scanners.py, params: {tag: a}}\n"
         "  tag_a: {name: tagged, file: scanners.py, params: {tag: b}}\n",
+        "scanners:\n"
+        "  tag-a: {name: tagged, file: scanners.py, params: {tag: a}}\n"
+        "  tag_a: {name: tagged, file: scanners.py, params: {tag: a}}\n",
         "scanners:\n  - {name: inspect_scout/grep_scanner, params: {pattern: error}}\n",
         "scanners:\n"
         "  - {name: inspect_scout/grep_scanner, params: {pattern: error}}\n"
         "  - {name: inspect_scout/grep_scanner, params: {pattern: timeout}}\n",
     ],
-    ids=["listed", "mixed-case", "same-safe-form", "package", "package-listed-twice"],
+    ids=[
+        "listed",
+        "mixed-case",
+        "same-safe-form",
+        "same-spec-distinct-project-keys",
+        "package",
+        "package-listed-twice",
+    ],
 )
 def test_scan_again_from_an_earlier_spec(project: str) -> None:
     first = _scan(project)

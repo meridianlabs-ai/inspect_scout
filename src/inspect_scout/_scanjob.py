@@ -6,6 +6,7 @@ from typing import (
     Any,
     Callable,
     Counter,
+    Mapping,
     Sequence,
     TypeAlias,
     TypedDict,
@@ -50,6 +51,8 @@ from inspect_scout._validation.validation import validation_set
 from ._concurrency import _mp_common
 from ._scanner.scanner import Scanner, scanner_create
 from ._transcript.transcripts import Transcripts
+
+_Entry = TypeVar("_Entry")
 
 Scanners: TypeAlias = (
     Sequence["Scanner[Any] | tuple[str, Scanner[Any]]"]
@@ -141,16 +144,28 @@ class ScanJob:
                 for scanner in scanners
             ]
 
+        self._named_scanners = named_scanners
+        self._project_scanners: dict[str, Scanner[Any]] = {}
+        self._name_scanners()
+
+    def _name_scanners(self) -> None:
         # now built the dict, adding a numeric suffix for duplicated names
-        self._scanners: dict[str, Scanner[Any]] = {}
-        name_counts = Counter(t[0] for t in named_scanners)
+        self._scanners: dict[str, Scanner[Any]] = dict(self._project_scanners)
+        self._given_names = {name: name for name in self._project_scanners}
+        name_counts = Counter(safe_scanner_name(t[0]) for t in self._named_scanners)
+        taken = {*name_counts, *self._project_scanners}
         current_counts: dict[str, int] = {k: 0 for k in name_counts.keys()}
-        for name, scanner in named_scanners:
-            name = safe_scanner_name(name)
+        for given_name, scanner in self._named_scanners:
+            name = safe_scanner_name(given_name)
+
             if name_counts[name] > 1:
                 current_counts[name] = current_counts[name] + 1
+                while f"{name}_{current_counts[name]}" in taken:
+                    current_counts[name] = current_counts[name] + 1
                 name = f"{name}_{current_counts[name]}"
+
             self._scanners[name] = scanner
+            self._given_names[name] = given_name
 
     @staticmethod
     def from_config(config: ScanJobConfig) -> "ScanJob":
@@ -531,6 +546,50 @@ def safe_scanner_name(scanner: str, max_length: int = 55) -> str:
     return safe
 
 
+def entries_by_scanner(
+    entries: Mapping[str, _Entry], given_names: Mapping[str, str]
+) -> dict[str, _Entry]:
+    """Key entries by the stored name of their scanner.
+
+    A match by stored name wins over the given name, and that over another form.
+    """
+    by_stored_name: dict[str, _Entry] = {}
+    by_given_name: dict[str, _Entry] = {}
+    by_other_form: dict[str, _Entry] = {}
+
+    for name, entry in entries.items():
+        given_this_name = [
+            stored for stored, given in given_names.items() if given == name
+        ]
+
+        if given_this_name:
+            by_given_name.update(dict.fromkeys(given_this_name, entry))
+        elif name in given_names:
+            by_stored_name[name] = entry
+        else:
+            same_form = _scanners_with_same_form(name, given_names)
+            by_other_form.update(dict.fromkeys(same_form or [name], entry))
+
+    return {**by_other_form, **by_given_name, **by_stored_name}
+
+
+def _scanners_with_same_form(name: str, given_names: Mapping[str, str]) -> list[str]:
+    forms = {name, _safe_form(name)}
+
+    return [
+        stored
+        for stored, given in given_names.items()
+        if forms & {stored, _safe_form(given)}
+    ]
+
+
+def _safe_form(name: str) -> str:
+    try:
+        return safe_scanner_name(name)
+    except ValueError:
+        return name
+
+
 def _validation_from_config(
     validation: dict[str, str | ValidationSet],
 ) -> dict[str, ValidationSet]:
@@ -678,7 +737,8 @@ def _merge_scanners(proj: "ProjectConfig", scanjob: ScanJob) -> None:
         proj_scanners_dict = scanners_from_spec_dict(proj.scanners)
 
     # Merge: project scanners first, then scanjob scanners (scanjob wins on conflicts)
-    scanjob._scanners = {**proj_scanners_dict, **scanjob._scanners}
+    scanjob._project_scanners = {**proj_scanners_dict, **scanjob._project_scanners}
+    scanjob._name_scanners()
 
 
 def _merge_validation(proj: "ProjectConfig", scanjob: ScanJob) -> None:

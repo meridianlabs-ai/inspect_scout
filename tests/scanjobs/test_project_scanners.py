@@ -31,6 +31,11 @@ def tagged(tag: str) -> Scanner[Transcript]:
 @scanner(messages="all")
 def tagged_1(tag: str) -> Scanner[Transcript]:
     return tagged(tag)
+
+
+@scanner(messages="all")
+def Tagged(tag: str) -> Scanner[Transcript]:
+    return tagged(tag)
 """
 
 OTHER_JOB = (
@@ -163,6 +168,12 @@ def test_package_scanner_listed_twice() -> None:
             {"tagged_1": "a", "tagged_2": "a"},
             id="job-has-one-of-two-equal",
         ),
+        pytest.param(
+            _listed(("Tagged", "a"), ("Tagged", "b")),
+            _listed(("tagged_1", "job")),
+            {"tagged_1": "job", "Tagged_2": "a", "Tagged_3": "b"},
+            id="names-that-differ-in-case",
+        ),
     ],
 )
 def test_listed_scanners(project: str, job: str, expected: dict[str, str]) -> None:
@@ -246,6 +257,21 @@ def test_job_scanner_named_like_a_numbered_one(
     assert _validated(location) == {
         **dict.fromkeys(expected, "t1"),
         "tagged_1": job_validated,
+    }
+
+
+def test_job_entry_for_a_scanner_the_project_lists_too() -> None:
+    location = _scan_with_cli(
+        _listed(("tagged", "a"), ("tagged", "b")) + "validation: {tagged: t1.csv}\n",
+        "scanners:\n"
+        "  Tagged-1: {name: tagged, file: scanners.py, params: {tag: a}}\n"
+        "validation: {Tagged-1: t2.csv}\n",
+    )
+
+    assert _validated(location) == {
+        "tagged_1": "t2",
+        "tagged_2": "t1",
+        "tagged_3": "t1",
     }
 
 

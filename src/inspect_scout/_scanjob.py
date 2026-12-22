@@ -1,5 +1,6 @@
 import inspect
 import re
+from collections.abc import Set
 from functools import wraps
 from pathlib import Path
 from typing import (
@@ -166,6 +167,12 @@ class ScanJob:
             job_scanners[name] = scanner
             job_names[name] = given_name
 
+        taken = {name.lower() for name in taken}
+        own_names = {
+            name: scanner
+            for name, scanner in job_scanners.items()
+            if job_names[name] == name
+        }
         project_scanners: dict[str, Scanner[Any]] = {}
         numbered_names: dict[str, str] = {}
         for given_name, scanners in self._project_scanners.items():
@@ -174,10 +181,10 @@ class ScanJob:
                 continue
 
             for scanner in scanners:
-                same_scanner = _names_of_same_scanner(scanner, job_scanners)
+                same_scanner = _names_of_same_scanner(scanner, own_names)
                 reusable = same_scanner - numbered_names.keys()
-                name = _numbered_name(given_name, taken - reusable)
-                taken.add(name)
+                name = _numbered_name(given_name, taken, reusable)
+                taken.add(name.lower())
                 project_scanners[name] = scanner
                 numbered_names[name] = given_name
 
@@ -567,12 +574,14 @@ def safe_scanner_name(scanner: str, max_length: int = 55) -> str:
     return safe
 
 
-def _numbered_name(name: str, taken: set[str]) -> str:
+def _numbered_name(name: str, taken: set[str], reusable: Set[str] = frozenset()) -> str:
     number = 1
-    while f"{name}_{number}" in taken:
+    numbered = f"{name}_{number}"
+    while numbered.lower() in taken and numbered not in reusable:
         number += 1
+        numbered = f"{name}_{number}"
 
-    return f"{name}_{number}"
+    return numbered
 
 
 def _names_of_same_scanner(

@@ -7,16 +7,18 @@ import secrets
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from inspect_ai._util.file import file, filesystem
-from inspect_ai.model import ChatMessageUser
+from inspect_ai.model import ChatMessageUser, ModelUsage
 from inspect_scout import Result, scan_results_df
 from inspect_scout._recorder import buffer as buffer_module
 from inspect_scout._recorder.buffer import RecorderBuffer
 from inspect_scout._recorder.file import FileRecorder
 from inspect_scout._recorder.recorder import Status
+from inspect_scout._recorder.summary import Summary
 from inspect_scout._scanner.result import Error, ResultReport
 from inspect_scout._scanspec import ScannerSpec, ScanSpec
 from inspect_scout._transcript.types import TranscriptInfo
@@ -383,3 +385,113 @@ async def test_resume_reads_only_needed_columns_through_fsspec(
         assert 0 < read < size / 10
     finally:
         filesystem(location).rm(location, recursive=True)
+
+
+def _report(transcript_id: str, result: Result | None) -> ResultReport:
+    """A report of `result`, or of an error when it is None; uses 10 tokens."""
+    return ResultReport(
+        input_type="message",
+        input_ids=[transcript_id],
+        input=ChatMessageUser(content=""),
+        result=result,
+        validation=None,
+        error=Error(
+            transcript_id=transcript_id,
+            scanner=SCANNER,
+            error="failed",
+            traceback="",
+            refusal=False,
+        )
+        if result is None
+        else None,
+        events=[],
+        model_usage={"m": ModelUsage(total_tokens=10)},
+    )
+
+
+def _counts(summary: Summary) -> dict[str, int]:
+    return summary[SCANNER].model_dump(
+        include={"scans", "results", "unscored", "errors"}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("machine", ["A", "B"], ids=["same", "fresh"])
+@pytest.mark.parametrize(
+    "partial",
+    [
+        pytest.param([], id="error-only"),
+        pytest.param(
+            [Result(value=True), Result(value=0), Result(value=None)], id="scalars"
+        ),
+        pytest.param(
+            [
+                Result(value="yes"),
+                Result(
+                    value=[{"value": True}, {"value": 2}, {"value": False}],
+                    type="resultset",
+                ),
+                Result(value=[]),
+            ],
+            id="mixed-types",
+        ),
+    ],
+)
+async def test_retry_replaces_the_failed_attempt_in_the_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    machine: str,
+    partial: list[Result],
+) -> None:
+    """A failed attempt, with any results it did return, is counted until retried."""
+    machines = _Machines(tmp_path, monkeypatch)
+    a = await _start(machines, tmp_path)
+    location = await a.location()
+    for transcript_id in ("f1", "f2"):
+        reports = [_report(transcript_id, result) for result in [*partial, None]]
+        await a.record(_transcript(transcript_id), SCANNER, reports, None)
+    ok = [_report("ok", Result(value=1)), _report("ok", Result(value=None))]
+    await a.record(_transcript("ok"), SCANNER, ok, None)
+    initial = (await FileRecorder.sync(location, complete=False)).summary
+    assert _counts(initial)["scans"] == 3
+
+    # f1's retry succeeds and f2's fails with no results, then the resume stops
+    resumed = await machines.resume(machine, location)
+    assert _counts(await resumed.summary()) == _counts(initial)
+    await resumed.record(
+        _transcript("f1"), SCANNER, [_report("f1", Result(value=1))], None
+    )
+    f2_and_ok = _counts(await resumed.summary())
+    assert f2_and_ok["scans"] == 3
+    assert f2_and_ok["errors"] == 1
+    await resumed.record(_transcript("f2"), SCANNER, [_report("f2", None)], None)
+    status = await FileRecorder.sync(location, complete=False)
+    assert _counts(status.summary) == dict(scans=3, results=2, unscored=1, errors=1)
+
+    resumed = await machines.resume(machine, location)
+    await resumed.record(
+        _transcript("f2"), SCANNER, [_report("f2", Result(value=1))], None
+    )
+    status = await FileRecorder.sync(location, complete=True)
+    assert _counts(status.summary) == dict(scans=3, results=3, unscored=1, errors=0)
+    # the tokens the failed attempts used are still counted
+    reports = 2 * (len(partial) + 1) + len(ok) + 3
+    assert status.summary[SCANNER].tokens == 10 * reports
+
+
+@pytest.mark.asyncio
+async def test_failure_recorded_as_the_scan_is_cancelled_is_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its results are kept, so a resume that retries it takes them back out."""
+    machines = _Machines(tmp_path, monkeypatch)
+    a = await _start(machines, tmp_path)
+    await _record(a, "ok", 1)
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await _record(a, "f1", None)
+
+    resumed = await machines.resume("A", await a.location())
+    await _record(resumed, "f1", 1)
+    status = await FileRecorder.sync(await a.location(), complete=True)
+    assert _counts(status.summary) == dict(scans=2, results=2, unscored=0, errors=0)

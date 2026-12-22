@@ -41,14 +41,16 @@ from upath import UPath
 if TYPE_CHECKING:
     from pyarrow import Scalar
 
-from inspect_scout._recorder.summary import Summary
+from inspect_scout._recorder.summary import AttemptCounts, Summary
 
 from .._query.sql import quote_identifier
 from .._recorder.buffer import (
+    ATTEMPT_COLUMNS,
     SCAN_ERRORS,
     SCAN_SUMMARY,
     RecorderBuffer,
     cleanup_buffer_dir,
+    count_attempt,
     decode_recorded_value,
     read_buffer_errors,
     read_scan_errors,
@@ -170,7 +172,8 @@ class FileRecorder(ScanRecorder):
         `is_recorded` returns False for errored transcripts so they're
         re-processed. `_errors.jsonl` is rewritten with the outstanding
         errors, and recording a transcript replaces its entries, so an
-        error doesn't outlive a successful retry.
+        error doesn't outlive a successful retry. The retry replaces the
+        errored attempt in the summary's counts too.
 
         Results synced to the scan location count too, so a resume without
         this machine's buffer (e.g. on a new machine) skips them; see
@@ -191,6 +194,7 @@ class FileRecorder(ScanRecorder):
             _reconcile_with_synced, self._scan_dir, self.scan_spec, self._scan_buffer
         )
         self._scan_buffer.reset_errors(reconciled.errors)
+        self._scan_buffer.expect_retries(reconciled.errored_attempts)
         self._recorded = reconciled.recorded
         return self._scan_spec
 
@@ -835,6 +839,9 @@ class _Reconciled(NamedTuple):
     errors: list[Error]
     """Errors of the transcripts whose winning results include one."""
 
+    errored_attempts: dict[tuple[str, str], AttemptCounts]
+    """Per (transcript_id, scanner) of those, what its results count as."""
+
 
 def _reconcile_with_synced(
     scan_dir: UPath, spec: ScanSpec, buffer: RecorderBuffer
@@ -852,6 +859,7 @@ def _reconcile_with_synced(
     synced_errors = _read_scan_errors(scan_dir)
     recorded: dict[str, set[str]] = {}
     errors: list[Error] = []
+    errored_attempts: dict[tuple[str, str], AttemptCounts] = {}
     for scanner in spec.scanners:
         with _open_synced_parquet(scan_dir, scanner) as synced:
             synced_all, synced_errored = (
@@ -883,7 +891,16 @@ def _reconcile_with_synced(
             and e.transcript_id in synced_errored
             and e.transcript_id not in buffered
         )
-    return _Reconciled(recorded, errors)
+        for transcript_id in buffered_errored:
+            errored_attempts[transcript_id, scanner] = buffer.attempt_counts(
+                transcript_id, scanner
+            )
+        if synced_only := synced_errored - buffered:
+            for transcript_id, counts in _synced_attempts(
+                scan_dir, scanner, list(synced_only)
+            ).items():
+                errored_attempts[transcript_id, scanner] = counts
+    return _Reconciled(recorded, errors, errored_attempts)
 
 
 def _read_synced_index(parquet: pq.ParquetFile) -> tuple[set[str], set[str]]:
@@ -929,6 +946,24 @@ def _synced_values(
             yield [
                 decode_recorded_value(row["value"], row["value_type"]) for row in batch
             ]
+
+
+def _synced_attempts(
+    scan_dir: UPath, scanner: str, transcript_ids: Sequence[str]
+) -> dict[str, AttemptCounts]:
+    """What each transcript's synced results added to the summary."""
+    attempts: dict[str, AttemptCounts] = {}
+    with _open_synced_parquet(scan_dir, scanner) as parquet:
+        if parquet is not None:
+            for batch in _synced_batches(
+                parquet, ["transcript_id", *ATTEMPT_COLUMNS], include=transcript_ids
+            ):
+                for row in batch:
+                    transcript_id = row["transcript_id"]
+                    attempts[transcript_id] = attempts.get(
+                        transcript_id, AttemptCounts()
+                    ).plus(count_attempt([row]))
+    return attempts
 
 
 @contextmanager

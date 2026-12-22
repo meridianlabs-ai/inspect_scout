@@ -227,6 +227,7 @@ async def test_simple_conversation(fixtures_dir: Path) -> None:
     assert isinstance(transcript, Transcript)
     assert transcript.source_type == CLAUDE_CODE_SOURCE_TYPE
     assert transcript.transcript_id == "test-session-001"
+    assert [event.working_start for event in transcript.events] == [0.0, 4.0]
 
     # Should have 4 messages: 2 user + 2 assistant
     assert transcript.message_count == 4
@@ -1048,6 +1049,8 @@ async def test_slug_merge_with_clear_segments(slug_clear_fixtures_dir: Path) -> 
 
     # Merged transcript should have task_id = slug
     assert merged.task_id == "clear-merge-slug"
+    # The reset marker and the next model call share the same timestamp.
+    assert [event.working_start for event in merged.events] == [0.0, 60.0, 60.0]
 
     # Merged should combine messages from both primaries
     # file1-seg0 has 2 messages, file2 has 2 messages
@@ -1064,6 +1067,7 @@ async def test_slug_merge_with_clear_segments(slug_clear_fixtures_dir: Path) -> 
     assert standalone.message_count == 2
     # Standalone should have its own transcript_id (segment index 1)
     assert "-1" in standalone.transcript_id
+    assert [event.working_start for event in standalone.events] == [0.0]
 
 
 @pytest.mark.asyncio

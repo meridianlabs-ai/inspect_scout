@@ -1359,6 +1359,13 @@ NON_VALIDATION_FILES = {
     "settings.yml": "name: foo\n",
     "records.jsonl": '{"name": "foo"}\n',
     "split_counts.json": '[{"split": "dev", "cases": 42}]',
+    "partly_split.yaml": """
+- {split: dev, cases: [{id: t1, target: true}]}
+- {split: test, cases: 42}
+""",
+    "stray_scalar.json": '[{"id": "t1", "target": true}, 3]',
+    "stray_scalar.jsonl": '{"id": "t1", "target": true}\n3\n',
+    "stray_split_scalar.json": '[{"split": "dev", "cases": [{"id": "t1", "target": 1}, 3]}]',
     "broken.json": "[",
     "notes.txt": "id,target\nt1,true\n",
 }
@@ -1450,6 +1457,23 @@ def test_emptied_nested_split_set_accepts_cases(
 
     assert client.delete(case_url).status_code == 204
     assert client.post(case_url, json={"target": True}).status_code == 200
+
+
+@pytest.mark.parametrize("cases", ["[]", ""])
+def test_empty_split_group_accepts_cases(
+    client: TestClient, tmp_path: Path, cases: str
+) -> None:
+    file_path = tmp_path / "nested.yaml"
+    file_path.write_text(f"- split: dev\n  cases: {cases}\n")
+    url = f"/validations/{_base64url(file_path.as_uri())}"
+
+    assert client.get(url).json() == []
+    response = client.post(
+        f"{url}/{_base64url('t1')}", json={"target": True, "split": "dev"}
+    )
+
+    assert response.status_code == 200
+    assert client.get(url).json() == [{"id": "t1", "target": True, "split": "dev"}]
 
 
 def test_empty_labels_are_rejected(client: TestClient, tmp_path: Path) -> None:

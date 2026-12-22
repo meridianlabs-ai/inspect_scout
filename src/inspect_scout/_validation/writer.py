@@ -29,6 +29,25 @@ def _has_nested_split_format(data: list[Any]) -> bool:
     return "split" in first_item and "cases" in first_item and "id" not in first_item
 
 
+def _check_records(data: list[Any]) -> None:
+    """Check that every case is an object and every split group holds a list.
+
+    Raises:
+        ValueError: If the data has anything else, which a rewrite would lose.
+    """
+    for item in data:
+        if _has_nested_split_format([item]):
+            cases = item["cases"]
+            # A split with nothing after "cases:" in YAML is empty.
+            records = [] if cases is None else cases
+        else:
+            records = [item]
+        if not isinstance(records, list) or not all(
+            isinstance(record, dict) for record in records
+        ):
+            raise ValueError("Expected validation cases to be objects")
+
+
 def _has_valid_columns(columns: list[str]) -> bool:
     """Check if columns contain required validation file structure."""
     if "id" not in columns:
@@ -75,6 +94,7 @@ def _load_raw_data(
             data = yaml.safe_load(f)
         if not isinstance(data, list):
             raise ValueError(f"Expected list in {file_path}")
+        _check_records(data)
         has_nested = _has_nested_split_format(data)
         data = _flatten_splits_in_data(data)
         data = _flatten_labels_in_data(data)
@@ -88,6 +108,7 @@ def _load_raw_data(
             data = json.load(f)
         if not isinstance(data, list):
             raise ValueError(f"Expected list in {file_path}")
+        _check_records(data)
         has_nested = _has_nested_split_format(data)
         data = _flatten_splits_in_data(data)
         data = _flatten_labels_in_data(data)
@@ -99,6 +120,7 @@ def _load_raw_data(
     elif suffix == ".jsonl":
         with open(file_path, "r") as f:
             data = [json.loads(line) for line in f if line.strip()]
+        _check_records(data)
         data = _flatten_labels_in_data(data)
         if not data:
             return data, False, False

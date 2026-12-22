@@ -95,9 +95,12 @@ async def extract_input_messages(
                 input_messages = None
 
         if isinstance(input_messages, list):
+            anthropic = instrumentor == Instrumentor.ANTHROPIC
             # Normalize Pydantic AI format with 'parts' to standard format
-            normalized = _normalize_pydantic_ai_messages(input_messages)
-            if instrumentor == Instrumentor.ANTHROPIC:
+            normalized = _normalize_pydantic_ai_messages(
+                input_messages, keep_tool_result_parts=anthropic
+            )
+            if anthropic:
                 normalized = _openai_tool_messages_to_anthropic(normalized)
             return await _convert_messages(normalized, instrumentor)
 
@@ -105,7 +108,7 @@ async def extract_input_messages(
 
 
 def _normalize_pydantic_ai_messages(
-    messages: list[dict[str, Any]],
+    messages: list[dict[str, Any]], *, keep_tool_result_parts: bool = False
 ) -> list[dict[str, Any]]:
     """Normalize Pydantic AI message format to standard OpenAI format.
 
@@ -117,6 +120,9 @@ def _normalize_pydantic_ai_messages(
 
     Args:
         messages: Messages in Pydantic AI format
+        keep_tool_result_parts: Keep a tool result recorded as a list of
+            parts as that list rather than its text, for a converter that
+            reads the parts.
 
     Returns:
         Normalized messages in OpenAI format
@@ -168,7 +174,9 @@ def _normalize_pydantic_ai_messages(
                         {
                             "role": "tool",
                             "tool_call_id": part.get("tool_call_id", ""),
-                            "content": str(part.get("content", "")),
+                            "content": _tool_result_content(
+                                part.get("content", ""), keep_tool_result_parts
+                            ),
                         }
                     )
                     continue
@@ -180,8 +188,9 @@ def _normalize_pydantic_ai_messages(
                         {
                             "role": "tool",
                             "tool_call_id": part.get("id", ""),
-                            "content": str(
-                                part.get("response", part.get("result", ""))
+                            "content": _tool_result_content(
+                                part.get("response", part.get("result", "")),
+                                keep_tool_result_parts,
                             ),
                         }
                     )
@@ -206,6 +215,44 @@ def _normalize_pydantic_ai_messages(
     return normalized
 
 
+def _tool_result_content(result: Any, keep_parts: bool) -> str | list[Any]:
+    if keep_parts and isinstance(result, list):
+        return result
+    return str(result)
+
+
+def _anthropic_tool_result_block(part: Any) -> dict[str, Any]:
+    """Convert an OTel GenAI semconv message part to an Anthropic content block.
+
+    Text, inline media ('blob') and media URLs ('uri') become text, image and
+    document blocks. Any other part, including one whose fields aren't strings
+    (logfire records a request before it is validated), is kept as its JSON text.
+    """
+
+    def has(*fields: str) -> bool:
+        return all(isinstance(part.get(f), str) and part[f] for f in fields)
+
+    if isinstance(part, dict):
+        part_type = part.get("type")
+        modality = part.get("modality")
+        if part_type == "text" and isinstance(part.get("content"), str):
+            return {"type": "text", "text": part["content"]}
+        if modality in ("image", "document"):
+            if part_type == "blob" and has("content", "mime_type"):
+                return {
+                    "type": modality,
+                    "source": {
+                        "type": "base64",
+                        "media_type": part["mime_type"],
+                        "data": part["content"],
+                    },
+                }
+            if part_type == "uri" and has("uri"):
+                return {"type": modality, "source": {"type": "url", "url": part["uri"]}}
+    text = part if isinstance(part, str) else json.dumps(part, default=str)
+    return {"type": "text", "text": text}
+
+
 def _openai_tool_messages_to_anthropic(
     messages: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -225,6 +272,7 @@ def _openai_tool_messages_to_anthropic(
     for msg in messages:
         role = msg.get("role")
         if role == "tool":
+            content = msg.get("content", "")
             converted.append(
                 {
                     "role": "user",
@@ -232,7 +280,11 @@ def _openai_tool_messages_to_anthropic(
                         {
                             "type": "tool_result",
                             "tool_use_id": str(msg.get("tool_call_id", "")),
-                            "content": str(msg.get("content", "")),
+                            "content": [
+                                _anthropic_tool_result_block(part) for part in content
+                            ]
+                            if isinstance(content, list)
+                            else str(content),
                         }
                     ],
                 }

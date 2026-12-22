@@ -37,9 +37,9 @@ from inspect_scout._validation.types import ValidationSet
 from ._recorder.factory import scan_recorder_type_for_location
 from ._scanjob import SCANJOB_FILE_ATTR, ScanJob, entries_by_scanner
 from ._scanner.scanner import (
-    SCANNER_FILE_ATTR,
     Scanner,
     scanner_create,
+    scanner_file,
     scanner_version,
 )
 from ._scanspec import (
@@ -231,14 +231,6 @@ def scanners_from_spec_list(
         scanners.append(scanner_create(scanner.name, scanner.params))
 
     return scanners
-
-
-def scanner_file(scanner: Scanner[Any]) -> str | None:
-    file = cast(str | None, getattr(scanner, SCANNER_FILE_ATTR, None))
-    if file:
-        return cwd_relative_path(file)
-    else:
-        return None
 
 
 def job_file(scanjob: ScanJob) -> str | None:

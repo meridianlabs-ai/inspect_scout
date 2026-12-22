@@ -22,7 +22,7 @@ from inspect_ai._util.decorator import parse_decorators
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.module import load_module
 from inspect_ai._util.package import get_installed_package_name
-from inspect_ai._util.path import add_to_syspath, pretty_path
+from inspect_ai._util.path import add_to_syspath, cwd_relative_path, pretty_path
 from inspect_ai._util.registry import (
     RegistryInfo,
     registry_add,
@@ -557,6 +557,14 @@ def scanner(
 
 def scanner_version(scanner: Scanner[Any]) -> int:
     return int(registry_info(scanner).metadata.get(SCANNER_VERSION, 0))
+
+
+def scanner_file(scanner: Scanner[Any]) -> str | None:
+    file = cast(str | None, getattr(scanner, SCANNER_FILE_ATTR, None))
+    if file:
+        return cwd_relative_path(file)
+    else:
+        return None
 
 
 def config_for_scanner(scanner: Scanner[Any]) -> ScannerConfig:

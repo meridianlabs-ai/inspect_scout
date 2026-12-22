@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model import ChatMessageUser
 from inspect_scout import (
     ScanJobConfig,
@@ -38,6 +39,18 @@ def Tagged(tag: str) -> Scanner[Transcript]:
     return tagged(tag)
 """
 
+ELSEWHERE = """\
+from inspect_scout import Result, Scanner, Transcript, scanner
+
+
+@scanner(messages="all")
+def tagged(tag: str) -> Scanner[Transcript]:
+    async def scan(transcript: Transcript) -> Result:
+        return Result(value=f"elsewhere-{tag}")
+
+    return scan
+"""
+
 OTHER_JOB = (
     "scanners:\n  other: {name: tagged, file: scanners.py, params: {tag: job}}\n"
 )
@@ -47,6 +60,7 @@ OTHER_JOB = (
 def project_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     Path("scanners.py").write_text(SCANNERS)
+    Path("elsewhere.py").write_text(ELSEWHERE)
     Path("t1.csv").write_text("id,target\nt1,a\n")
     Path("t2.csv").write_text("id,target\nt2,a\n")
     asyncio.run(_add_transcripts())
@@ -78,6 +92,38 @@ def _scan(project: str) -> Status:
         max_processes=1,
         display="none",
     )
+
+
+def _keyed(*scanners: tuple[str, str], file: str = "scanners.py") -> str:
+    return "scanners:\n" + "".join(
+        f"  {key}: {{name: tagged, file: {file}, params: {{tag: {tag}}}}}\n"
+        for key, tag in scanners
+    )
+
+
+def _rescan(scanners: ScanJobConfig) -> Status:
+    return scan(
+        scanners=scanners,
+        transcripts=transcripts_from("transcripts"),
+        scans="scans",
+        max_processes=1,
+        display="none",
+    )
+
+
+def _job_config(tags: dict[str, str]) -> ScanJobConfig:
+    return ScanJobConfig.model_validate(
+        {
+            "scanners": {
+                key: {"name": "tagged", "file": "scanners.py", "params": {"tag": tag}}
+                for key, tag in tags.items()
+            }
+        }
+    )
+
+
+def _params(status: Status) -> dict[str, dict[str, object]]:
+    return {name: spec.params for name, spec in status.spec.scanners.items()}
 
 
 def _scan_with_cli(project: str, job: str = OTHER_JOB, *args: str) -> str:
@@ -186,12 +232,63 @@ def test_package_scanner_listed_twice() -> None:
             {"Tagged": "a", "tagged_1": "b"},
             id="distinct-names-sharing-a-filename",
         ),
+        pytest.param(
+            _keyed(("Tagged", "a"), ("tagged", "b")),
+            OTHER_JOB,
+            {"Tagged": "a", "tagged_1": "b", "other": "job"},
+            id="project-names-that-differ-only-in-case",
+        ),
+        pytest.param(
+            _keyed(("tagged", "a"), ("TAGGED", "b")),
+            OTHER_JOB,
+            {"tagged": "a", "TAGGED_1": "b", "other": "job"},
+            id="project-names-that-differ-only-in-case-upper-later",
+        ),
+        pytest.param(
+            _keyed(("Tagged", "a"), ("tagged", "b")),
+            _keyed(("tagged", "c")),
+            {"Tagged_1": "a", "tagged": "c"},
+            id="job-replaces-later-case-spelling",
+        ),
+        pytest.param(
+            _keyed(("Tagged", "a"), ("tagged", "b")),
+            _keyed(("Tagged", "c")),
+            {"Tagged": "c", "tagged_1": "b"},
+            id="job-replaces-first-case-spelling",
+        ),
+        pytest.param(
+            _keyed(("Tagged", "a")),
+            _keyed(("Tagged", "c"), ("tagged", "d")),
+            {"Tagged": "c", "tagged_1": "d"},
+            id="job-has-exact-name-and-case-alias",
+        ),
+        pytest.param(
+            _keyed(("Tagged", "a"), ("tagged", "b")),
+            _keyed(("tagged_1", "b"), file="elsewhere.py"),
+            {"Tagged": "a", "tagged_1": "elsewhere-b", "tagged_2": "b"},
+            id="job-scanner-from-another-file-named-like-a-numbered-one",
+        ),
+        pytest.param(
+            _listed(("tagged", "a"), ("tagged", "b")),
+            _keyed(("tagged_1", "a"), file="elsewhere.py"),
+            {"tagged_1": "elsewhere-a", "tagged_2": "a", "tagged_3": "b"},
+            id="job-scanner-from-another-file-named-like-a-listed-one",
+        ),
     ],
 )
 def test_listed_scanners(project: str, job: str, expected: dict[str, str]) -> None:
     results = _results(_scan_with_cli(project, job))
 
     assert results == {name: f"t1={tag} t2={tag}" for name, tag in expected.items()}
+    assert len({name.lower() for name in results}) == len(results)
+
+
+def test_job_replaces_both_case_spellings() -> None:
+    Path("scout.yaml").write_text(_keyed(("Tagged", "a"), ("tagged", "b")))
+    job = _job_config({"Tagged": "c", "tagged": "d"})
+
+    with pytest.raises(PrerequisiteError, match="differ only in case"):
+        _rescan(job)
 
 
 THREE_LISTED = _listed(("tagged", "a"), ("tagged", "b"), ("tagged", "c"))
@@ -299,20 +396,60 @@ def test_job_entry_for_a_scanner_the_project_lists_too() -> None:
         "scanners:\n"
         "  - {name: inspect_scout/grep_scanner, params: {pattern: error}}\n"
         "  - {name: inspect_scout/grep_scanner, params: {pattern: timeout}}\n",
+        _keyed(("Tagged", "a"), ("tagged", "b")),
+        _keyed(("tagged", "a"), ("TAGGED", "b")),
     ],
-    ids=["listed", "mixed-case", "same-safe-form", "package", "package-listed-twice"],
+    ids=[
+        "listed",
+        "mixed-case",
+        "same-safe-form",
+        "package",
+        "package-listed-twice",
+        "differ-only-in-case",
+        "differ-only-in-case-upper-later",
+    ],
 )
 def test_scan_again_from_an_earlier_spec(project: str) -> None:
     first = _scan(project)
+    again = _rescan(ScanJobConfig(scanners=first.spec.scanners))
+    third = _rescan(ScanJobConfig(scanners=again.spec.scanners))
 
-    again = scan(
-        scanners=ScanJobConfig(scanners=first.spec.scanners),
-        transcripts=transcripts_from("transcripts"),
-        scans="scans",
-        max_processes=1,
-        display="none",
-    )
+    assert _params(again) == _params(first)
+    assert _params(third) == _params(first)
 
-    assert {name: spec.params for name, spec in again.spec.scanners.items()} == {
-        name: spec.params for name, spec in first.spec.scanners.items()
-    }
+
+@pytest.mark.parametrize(
+    ("project", "spec", "expected"),
+    [
+        pytest.param(
+            _keyed(("Tagged", "a"), ("tagged", "b")),
+            {"Tagged": "a", "tagged": "b"},
+            {"Tagged": "a", "tagged_1": "b"},
+            id="names-that-differ-only-in-case",
+        ),
+        pytest.param(
+            _keyed(("Tagged", "a"), ("tagged", "b")),
+            {"Tagged": "a", "tagged": "b", "tagged_1": "a", "tagged_2": "b"},
+            {"Tagged": "a", "tagged_1": "a", "tagged_2": "b"},
+            id="names-that-differ-only-in-case-after-a-replay",
+        ),
+        pytest.param(
+            _keyed(("Tagged", "a")),
+            {"Tagged": "a", "tagged": "a"},
+            {"Tagged": "a", "tagged_1": "a"},
+            id="case-alias-of-a-project-name",
+        ),
+    ],
+)
+def test_scan_again_from_a_spec_written_before_case_numbering(
+    project: str, spec: dict[str, str], expected: dict[str, str]
+) -> None:
+    Path("scout.yaml").write_text(project)
+    job = _job_config(spec)
+
+    again = _rescan(job)
+    third = _rescan(ScanJobConfig(scanners=again.spec.scanners))
+
+    expected_params = {name: {"tag": tag} for name, tag in expected.items()}
+    assert _params(again) == expected_params
+    assert _params(third) == expected_params

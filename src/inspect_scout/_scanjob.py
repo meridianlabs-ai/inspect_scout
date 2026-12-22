@@ -53,7 +53,7 @@ from inspect_scout._validation.types import ValidationSet
 from inspect_scout._validation.validation import validation_set
 
 from ._concurrency import _mp_common
-from ._scanner.scanner import Scanner, scanner_create
+from ._scanner.scanner import Scanner, scanner_create, scanner_file, scanner_version
 from ._transcript.transcripts import Transcripts
 
 _Entry = TypeVar("_Entry")
@@ -152,30 +152,80 @@ class ScanJob:
         self._project_scanners: dict[str, list[Scanner[Any]]] = {}
         self._name_scanners()
 
-    def _job_scanner_name(self, name: str) -> str:
+    def _job_scanner_name(self, name: str, numbered: Set[str]) -> str:
         # A saved spec uses the project's original spelling, including the
-        # numbered names of scanners listed more than once.
+        # numbered names of project scanners that share a name.
         if name in self._project_scanners:
             return name
         base, _, suffix = name.rpartition("_")
-        if len(self._project_scanners.get(base, [])) > 1 and re.fullmatch(
-            r"[1-9][0-9]*", suffix
-        ):
+        if base in numbered and re.fullmatch(r"[1-9][0-9]*", suffix):
             return name
         return safe_scanner_name(name)
 
     def _name_scanners(self) -> None:
-        names = {name: self._job_scanner_name(name) for name, _ in self._named_scanners}
-        name_counts = Counter(names[name].lower() for name, _ in self._named_scanners)
-        project_names = {name.lower() for name in self._project_scanners}
-        taken = set(name_counts) | project_names
+        project = self._project_scanners
+        # Names that differ only in case share a results file on
+        # case-insensitive filesystems, so they are numbered like duplicates.
+        groups = Counter(name.lower() for name in project)
+        numbered = {
+            name
+            for name, scanners in project.items()
+            if len(scanners) > 1 or groups[name.lower()] > 1
+        }
+        names = {
+            name: self._job_scanner_name(name, numbered)
+            for name, _ in self._named_scanners
+        }
+        name_uses = Counter(names[name] for name, _ in self._named_scanners)
+        replacements = {
+            names[given_name]: scanner
+            for given_name, scanner in self._named_scanners
+            if names[given_name] in project and name_uses[names[given_name]] == 1
+        }
+
+        # A replayed spec repeats the project's own entries; only when two of
+        # them replace one case group does that need telling apart.
+        replaced_groups = Counter(name.lower() for name in replacements)
+        repeats = {
+            name
+            for name, scanner in replacements.items()
+            if replaced_groups[name.lower()] > 1
+            and len(project[name]) == 1
+            and _names_of_same_scanner(project[name][0], {name: scanner})
+        }
+        replacements = {
+            name: scanner
+            for name, scanner in replacements.items()
+            if name not in repeats
+        }
+        conflicts = [
+            sorted(name for name in replacements if name.lower() == group)
+            for group, count in Counter(name.lower() for name in replacements).items()
+            if count > 1
+        ]
+        if conflicts:
+            raise PrerequisiteError(
+                f"The scan job replaces project scanners {conflicts[0]}, whose names "
+                "differ only in case, so their results would share one file. Rename "
+                "or remove one of them in the scan job."
+            )
+
+        named_scanners = [
+            (given_name, scanner)
+            for given_name, scanner in self._named_scanners
+            if names[given_name] not in repeats
+        ]
+        name_counts = Counter(names[name].lower() for name, _ in named_scanners)
+        taken = set(name_counts) | set(groups)
         job_scanners: dict[str, Scanner[Any]] = {}
         job_names: dict[str, str] = {}
-        for given_name, scanner in self._named_scanners:
+        for given_name, scanner in named_scanners:
             name = names[given_name]
-            if name_counts[name.lower()] > 1 or (
-                name.lower() in project_names and name not in self._project_scanners
-            ):
+            if name in project:
+                collides = name not in replacements
+            else:
+                collides = name_counts[name.lower()] > 1 or name.lower() in groups
+            if collides:
                 name = _numbered_name(safe_scanner_name(given_name), taken)
                 taken.add(name)
 
@@ -187,10 +237,14 @@ class ScanJob:
             for name, scanner in job_scanners.items()
             if job_names[name] == name
         }
+        unnumbered = {name.lower() for name in replacements}
         project_scanners: dict[str, Scanner[Any]] = {}
         numbered_names: dict[str, str] = {}
-        for given_name, scanners in self._project_scanners.items():
-            if len(scanners) == 1 or given_name in job_scanners:
+        for given_name, scanners in project.items():
+            if given_name in replacements or (
+                len(scanners) == 1 and given_name.lower() not in unnumbered
+            ):
+                unnumbered.add(given_name.lower())
                 project_scanners[given_name] = scanners[0]
                 continue
 
@@ -605,6 +659,8 @@ def _names_of_same_scanner(
         name
         for name, candidate in candidates.items()
         if registry_log_name(candidate) == registry_log_name(scanner)
+        and scanner_file(candidate) == scanner_file(scanner)
+        and scanner_version(candidate) == scanner_version(scanner)
         and registry_params(candidate) == registry_params(scanner)
     }
 

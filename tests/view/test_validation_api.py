@@ -1476,6 +1476,52 @@ def test_empty_split_group_accepts_cases(
     assert client.get(url).json() == [{"id": "t1", "target": True, "split": "dev"}]
 
 
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("set.json", '[{"id": "t1"}, {"id": "t2", "target": true}]'),
+        ("set.yaml", "- {id: t1}\n- {id: t2, target: true}\n"),
+        ("set.jsonl", '{"id": "t1"}\n{"id": "t2", "target": true}\n'),
+    ],
+)
+def test_set_is_recognized_when_first_case_has_no_target(
+    client: TestClient, tmp_path: Path, name: str, content: str
+) -> None:
+    file_path = tmp_path / name
+    file_path.write_text(content)
+
+    response = client.get(f"/validations/{_base64url(file_path.as_uri())}")
+
+    assert response.status_code == 200
+    assert [case["id"] for case in response.json()] == ["t1", "t2"]
+
+
+def test_symlink_is_checked_in_the_format_of_its_target(
+    client: TestClient, tmp_path: Path
+) -> None:
+    content = '[{"id": "t1", "target": true}]'
+    target = tmp_path / "data.csv"
+    target.write_text(content)
+    link = tmp_path / "data.json"
+    link.symlink_to(target)
+
+    response = client.post(
+        f"/validations/{_base64url(link.as_uri())}/{_base64url('t2')}",
+        json={"target": True},
+    )
+
+    assert response.status_code == HTTP_400_BAD_REQUEST
+    assert target.read_text() == content
+
+
+def test_malformed_record_error_names_the_file(tmp_path: Path) -> None:
+    file_path = tmp_path / "set.json"
+    file_path.write_text("[3]")
+
+    with pytest.raises(ValueError, match="set.json"):
+        ValidationFileWriter(file_path).read_cases()
+
+
 def test_empty_labels_are_rejected(client: TestClient, tmp_path: Path) -> None:
     """Such a case would be saved without labels, leaving an unrecognized file."""
     file_path = tmp_path / "set.json"

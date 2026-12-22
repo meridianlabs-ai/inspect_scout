@@ -279,6 +279,7 @@ class OpenAIProvider:
         if error is not None:
             event.error = repr(error)
             if api == "responses" and getattr(response, "status", None) in (
+                None,
                 "in_progress",
                 "queued",
                 "failed",
@@ -641,43 +642,74 @@ class OpenAIResponsesStreamCapture(ObjectProxyBase):
         self._self_request_kwargs = request_kwargs
         self._self_emit = emit
         self._self_response_snapshot: Any = None
+        self._self_error: Exception | None = None
+        self._self_event_error: Exception | None = None
+        self._self_emitted = False
+
+    def _self_record_event(self, event: Any) -> None:
+        # Track the latest Response snapshot from any lifecycle event
+        # (created/queued/in_progress/completed/incomplete/failed) so a
+        # mid-stream error still has something to emit.
+        if hasattr(event, "response"):
+            self._self_response_snapshot = event.response
+        stream_error = _responses_event_error(event)
+        if stream_error is not None:
+            self._self_event_error = stream_error
+
+    def _self_emit_once(self) -> None:
+        if self._self_emitted:
+            return
+        effective_error = (
+            self._self_error if self._self_error is not None else self._self_event_error
+        )
+        # Emit when we have a snapshot, OR when an error fired before any
+        # event arrived (so build_event can synthesize a content-filter
+        # event from request + error). A clean iteration with no events
+        # and no error stays silent.
+        if self._self_response_snapshot is not None or effective_error is not None:
+            self._self_emitted = True
+            data: dict[str, Any] = {
+                "request": self._self_request_kwargs,
+                "response": self._self_response_snapshot,
+                "api": "responses",
+            }
+            if effective_error is not None:
+                data["error"] = effective_error
+            self._self_emit(data)
 
     def __enter__(self) -> "OpenAIResponsesStreamCapture":
         self.__wrapped__.__enter__()
         return self
 
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        try:
+            return self.__wrapped__.__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self._self_emit_once()
+
+    def __next__(self) -> Any:
+        try:
+            event = next(self.__wrapped__)
+        except StopIteration:
+            self._self_emit_once()
+            raise
+        except Exception as e:
+            self._self_error = e
+            self._self_emit_once()
+            raise
+        self._self_record_event(event)
+        return event
+
     def __iter__(self) -> Iterator[Any]:
-        error: Exception | None = None
-        event_error: Exception | None = None
         try:
             for event in self.__wrapped__:
-                # Track the latest Response snapshot from any lifecycle event
-                # (created/queued/in_progress/completed/incomplete/failed) so a
-                # mid-stream error still has something to emit.
-                if hasattr(event, "response"):
-                    self._self_response_snapshot = event.response
-                stream_error = _responses_event_error(event)
-                if stream_error is not None:
-                    event_error = stream_error
+                self._self_record_event(event)
                 yield event
         except Exception as e:
-            error = e
+            self._self_error = e
             raise
         finally:
-            effective_error = error if error is not None else event_error
-            # Emit when we have a snapshot, OR when an error fired before any
-            # event arrived (so build_event can synthesize a content-filter
-            # event from request + error). A clean iteration with no events
-            # and no error stays silent.
-            if self._self_response_snapshot is not None or effective_error is not None:
-                data: dict[str, Any] = {
-                    "request": self._self_request_kwargs,
-                    "response": self._self_response_snapshot,
-                    "api": "responses",
-                }
-                if effective_error is not None:
-                    data["error"] = effective_error
-                self._self_emit(data)
+            self._self_emit_once()
 
 
 class OpenAIResponsesAsyncStreamCapture(ObjectProxyBase):
@@ -693,40 +725,71 @@ class OpenAIResponsesAsyncStreamCapture(ObjectProxyBase):
         self._self_request_kwargs = request_kwargs
         self._self_emit = emit
         self._self_response_snapshot: Any = None
+        self._self_error: Exception | None = None
+        self._self_event_error: Exception | None = None
+        self._self_emitted = False
+
+    def _self_record_event(self, event: Any) -> None:
+        # Track the latest Response snapshot from any lifecycle event
+        # (created/queued/in_progress/completed/incomplete/failed) so a
+        # mid-stream error still has something to emit.
+        if hasattr(event, "response"):
+            self._self_response_snapshot = event.response
+        stream_error = _responses_event_error(event)
+        if stream_error is not None:
+            self._self_event_error = stream_error
+
+    def _self_emit_once(self) -> None:
+        if self._self_emitted:
+            return
+        effective_error = (
+            self._self_error if self._self_error is not None else self._self_event_error
+        )
+        # Emit when we have a snapshot, OR when an error fired before any
+        # event arrived (so build_event can synthesize a content-filter
+        # event from request + error). A clean iteration with no events
+        # and no error stays silent.
+        if self._self_response_snapshot is not None or effective_error is not None:
+            self._self_emitted = True
+            data: dict[str, Any] = {
+                "request": self._self_request_kwargs,
+                "response": self._self_response_snapshot,
+                "api": "responses",
+            }
+            if effective_error is not None:
+                data["error"] = effective_error
+            self._self_emit(data)
 
     async def __aenter__(self) -> "OpenAIResponsesAsyncStreamCapture":
         await self.__wrapped__.__aenter__()
         return self
 
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        try:
+            return await self.__wrapped__.__aexit__(exc_type, exc_val, exc_tb)
+        finally:
+            self._self_emit_once()
+
+    async def __anext__(self) -> Any:
+        try:
+            event = await self.__wrapped__.__anext__()
+        except StopAsyncIteration:
+            self._self_emit_once()
+            raise
+        except Exception as e:
+            self._self_error = e
+            self._self_emit_once()
+            raise
+        self._self_record_event(event)
+        return event
+
     async def __aiter__(self) -> AsyncIterator[Any]:
-        error: Exception | None = None
-        event_error: Exception | None = None
         try:
             async for event in self.__wrapped__:
-                # Track the latest Response snapshot from any lifecycle event
-                # (created/queued/in_progress/completed/incomplete/failed) so a
-                # mid-stream error still has something to emit.
-                if hasattr(event, "response"):
-                    self._self_response_snapshot = event.response
-                stream_error = _responses_event_error(event)
-                if stream_error is not None:
-                    event_error = stream_error
+                self._self_record_event(event)
                 yield event
         except Exception as e:
-            error = e
+            self._self_error = e
             raise
         finally:
-            effective_error = error if error is not None else event_error
-            # Emit when we have a snapshot, OR when an error fired before any
-            # event arrived (so build_event can synthesize a content-filter
-            # event from request + error). A clean iteration with no events
-            # and no error stays silent.
-            if self._self_response_snapshot is not None or effective_error is not None:
-                data: dict[str, Any] = {
-                    "request": self._self_request_kwargs,
-                    "response": self._self_response_snapshot,
-                    "api": "responses",
-                }
-                if effective_error is not None:
-                    data["error"] = effective_error
-                self._self_emit(data)
+            self._self_emit_once()

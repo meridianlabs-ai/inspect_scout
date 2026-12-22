@@ -27,6 +27,10 @@ _GOOGLE_SCHEMA_KEYS = (
     "response_json_schema",
 )
 
+_GOOGLE_OPENAPI_TYPES = frozenset(
+    {"STRING", "NUMBER", "INTEGER", "BOOLEAN", "ARRAY", "OBJECT", "NULL"}
+)
+
 
 def _dump_google_object(obj: Any) -> Any:
     if isinstance(obj, type):
@@ -38,12 +42,35 @@ def _dump_google_object(obj: Any) -> Any:
     return obj
 
 
+def _normalize_google_param_schema(obj: Any) -> Any:
+    """Dump nested Google Schema objects and lowercase OpenAPI type strings."""
+    dumped = _dump_google_object(obj)
+    if isinstance(dumped, dict):
+        out: dict[str, Any] = {}
+        for key, value in dumped.items():
+            if (
+                key == "type"
+                and isinstance(value, str)
+                and value in _GOOGLE_OPENAPI_TYPES
+            ):
+                out[key] = value.lower()
+            else:
+                out[key] = _normalize_google_param_schema(value)
+        return out
+    if isinstance(dumped, list):
+        return [_normalize_google_param_schema(item) for item in dumped]
+    return dumped
+
+
 def _normalize_google_func_decl(func_decl: dict[str, Any]) -> dict[str, Any]:
-    if "parameters_json_schema" not in func_decl:
-        return func_decl
-    out = {k: v for k, v in func_decl.items() if not (k == "parameters" and v is None)}
-    if "parametersJsonSchema" not in out:
-        out["parametersJsonSchema"] = out.pop("parameters_json_schema")
+    out = dict(func_decl)
+    if "parameters_json_schema" in out:
+        if out.get("parameters") is None:
+            out.pop("parameters", None)
+        if "parametersJsonSchema" not in out:
+            out["parametersJsonSchema"] = out.pop("parameters_json_schema")
+    if out.get("parameters") is not None:
+        out["parameters"] = _normalize_google_param_schema(out["parameters"])
     return out
 
 
@@ -135,6 +162,9 @@ def _normalize_google_tool_config_dict(tool_config: dict[str, Any]) -> dict[str,
             fcc = dict(fcc)
             if "allowedFunctionNames" not in fcc and "allowed_function_names" in fcc:
                 fcc["allowedFunctionNames"] = fcc.pop("allowed_function_names")
+            mode = fcc.get("mode")
+            if isinstance(mode, str):
+                fcc["mode"] = mode.upper()
         out["functionCallingConfig"] = fcc
     return out
 

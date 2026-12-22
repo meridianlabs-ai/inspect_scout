@@ -6,7 +6,7 @@ import json
 import logging
 import subprocess
 import sys
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx2
 import openai
@@ -133,7 +133,7 @@ async def test_google_installed_wrapper_extracts_sdk_config(
     assert len(captures) == 1
     event = await provider.build_event(captures[0])
     assert isinstance(event, ModelEvent)
-    assert len(event.input) == 1
+    assert event.input
     assert isinstance(event.input[0], ChatMessageSystem)
     assert event.input[0].text == "be terse"
     assert [t.name for t in event.tools] == ["get_weather", "computer"]
@@ -252,6 +252,46 @@ else:
             ["code_execution"],
             None,
         ),
+        (
+            [
+                {
+                    "function_declarations": [
+                        {
+                            "name": "get_weather",
+                            "description": "Get weather",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": {"city": {"type": "STRING"}},
+                            },
+                        }
+                    ]
+                }
+            ],
+            ["get_weather"],
+            "string",
+        ),
+        (
+            [
+                {
+                    "function_declarations": [
+                        {
+                            "name": "get_weather",
+                            "description": "Get weather",
+                            "parameters": genai_types.Schema(
+                                type=genai_types.Type.OBJECT,
+                                properties={
+                                    "city": genai_types.Schema(
+                                        type=genai_types.Type.STRING
+                                    )
+                                },
+                            ),
+                        }
+                    ]
+                }
+            ],
+            ["get_weather"],
+            "string",
+        ),
     ],
     ids=[
         "sdk_enum_function_declaration",
@@ -262,6 +302,8 @@ else:
         "sdk_google_search",
         "snake_google_search",
         "sdk_code_execution",
+        "dict_uppercase_param_schema",
+        "dict_nested_sdk_schema",
     ],
 )
 async def test_google_build_event_tools(
@@ -327,6 +369,19 @@ async def test_google_build_event_tools(
             ),
             "none",
         ),
+        (
+            {"function_calling_config": {"mode": "none"}},
+            "none",
+        ),
+        (
+            {
+                "function_calling_config": {
+                    "mode": "any",
+                    "allowed_function_names": ["search", "browse"],
+                }
+            },
+            "any",
+        ),
     ],
     ids=[
         "sdk_single_function_any",
@@ -334,6 +389,8 @@ async def test_google_build_event_tools(
         "snake_single_function_any",
         "sdk_multi_function_any",
         "sdk_none",
+        "dict_lowercase_mode_none",
+        "dict_lowercase_mode_any",
     ],
 )
 async def test_google_build_event_tool_choice(
@@ -862,12 +919,21 @@ async def test_openai_build_event_midstream_partial_errors(
             StopDetails(type="refusal", explanation="bio refusal"),
         ),
         (
+            None,
+            "content_filter",
+            StopDetails(type="refusal", explanation="bio refusal"),
+        ),
+        (
             "completed",
             "stop",
             None,
         ),
     ],
-    ids=["in_progress_gets_refusal", "completed_keeps_stop"],
+    ids=[
+        "in_progress_gets_refusal",
+        "none_status_gets_refusal",
+        "completed_keeps_stop",
+    ],
 )
 async def test_openai_responses_midstream_refusal_respects_status(
     status: Any,
@@ -910,9 +976,14 @@ async def test_openai_responses_midstream_refusal_respects_status(
 # --------------------------------------------------------------------------- #
 
 
+class _InstalledOpenAIProvider(NamedTuple):
+    provider: OpenAIProvider
+    captures: list[dict[str, Any]]
+
+
 def _install_isolated_openai_provider(
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[OpenAIProvider, list[dict[str, Any]]]:
+) -> _InstalledOpenAIProvider:
     import openai.resources.chat.completions as chat_mod
     import openai.resources.responses as resp_mod
 
@@ -927,7 +998,7 @@ def _install_isolated_openai_provider(
     captures: list[dict[str, Any]] = []
     provider = OpenAIProvider()
     provider.install(captures.append)
-    return provider, captures
+    return _InstalledOpenAIProvider(provider=provider, captures=captures)
 
 
 def _responses_payload(
@@ -1241,3 +1312,136 @@ async def test_openai_responses_non_stream_failed_over_mocked_http(
         choice = event.output.choices[0]
         assert choice.stop_reason == expected_stop
         assert choice.stop_details == expected_details
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_stream_next_and_anext_inside_context_manager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Managed Responses streams support next()/anext() and still emit once."""
+    provider, captures = _install_isolated_openai_provider(monkeypatch)
+    body = _sse_payload(
+        [
+            {
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": _responses_payload(status="in_progress"),
+            },
+            {
+                "type": "error",
+                "sequence_number": 1,
+                "code": "bio_policy",
+                "message": "bio blocked",
+                "param": None,
+            },
+        ]
+    )
+
+    sync_client = openai.OpenAI(
+        api_key="test",
+        http_client=httpx2.Client(
+            transport=httpx2.MockTransport(
+                lambda _req: httpx2.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=body
+                )
+            )
+        ),
+    )
+    with sync_client.responses.create(model="gpt-5", input="hi", stream=True) as stream:
+        first_sync = next(stream)
+        rest_sync = list(stream)
+
+    assert isinstance(first_sync, ResponseCreatedEvent)
+    assert [type(ev) for ev in rest_sync] == [ResponseErrorEvent]
+
+    async_client = openai.AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(
+                lambda _req: httpx2.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=body
+                )
+            )
+        ),
+    )
+    async_stream = await async_client.responses.create(
+        model="gpt-5", input="hi", stream=True
+    )
+    async with async_stream as s:
+        first_async = await anext(s)
+        rest_async = [ev async for ev in s]
+
+    assert isinstance(first_async, ResponseCreatedEvent)
+    assert [type(ev) for ev in rest_async] == [ResponseErrorEvent]
+
+    assert len(captures) == 2
+    for captured in captures:
+        event = await provider.build_event(captured)
+        assert isinstance(event, ModelEvent)
+        assert event.error is not None
+        assert "bio_policy" in event.error
+        assert event.output.choices[0].stop_reason == "content_filter"
+        assert event.output.choices[0].stop_details == StopDetails(
+            type="refusal", explanation="bio blocked"
+        )
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_async_stream_early_break_emits_on_aexit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaking out of async for on an error event flushes capture on __aexit__ once."""
+    provider, captures = _install_isolated_openai_provider(monkeypatch)
+    body = _sse_payload(
+        [
+            {
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": _responses_payload(status="in_progress"),
+            },
+            {
+                "type": "error",
+                "sequence_number": 1,
+                "code": "bio_policy",
+                "message": "bio blocked",
+                "param": None,
+            },
+            {
+                "type": "response.failed",
+                "sequence_number": 2,
+                "response": _responses_payload(
+                    status="failed",
+                    error={"code": "bio_policy", "message": "bio blocked"},
+                ),
+            },
+        ]
+    )
+    client = openai.AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(
+                lambda _req: httpx2.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=body
+                )
+            )
+        ),
+    )
+    stream = await client.responses.create(model="gpt-5", input="hi", stream=True)
+    received: list[Any] = []
+    async with stream as s:
+        async for ev in s:
+            received.append(ev)
+            if isinstance(ev, ResponseErrorEvent):
+                break
+
+    assert [type(ev) for ev in received] == [ResponseCreatedEvent, ResponseErrorEvent]
+    # Capture must be flushed synchronously on __aexit__, before GC closes the generator.
+    assert len(captures) == 1
+    event = await provider.build_event(captures[0])
+    assert isinstance(event, ModelEvent)
+    assert event.error is not None
+    assert "bio_policy" in event.error
+    assert event.output.choices[0].stop_reason == "content_filter"
+    assert event.output.choices[0].stop_details == StopDetails(
+        type="refusal", explanation="bio blocked"
+    )

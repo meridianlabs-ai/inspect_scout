@@ -174,6 +174,18 @@ def test_package_scanner_listed_twice() -> None:
             {"tagged_1": "job", "Tagged_2": "a", "Tagged_3": "b"},
             id="names-that-differ-in-case",
         ),
+        pytest.param(
+            "scanners:\n  Tagged_1: {name: tagged, file: scanners.py, params: {tag: a}}\n",
+            _listed(("tagged", "b"), ("tagged", "c")),
+            {"Tagged_1": "a", "tagged_2": "b", "tagged_3": "c"},
+            id="job-number-used-in-project-with-different-case",
+        ),
+        pytest.param(
+            _listed(("Tagged", "a")),
+            _listed(("tagged", "b")),
+            {"Tagged": "a", "tagged_1": "b"},
+            id="distinct-names-sharing-a-filename",
+        ),
     ],
 )
 def test_listed_scanners(project: str, job: str, expected: dict[str, str]) -> None:
@@ -275,8 +287,23 @@ def test_job_entry_for_a_scanner_the_project_lists_too() -> None:
     }
 
 
-def test_scan_again_from_an_earlier_spec() -> None:
-    first = _scan(THREE_LISTED)
+@pytest.mark.parametrize(
+    "project",
+    [
+        THREE_LISTED,
+        _listed(("Tagged", "a")),
+        "scanners:\n"
+        "  tag-a: {name: tagged, file: scanners.py, params: {tag: a}}\n"
+        "  tag_a: {name: tagged, file: scanners.py, params: {tag: b}}\n",
+        "scanners:\n  - {name: inspect_scout/grep_scanner, params: {pattern: error}}\n",
+        "scanners:\n"
+        "  - {name: inspect_scout/grep_scanner, params: {pattern: error}}\n"
+        "  - {name: inspect_scout/grep_scanner, params: {pattern: timeout}}\n",
+    ],
+    ids=["listed", "mixed-case", "same-safe-form", "package", "package-listed-twice"],
+)
+def test_scan_again_from_an_earlier_spec(project: str) -> None:
+    first = _scan(project)
 
     again = scan(
         scanners=ScanJobConfig(scanners=first.spec.scanners),

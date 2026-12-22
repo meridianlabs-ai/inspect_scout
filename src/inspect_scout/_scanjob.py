@@ -151,23 +151,36 @@ class ScanJob:
         self._project_scanners: dict[str, list[Scanner[Any]]] = {}
         self._name_scanners()
 
+    def _job_scanner_name(self, name: str) -> str:
+        # A saved spec uses the project's original spelling, including the
+        # numbered names of scanners listed more than once.
+        if name in self._project_scanners:
+            return name
+        base, _, suffix = name.rpartition("_")
+        if len(self._project_scanners.get(base, [])) > 1 and re.fullmatch(
+            r"[1-9][0-9]*", suffix
+        ):
+            return name
+        return safe_scanner_name(name)
+
     def _name_scanners(self) -> None:
-        # now built the dict, adding a numeric suffix for duplicated names
-        name_counts = Counter(safe_scanner_name(t[0]) for t in self._named_scanners)
-        taken = {*name_counts, *self._project_scanners}
+        names = {name: self._job_scanner_name(name) for name, _ in self._named_scanners}
+        name_counts = Counter(names[name].lower() for name, _ in self._named_scanners)
+        project_names = {name.lower() for name in self._project_scanners}
+        taken = set(name_counts) | project_names
         job_scanners: dict[str, Scanner[Any]] = {}
         job_names: dict[str, str] = {}
         for given_name, scanner in self._named_scanners:
-            name = safe_scanner_name(given_name)
-
-            if name_counts[name] > 1:
-                name = _numbered_name(name, taken)
+            name = names[given_name]
+            if name_counts[name.lower()] > 1 or (
+                name.lower() in project_names and name not in self._project_scanners
+            ):
+                name = _numbered_name(safe_scanner_name(given_name), taken)
                 taken.add(name)
 
             job_scanners[name] = scanner
             job_names[name] = given_name
 
-        taken = {name.lower() for name in taken}
         own_names = {
             name: scanner
             for name, scanner in job_scanners.items()

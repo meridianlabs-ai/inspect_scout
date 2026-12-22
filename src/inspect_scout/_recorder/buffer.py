@@ -6,7 +6,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from logging import getLogger
-from typing import Any, BinaryIO, Final, Sequence, Set, TypeVar, cast
+from typing import Any, BinaryIO, Final, Iterable, Mapping, Sequence, Set, TypeVar, cast
 
 import anyio
 import jsonlines
@@ -22,7 +22,7 @@ from pydantic import JsonValue
 from pydantic_core import to_json
 from upath import UPath
 
-from inspect_scout._recorder.summary import Summary
+from inspect_scout._recorder.summary import AttemptCounts, Summary, positive_results
 from inspect_scout._util.constants import TRANSCRIPT_METADATA_MAX_CHARS
 from inspect_scout._util.path import normalize_for_hashing
 
@@ -267,18 +267,21 @@ class RecorderBuffer:
         # update and persist summary. the shared in-memory `Summary` is
         # the source of truth; the lock serializes mutation + write so
         # concurrent buffer instances against this buffer dir don't lose
-        # updates and never observe a partial state on disk.
-        async with self._state.lock:
-            assert self._state.summary is not None  # set in __init__
-            self._state.summary._report(transcript, scanner, results, metrics)
-            _persist_scan_summary(self._buffer_dir, self._state.summary)
-            # these results replace the transcript's earlier ones, so they
-            # also replace its earlier errors (e.g. on a successful retry)
-            self._replace_errors(
-                transcript.transcript_id,
-                scanner,
-                [result.error for result in results if result.error is not None],
-            )
+        # updates and never observe a partial state on disk. the results are
+        # already on disk, so a cancellation must not leave them uncounted: a
+        # resume takes an errored transcript's results back out of the summary.
+        with anyio.CancelScope(shield=True):
+            async with self._state.lock:
+                assert self._state.summary is not None  # set in __init__
+                self._state.summary._report(transcript, scanner, results, metrics)
+                _persist_scan_summary(self._buffer_dir, self._state.summary)
+                # these results replace the transcript's earlier ones, so they
+                # also replace its earlier errors (e.g. on a successful retry)
+                self._replace_errors(
+                    transcript.transcript_id,
+                    scanner,
+                    [result.error for result in results if result.error is not None],
+                )
 
     async def record_metrics(
         self,
@@ -309,6 +312,12 @@ class RecorderBuffer:
         table = pq.read_table(path.as_posix(), columns=["scan_error"])
         return bool(pc.any(pc.is_valid(table.column("scan_error"))).as_py())
 
+    def attempt_counts(self, transcript_id: str, scanner: str) -> AttemptCounts:
+        """What the transcript's buffered results added to the summary."""
+        path = self._transcript_file(transcript_id, scanner)
+        table = pq.read_table(path.as_posix(), columns=list(ATTEMPT_COLUMNS))
+        return count_attempt(table.to_pylist())
+
     def discard(self, transcript_id: str, scanner: str) -> None:
         """Remove the transcript's buffered results (its errors are kept)."""
         self._transcript_file(transcript_id, scanner).unlink(missing_ok=True)
@@ -331,6 +340,12 @@ class RecorderBuffer:
         self._state.error_counts = Counter((e.transcript_id, e.scanner) for e in errors)
         self._state.current_errors = len(errors)
         self._state.stale_lines = 0
+
+    def expect_retries(
+        self, earlier_attempts: Mapping[tuple[str, str], AttemptCounts]
+    ) -> None:
+        """Have recording these transcripts replace their attempts in the summary."""
+        self.scan_summary()._expect_retries(earlier_attempts)
 
     def _replace_errors(
         self, transcript_id: str, scanner: str, errors: Sequence[Error]
@@ -417,6 +432,27 @@ def decode_recorded_value(value: Any, value_type: str | None) -> JsonValue:
             return float(value)
         return cast(JsonValue, json.loads(value))
     return cast(JsonValue, value)
+
+
+ATTEMPT_COLUMNS = ("scan_error", "value", "value_type")
+"""The result columns `count_attempt` reads."""
+
+
+def count_attempt(rows: Iterable[Mapping[str, Any]]) -> AttemptCounts:
+    """What `Summary._report` counted when a transcript's result rows were recorded.
+
+    A row doesn't tell an error alone from an error that came with a `None`
+    result, so the latter isn't counted as unscored here.
+    """
+    results = unscored = errors = 0
+    for row in rows:
+        value = decode_recorded_value(row["value"], row["value_type"])
+        results += positive_results(value, row["value_type"])
+        if row.get("scan_error") is not None:
+            errors += 1
+        elif value is None:
+            unscored += 1
+    return AttemptCounts(results, unscored, errors)
 
 
 def resolve_metadata_var(

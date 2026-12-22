@@ -1,6 +1,5 @@
 """Tests for scan_results_batches and streaming parquet reads."""
 
-import json
 import shutil
 import tempfile
 from collections.abc import Iterator
@@ -8,7 +7,6 @@ from pathlib import Path
 from typing import IO, Any, Literal
 
 import pandas as pd
-import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import pytest
@@ -23,7 +21,6 @@ from inspect_scout import (
     scan_results_df,
     scanner,
 )
-from inspect_scout._recorder.file import _results_batches_prepass
 from inspect_scout._transcript.factory import transcripts_from
 from inspect_scout._transcript.types import Transcript
 from inspect_scout.aio import scan_results_batches_async
@@ -387,30 +384,3 @@ def test_arrow_reader_streams_remote_filesystem(
     total_rows = len(first) + sum(len(b) for b in reader)
     assert total_rows == len(table)
     assert counter["bytes_read"] > bytes_after_first
-
-
-@pytest.mark.parametrize(
-    "values,value_reads",
-    [([None, 1], 3), ([None, "x"], 3), ([1, "x"], 1), ([1, 2], 3)],
-    ids=repr,
-)
-def test_prepass_stops_reading_values_once_decided(
-    values: list[Any], value_reads: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The pre-pass reads no more value row groups once its decisions are final."""
-    results = json.dumps([{"label": "a", "value": v} for v in values])
-    path = tmp_path / "results.parquet"
-    table = pa.table({"value_type": ["resultset"] * 3, "value": [results] * 3})
-    pq.write_table(table, path, row_group_size=1)
-    parquet = pq.ParquetFile(path)
-    reads: list[list[str]] = []
-    read_row_group = parquet.read_row_group
-
-    def counting_read(row_group: int, columns: list[str]) -> pa.Table:
-        reads.append(columns)
-        return read_row_group(row_group, columns=columns)
-
-    monkeypatch.setattr(parquet, "read_row_group", counting_read)
-    _results_batches_prepass(parquet, ["value_type", "value"])
-
-    assert reads.count(["value"]) == value_reads

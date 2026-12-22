@@ -921,7 +921,6 @@ class TestAggregateResults:
         )
 
         assert out.type == "resultset"
-        assert out.metadata == stop
         assert isinstance(out.value, list)
         entries = [
             Result.model_validate({"value": None, **e})
@@ -937,6 +936,7 @@ class TestAggregateResults:
         assert [e.value for e in entries[:3]] == [True, None, True]
         assert entries[0].explanation == "x"
         assert entries[0].references == [cite]
+        assert out.metadata == stop
 
     @pytest.mark.anyio
     async def test_resultset_answer_joins_segment_parsed(self) -> None:

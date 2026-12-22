@@ -12,11 +12,7 @@ from upath import UPath
 
 from ._query import Column, Query
 from ._recorder.factory import scan_recorder_type_for_location
-from ._recorder.file import (
-    LazyScannerMapping,
-    _cast_value_column,
-    _result_value_type,
-)
+from ._recorder.file import LazyScannerMapping, _cast_value_column
 from ._recorder.recorder import (
     ScanResultsArrow,
     ScanResultsDB,
@@ -350,9 +346,7 @@ def scan_results_batches(
         df = _expand_events_in_df(df)
         if rows == "results":
             df = _expand_resultset_rows(
-                df,
-                value_types_uniform=results.resultset_value_types_uniform,
-                null_value_dtype=results.resultset_null_value_dtype,
+                df, value_types_uniform=results.resultset_value_types_uniform
             )
         yield df
 
@@ -682,10 +676,7 @@ def _resolve_attachment_refs(value: Any, attachments: dict[str, str]) -> Any:
 
 
 def _expand_resultset_rows(
-    df: pd.DataFrame,
-    *,
-    value_types_uniform: bool | None = None,
-    null_value_dtype: str | pd.ArrowDtype = "str",
+    df: pd.DataFrame, *, value_types_uniform: bool | None = None
 ) -> pd.DataFrame:
     """
     Expand rows where value_type == "resultset" into multiple rows.
@@ -704,8 +695,6 @@ def _expand_resultset_rows(
             (a batch is a subset of the file, so deciding per batch could
             cast where the whole-file path would not). None (the default)
             decides from this DataFrame.
-        null_value_dtype: Value dtype when every result is null (streaming
-            supplies the file's dtype so the batch concatenates with others).
 
     Returns:
         DataFrame with resultset rows expanded
@@ -758,8 +747,7 @@ def _expand_resultset_rows(
     # Normalize the Result objects into columns
     # Each Result has: uuid, label, value, type, answer, explanation, metadata
     # Use max_level=1 to prevent deep flattening of nested structures within value
-    results = expanded["value"].tolist()
-    result_fields = pd.json_normalize(results, max_level=1)
+    result_fields = pd.json_normalize(expanded["value"].tolist(), max_level=1)
 
     # Handle case where value field is an object/dict that got flattened.
     # Even with max_level=1, pd.json_normalize flattens first-level dicts,
@@ -770,11 +758,7 @@ def _expand_resultset_rows(
     # leaves the dict rows' "value" as NaN (their contents stranded in the
     # flattened columns), which would otherwise be inferred as "number".
     value_cols = [col for col in result_fields.columns if col.startswith("value.")]
-    # an empty dict value makes no column at all, so also check the entries
-    if value_cols or any(
-        isinstance(result, dict) and isinstance(result.get("value"), dict)
-        for result in expanded["value"]
-    ):
+    if value_cols:
         result_fields["value"] = [
             result.get("value") if isinstance(result, dict) else None
             for result in expanded["value"]
@@ -803,12 +787,30 @@ def _expand_resultset_rows(
     if "type" in expanded.columns:
         expanded = expanded.rename(columns={"type": "value_type"})
 
-    # types come from the parsed Result dicts: normalize fills omitted (null)
-    # values with NaN, which would otherwise be read as numbers
-    expanded["value_type"] = [
-        _result_value_type(result) if isinstance(result, dict) else "null"
-        for result in results
-    ]
+    # Ensure value_type column exists and infer types for missing values
+    if "value_type" not in expanded.columns:
+        expanded["value_type"] = None
+
+    # Infer value_type from value when not specified
+    def infer_value_type(row: pd.Series) -> str:
+        vtype = row.get("value_type")
+        if pd.notna(vtype):
+            return str(vtype)
+        value = row.get("value")
+        if isinstance(value, bool):
+            return "boolean"
+        elif isinstance(value, (int, float)):
+            return "number"
+        elif isinstance(value, str):
+            return "string"
+        elif isinstance(value, list):
+            return "array"
+        elif isinstance(value, dict):
+            return "object"
+        else:
+            return "null"
+
+    expanded["value_type"] = expanded.apply(infer_value_type, axis=1)
 
     # Handle metadata: convert to JSON string and handle None values
     if "metadata" not in expanded.columns:
@@ -860,23 +862,9 @@ def _expand_resultset_rows(
 
     # Apply type casting to the value column based on value_type (skipped
     # when a file-level decision says types are mixed overall; when uniform,
-    # this frame is a uniform subset so the cast is identical). Null findings
-    # never decide the type. Lists, dicts and integers the cast would change
-    # keep their stored value.
-    if value_types_uniform is not False and "value" in expanded.columns:
-        value, value_type = expanded["value"], expanded["value_type"]
-        typed = expanded.assign(value_type=value_type.mask(value_type == "null"))
-        cast = _cast_value_column(typed)["value"]
-        keep = pd.Series(
-            [
-                isinstance(v, (list, dict)) or (type(v) is int and c != v)
-                for v, c in zip(value, cast, strict=True)
-            ],
-            index=value.index,
-        )
-        expanded["value"] = (
-            cast.astype(object).mask(keep, value) if keep.any() else cast
-        )
+    # this frame is a uniform subset so the cast is identical)
+    if value_types_uniform is not False:
+        expanded = _cast_value_column(expanded)
 
     # NULL out scan execution fields to avoid incorrect aggregation
     # (these represent the scan execution, not individual results)
@@ -894,15 +882,7 @@ def _expand_resultset_rows(
         synthetic_rows = synthetic_rows.drop(columns=[_RESULTSET_INDEX])
 
     # Combine with other rows (including synthetic rows)
-    combined = _concat_aligned([other_rows, expanded, synthetic_rows])
-
-    # normalize makes no value column when every value is null (stored by
-    # omitting the key)
-    if "value" not in combined.columns:
-        combined["value"] = pd.Series(
-            None, index=combined.index, dtype=null_value_dtype
-        )
-    return combined
+    return _concat_aligned([other_rows, expanded, synthetic_rows])
 
 
 def _concat_aligned(frames: list[pd.DataFrame]) -> pd.DataFrame:

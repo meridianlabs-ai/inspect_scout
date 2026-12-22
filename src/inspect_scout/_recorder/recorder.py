@@ -138,10 +138,6 @@ class ScanResultsBatches:
     deciding per batch could cast where the whole-file path would not).
     """
 
-    resultset_null_value_dtype: str | pd.ArrowDtype
-    """Value dtype for a batch of only null results, matching the dtype the
-    file's non-null values have in other batches."""
-
 
 @dataclass
 class ScanResultsDF(Status):

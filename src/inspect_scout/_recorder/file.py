@@ -685,7 +685,6 @@ class FileRecorder(ScanRecorder):
         return ScanResultsBatches(
             batches=batches(),
             resultset_value_types_uniform=prepass.resultset_value_types_uniform,
-            resultset_null_value_dtype=prepass.resultset_null_value_dtype,
         )
 
     @override
@@ -1508,10 +1507,7 @@ class _ResultsBatchesPrepass(NamedTuple):
     """Whether the top-level value_type column has one distinct non-null value."""
 
     resultset_value_types_uniform: bool
-    """Whether the non-null expanded result types are uniform."""
-
-    resultset_null_value_dtype: str | pd.ArrowDtype
-    """Value dtype for a batch of only null expanded results."""
+    """Whether the expanded resultset result value types are uniform."""
 
 
 def _results_batches_prepass(
@@ -1534,16 +1530,12 @@ def _results_batches_prepass(
     """
     if "value_type" not in columns:
         return _ResultsBatchesPrepass(
-            value_type_uniform=False,
-            resultset_value_types_uniform=False,
-            resultset_null_value_dtype="str",
+            value_type_uniform=False, resultset_value_types_uniform=False
         )
     has_value = "value" in columns
 
     top_level_types: set[str] = set()
     expanded_types: set[str] = set()
-    # native types of non-null values: the dtype follows these, not the tags
-    expanded_value_types: set[str] = set()
 
     for row_group in range(parquet.metadata.num_row_groups):
         value_type_column = parquet.read_row_group(
@@ -1555,17 +1547,13 @@ def _results_batches_prepass(
             if v is not None
         )
 
-        # null findings never decide a type, so every decision is final once
-        # two other types are seen: stop reading row groups we can no longer
-        # learn from
-        decided = len(expanded_types - {"null"}) > 1 and (
-            len(expanded_value_types - {"null"}) > 1
-        )
-        if len(top_level_types) > 1 and (not has_value or decided):
+        # both decisions are "mixed" for good once two distinct types are
+        # seen, so stop reading row groups we can no longer learn from
+        if len(top_level_types) > 1 and (not has_value or len(expanded_types) > 1):
             break
 
-        # expanded types are only needed until every decision is final
-        if not has_value or decided:
+        # expanded types are only needed until two distinct values are seen
+        if not has_value or len(expanded_types) > 1:
             continue
         resultset_mask = pc.equal(value_type_column, pa.scalar("resultset"))
         if not pc.any(resultset_mask).as_py():
@@ -1580,25 +1568,10 @@ def _results_batches_prepass(
             for result in _parse_resultset_value(raw):
                 if isinstance(result, dict):
                     expanded_types.add(_result_value_type(result))
-                    expanded_value_types.add(_value_type(result.get("value")))
 
-    # other batches hold numbers (cast from uniform number findings), Arrow
-    # strings (scalar rows, which stay uncast beside resultsets), or str
-    expanded_types.discard("null")
-    expanded_value_types.discard("null")
-    uniform = len(expanded_types) == 1
-    if expanded_value_types and (
-        expanded_value_types == {"number"} or (uniform and expanded_types == {"number"})
-    ):
-        null_value_dtype: str | pd.ArrowDtype = "Int64"
-    elif not expanded_value_types and top_level_types - {"resultset", "null"}:
-        null_value_dtype = pd.ArrowDtype(parquet.schema_arrow.field("value").type)
-    else:
-        null_value_dtype = "str"
     return _ResultsBatchesPrepass(
         value_type_uniform=len(top_level_types) == 1,
-        resultset_value_types_uniform=uniform,
-        resultset_null_value_dtype=null_value_dtype,
+        resultset_value_types_uniform=len(expanded_types) == 1,
     )
 
 
@@ -1617,17 +1590,17 @@ def _parse_resultset_value(raw: Any) -> list[Any]:
 
 
 def _result_value_type(result: dict[str, Any]) -> str:
-    """Value type of a raw Result dict (its declared type, else inferred).
+    """Value type of a raw Result dict, mirroring expansion's inference.
 
-    Used by `_expand_resultset_rows()` and by the file-level pre-pass, so
-    both read types from the parsed Result dicts the same way.
+    Mirrors `infer_value_type()` inside `_expand_resultset_rows()`, which
+    takes the value straight from the parsed Result dict just as this does,
+    so dict-valued results infer "object" on both paths.
+    Used by the file-level pre-pass to decide expanded value-type uniformity.
     """
     vtype = result.get("type")
-    return str(vtype) if vtype is not None else _value_type(result.get("value"))
-
-
-def _value_type(value: Any) -> str:
-    """Value type inferred from a parsed Result value."""
+    if vtype is not None:
+        return str(vtype)
+    value = result.get("value")
     if isinstance(value, bool):
         return "boolean"
     elif isinstance(value, (int, float)):

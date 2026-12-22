@@ -11,7 +11,9 @@ import pytest
 from fastapi.testclient import TestClient
 from inspect_scout import ValidationCase, validation_set
 from inspect_scout._validation.writer import ValidationFileWriter
+from inspect_scout._view import _api_v2_validations
 from inspect_scout._view._api_v2 import v2_api_app
+from pydantic import JsonValue
 from starlette.status import (
     HTTP_400_BAD_REQUEST,
     HTTP_404_NOT_FOUND,
@@ -1339,3 +1341,103 @@ def test_csv_case_with_numeric_task_id_can_be_updated(
     updated = client.post(route, json={"target": False, "task_id": case["task_id"]})
     assert updated.status_code == 200
     assert client.get(route).json() == {"id": "abc", "target": False, "task_id": "1"}
+
+
+@pytest.fixture
+def no_trash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Delete files outright instead of filling the user's trash."""
+    monkeypatch.setattr(_api_v2_validations, "send2trash", lambda p: Path(p).unlink())
+
+
+# Each file parses, but its content is not a validation set.
+NON_VALIDATION_FILES = {
+    "data.csv": "name,value\nfoo,3\n",
+    "header_only.csv": "name,value\n",
+    "zero_bytes.csv": "",
+    "records.json": '[{"name": "foo"}]',
+    "scalars.json": "[1, 2]",
+    "settings.json": '{"name": "foo"}',
+    "records.yaml": "- name: foo\n",
+    "settings.yml": "name: foo\n",
+    "records.jsonl": '{"name": "foo"}\n',
+    "broken.json": "[",
+    "notes.txt": "id,target\nt1,true\n",
+}
+
+
+@pytest.mark.usefixtures("no_trash")
+@pytest.mark.parametrize(
+    ("method", "suffix", "body"),
+    [
+        ("GET", "", None),
+        ("GET", f"/{_base64url('t1')}", None),
+        ("POST", f"/{_base64url('t1')}", {"target": True}),
+        ("DELETE", f"/{_base64url('t1')}", None),
+        ("DELETE", "", None),
+        ("PUT", "/rename", {"name": "renamed"}),
+    ],
+    ids=["read", "read-case", "upsert-case", "delete-case", "delete", "rename"],
+)
+@pytest.mark.parametrize("name", NON_VALIDATION_FILES)
+def test_routes_refuse_files_that_are_not_validation_sets(
+    client: TestClient,
+    tmp_path: Path,
+    name: str,
+    method: str,
+    suffix: str,
+    body: dict[str, JsonValue] | None,
+) -> None:
+    file_path = tmp_path / name
+    file_path.write_text(NON_VALIDATION_FILES[name])
+
+    response = client.request(
+        method, f"/validations/{_base64url(file_path.as_uri())}{suffix}", json=body
+    )
+
+    assert response.status_code == HTTP_400_BAD_REQUEST
+    assert response.json()["detail"] == "File is not a validation set"
+    assert [p.name for p in tmp_path.iterdir()] == [name]
+    assert file_path.read_text() == NON_VALIDATION_FILES[name]
+
+
+@pytest.mark.usefixtures("no_trash")
+@pytest.mark.parametrize("extension", [".csv", ".yaml", ".yml", ".json", ".jsonl"])
+@pytest.mark.parametrize("stem", ["set", "my set", "50%", "a%20b"])
+def test_empty_validation_set_lifecycle(
+    client: TestClient, tmp_path: Path, stem: str, extension: str
+) -> None:
+    """An empty set, whether new or emptied, can be edited, renamed and deleted."""
+    path = (tmp_path / f"{stem}{extension}").as_uri()
+    response = client.post("/validations", json={"path": path, "cases": []})
+    assert response.status_code == 200
+    url = f"/validations/{_base64url(response.json())}"
+    case_url = f"{url}/{_base64url('t1')}"
+
+    for _ in range(2):
+        assert client.get(url).json() == []
+        assert client.get(case_url).status_code == HTTP_404_NOT_FOUND
+        assert client.post(case_url, json={"target": True}).status_code == 200
+        assert client.get(url).json() == [{"id": "t1", "target": True}]
+        assert client.delete(case_url).status_code == 204
+
+    response = client.put(f"{url}/rename", json={"name": f"{stem} 2"})
+    assert response.status_code == 200
+    assert [p.name for p in tmp_path.iterdir()] == [f"{stem} 2{extension}"]
+
+    response = client.delete(f"/validations/{_base64url(response.json())}")
+    assert response.status_code == 204
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_emptied_nested_split_set_accepts_cases(
+    client: TestClient, tmp_path: Path
+) -> None:
+    file_path = tmp_path / "nested.yaml"
+    file_path.write_text("- split: dev\n  cases: []\n")
+
+    response = client.post(
+        f"/validations/{_base64url(file_path.as_uri())}/{_base64url('t1')}",
+        json={"target": True},
+    )
+
+    assert response.status_code == 200

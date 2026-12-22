@@ -1,5 +1,6 @@
 import inspect
 import re
+from collections.abc import Set
 from functools import wraps
 from pathlib import Path
 from typing import (
@@ -28,8 +29,10 @@ from inspect_ai._util.registry import (
     registry_add,
     registry_info,
     registry_kwargs,
+    registry_log_name,
     registry_lookup,
     registry_name,
+    registry_params,
     registry_tag,
     registry_unqualified_name,
 )
@@ -145,27 +148,52 @@ class ScanJob:
             ]
 
         self._named_scanners = named_scanners
-        self._project_scanners: dict[str, Scanner[Any]] = {}
+        self._project_scanners: dict[str, list[Scanner[Any]]] = {}
         self._name_scanners()
 
     def _name_scanners(self) -> None:
         # now built the dict, adding a numeric suffix for duplicated names
-        self._scanners: dict[str, Scanner[Any]] = dict(self._project_scanners)
-        self._given_names = {name: name for name in self._project_scanners}
         name_counts = Counter(safe_scanner_name(t[0]) for t in self._named_scanners)
         taken = {*name_counts, *self._project_scanners}
-        current_counts: dict[str, int] = {k: 0 for k in name_counts.keys()}
+        job_scanners: dict[str, Scanner[Any]] = {}
+        job_names: dict[str, str] = {}
         for given_name, scanner in self._named_scanners:
             name = safe_scanner_name(given_name)
 
             if name_counts[name] > 1:
-                current_counts[name] = current_counts[name] + 1
-                while f"{name}_{current_counts[name]}" in taken:
-                    current_counts[name] = current_counts[name] + 1
-                name = f"{name}_{current_counts[name]}"
+                name = _numbered_name(name, taken)
+                taken.add(name)
 
-            self._scanners[name] = scanner
-            self._given_names[name] = given_name
+            job_scanners[name] = scanner
+            job_names[name] = given_name
+
+        taken = {name.lower() for name in taken}
+        own_names = {
+            name: scanner
+            for name, scanner in job_scanners.items()
+            if job_names[name] == name
+        }
+        project_scanners: dict[str, Scanner[Any]] = {}
+        numbered_names: dict[str, str] = {}
+        for given_name, scanners in self._project_scanners.items():
+            if len(scanners) == 1 or given_name in job_scanners:
+                project_scanners[given_name] = scanners[0]
+                continue
+
+            for scanner in scanners:
+                same_scanner = _names_of_same_scanner(scanner, own_names)
+                reusable = same_scanner - numbered_names.keys()
+                name = _numbered_name(given_name, taken, reusable)
+                taken.add(name.lower())
+                project_scanners[name] = scanner
+                numbered_names[name] = given_name
+
+        self._scanners = {**project_scanners, **job_scanners}
+        self._given_names = {
+            **{name: name for name in project_scanners},
+            **job_names,
+            **numbered_names,
+        }
 
     @staticmethod
     def from_config(config: ScanJobConfig) -> "ScanJob":
@@ -546,6 +574,27 @@ def safe_scanner_name(scanner: str, max_length: int = 55) -> str:
     return safe
 
 
+def _numbered_name(name: str, taken: set[str], reusable: Set[str] = frozenset()) -> str:
+    number = 1
+    numbered = f"{name}_{number}"
+    while numbered.lower() in taken and numbered not in reusable:
+        number += 1
+        numbered = f"{name}_{number}"
+
+    return numbered
+
+
+def _names_of_same_scanner(
+    scanner: Scanner[Any], candidates: Mapping[str, Scanner[Any]]
+) -> set[str]:
+    return {
+        name
+        for name, candidate in candidates.items()
+        if registry_log_name(candidate) == registry_log_name(scanner)
+        and registry_params(candidate) == registry_params(scanner)
+    }
+
+
 def entries_by_scanner(
     entries: Mapping[str, _Entry], given_names: Mapping[str, str]
 ) -> dict[str, _Entry]:
@@ -727,14 +776,15 @@ def _merge_scanners(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     )
 
     # Resolve project ScannerSpecs to Scanner objects
-    proj_scanners_dict: dict[str, Any] = {}
+    proj_scanners_dict: dict[str, list[Scanner[Any]]] = {}
     if isinstance(proj.scanners, list):
         # Convert list to dict using scanner names from specs
         scanner_list = scanners_from_spec_list(proj.scanners)
         for spec, scanner in zip(proj.scanners, scanner_list, strict=True):
-            proj_scanners_dict[spec.name] = scanner
+            proj_scanners_dict.setdefault(spec.name, []).append(scanner)
     else:
-        proj_scanners_dict = scanners_from_spec_dict(proj.scanners)
+        for name, scanner in scanners_from_spec_dict(proj.scanners).items():
+            proj_scanners_dict[name] = [scanner]
 
     # Merge: project scanners first, then scanjob scanners (scanjob wins on conflicts)
     scanjob._project_scanners = {**proj_scanners_dict, **scanjob._project_scanners}

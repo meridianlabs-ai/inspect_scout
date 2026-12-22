@@ -475,8 +475,8 @@ async def test_retry_replaces_the_failed_attempt_in_the_summary(
     status = await FileRecorder.sync(location, complete=True)
     assert _counts(status.summary) == dict(scans=3, results=3, unscored=1, errors=0)
     # the tokens the failed attempts used are still counted
-    reports = 2 * (len(partial) + 1) + len(ok) + 3
-    assert status.summary[SCANNER].tokens == 10 * reports
+    reported = 2 * (len(partial) + 1) + len(ok) + 3
+    assert status.summary[SCANNER].tokens == 10 * reported
 
 
 @pytest.mark.asyncio

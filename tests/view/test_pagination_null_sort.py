@@ -16,11 +16,14 @@ import pyarrow.parquet as pq
 import pytest
 import pytest_asyncio
 from fastapi.testclient import TestClient
+from inspect_ai.log import EvalSample, read_eval_log_async, write_eval_log_async
 from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_ai.model._model_config import ModelConfig
+from inspect_ai.scorer import Score
 from inspect_scout import transcripts_db
 from inspect_scout._recorder.summary import Summary
 from inspect_scout._scanspec import ScannerSpec, ScanSpec
+from inspect_scout._transcript.database.factory import transcripts_view
 from inspect_scout._transcript.types import Transcript
 from inspect_scout._view._api_v2 import v2_api_app
 
@@ -61,6 +64,7 @@ def _walk(
         assert resp.status_code == 200, resp.text
         data = resp.json()
         page_ids = [item[id_col] for item in data["items"]]
+        assert len(page_ids) <= limit
         ids = ids + page_ids if direction == "forward" else page_ids + ids
         cursor = data["next_cursor"]
         if cursor is None:
@@ -164,34 +168,59 @@ async def test_transcripts_paging_keeps_null_sort_values(
     assert _walk(client, url, "transcript_id", body, direction, limit) == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ["parquet", "eval_log"])
+@pytest.mark.parametrize("sort,expected", [("ASC", "dcab"), ("DESC", "abcd")])
 @pytest.mark.parametrize("direction", ["forward", "backward"])
-def test_transcripts_paging_by_structured_score(
-    tmp_path: Path, direction: PageDir
+async def test_transcripts_paging_by_structured_score(
+    tmp_path: Path, engine: str, sort: SortDir, expected: str, direction: PageDir
 ) -> None:
-    # Equivalent JSON can sort differently in an externally written Parquet file.
-    scores = ['{"k":"é"}', '{"k":"é"}', '{"k": "\\u00e9"}', "[1,2]"]
-    pq.write_table(
-        pa.table({"transcript_id": ["a", "b", "c", "d"], "score": scores}),
-        tmp_path / "data.parquet",
-    )
+    scores = {"a": '{"k":"é"}', "b": '{"k":"é"}', "c": '{"k": "\\u00e9"}', "d": "[1,2]"}
+    if engine == "parquet":
+        data = {"transcript_id": list(scores), "score": list(scores.values())}
+        pq.write_table(pa.table(data), tmp_path / "data.parquet")
+    else:
+        template = (
+            Path(__file__).parents[1]
+            / "recorder/logs/2025-11-07T10-59-47-05-00_websearch-addition-problem_LqPDntDnkk4h2fSqQ8i6CE.eval"
+        )
+        log = await read_eval_log_async(str(template), header_only=True)
+        log.samples = [
+            EvalSample(
+                id=tid,
+                uuid=tid,
+                epoch=1,
+                input="Q",
+                target="A",
+                scores={"test": Score(value=score, metadata={"success": True})},
+            )
+            for tid, score in scores.items()
+        ]
+        await write_eval_log_async(log, str(tmp_path / template.name))
+
+    async with transcripts_view(str(tmp_path)) as view:
+        infos = [info async for info in view.select()]
+    assert len(infos) == len(scores)
+    for info in infos:
+        assert type(info).model_validate_json(info.model_dump_json()) == info
+
     client = TestClient(v2_api_app())
     url = f"/transcripts/{_b64(str(tmp_path))}"
-    body = {"order_by": [{"column": "score", "direction": "ASC"}]}
+    body = {"order_by": [{"column": "score", "direction": sort}]}
+    assert _walk(client, url, "transcript_id", body, direction, 1) == list(expected)
 
-    assert _walk(client, url, "transcript_id", body, direction, 1) == [
-        "d",
-        "c",
-        "a",
-        "b",
-    ]
-    page = client.post(
-        url,
-        json=body
-        | {"pagination": {"limit": 4, "cursor": None, "direction": direction}},
-    ).json()
-    assert [item["score"] for item in page["items"]] == [
-        json.loads(s) for s in sorted(scores)
-    ]
+    for limit in (2, 4):
+        ids = expected[:limit] if direction == "forward" else expected[-limit:]
+        edge = ids[-1] if direction == "forward" else ids[0]
+        page = client.post(
+            url,
+            json=body
+            | {"pagination": {"limit": limit, "cursor": None, "direction": direction}},
+        ).json()
+        assert page["next_cursor"] == {"score": scores[edge], "transcript_id": edge}
+        assert [item["score"] for item in page["items"]] == [
+            json.loads(scores[tid]) for tid in ids
+        ]
 
 
 @pytest.mark.parametrize("limit", [1, 3])

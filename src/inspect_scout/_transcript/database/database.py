@@ -20,7 +20,6 @@ from ..types import (
 
 class _TranscriptRow(NamedTuple):
     info: TranscriptInfo
-    # Re-encoding a structured score can change the text the database sorted.
     stored_score: ScalarValue
 
 

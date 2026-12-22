@@ -1000,7 +1000,7 @@ def _write_scanner(
     # the live endpoint can't look their rows up either.
     if "uuid" not in all_columns or max_details == 0:
         return
-    detail_columns = [c for c in DETAIL_COLUMNS if c in all_columns]
+    detail_columns = [c for c in [*DETAIL_COLUMNS, "input_storage"] if c in all_columns]
     remaining = max_details
     with arrow.reader(
         scanner,
@@ -1009,15 +1009,27 @@ def _write_scanner(
         for batch in reader:
             part = batch if remaining is None else batch.slice(0, remaining)
             values = {c: part.column(c).to_pylist() for c in detail_columns}
+            storage = values.get("input_storage")
             for i, uuid in enumerate(part.column("uuid").to_pylist()):
                 if uuid is None:
                     continue
                 detail = {
                     c: values[c][i] if c in values else None for c in DETAIL_COLUMNS
                 }
-                detail["input"] = paths.transcript_input(
-                    detail["input_type"], detail["input"]
-                )
+                if storage is not None and storage[i] == "reference":
+                    detail.update(
+                        input=None,
+                        input_data=None,
+                        input_storage="reference",
+                        input_error={
+                            "reason": "not_resolved",
+                            "message": "This bundle does not include the referenced input.",
+                        },
+                    )
+                else:
+                    detail["input"] = paths.transcript_input(
+                        detail["input_type"], detail["input"]
+                    )
                 _write_bytes_zst(
                     details_dir / _detail_file_name(uuid),
                     encode_scan_row_json(detail).encode(),

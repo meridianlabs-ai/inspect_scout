@@ -1,6 +1,7 @@
+import types
 from functools import reduce
 from logging import getLogger
-from typing import Any, Callable, Literal, TypeVar, cast
+from typing import Any, Callable, Literal, TypeVar, cast, get_args, get_origin
 
 import click
 from click.core import ParameterSource
@@ -25,6 +26,7 @@ from inspect_ai.model import (
 from typing_extensions import Unpack
 
 from inspect_scout._project._project import read_project
+from inspect_scout._util.type_hints import is_union_type
 from inspect_scout._validation import validation_set
 from inspect_scout._validation.predicates import PREDICATES, ValidationPredicate
 from inspect_scout._validation.types import ValidationSet
@@ -387,9 +389,32 @@ extra_headers_option = click.option(
     envvar="SCOUT_SCAN_EXTRA_HEADERS",
 )
 
+
+def _generate_config_choice_type(field_name: str) -> "click.ParamType[str, Any]":
+    """Derive click.Choice for a GenerateConfig string-Literal field.
+
+    Falls back to click.STRING if upstream changes the field's annotation shape
+    so importing the CLI never fails; Pydantic still validates the value.
+    """
+    field = GenerateConfig.model_fields.get(field_name)
+    if field is None:
+        return click.STRING
+    annotation = field.annotation
+    if is_union_type(annotation):
+        non_none = [arg for arg in get_args(annotation) if arg is not types.NoneType]
+        if len(non_none) != 1:
+            return click.STRING
+        annotation = non_none[0]
+    if get_origin(annotation) is Literal:
+        args = get_args(annotation)
+        if args and all(isinstance(arg, str) for arg in args):
+            return click.Choice(args)
+    return click.STRING
+
+
 reasoning_effort_option = click.option(
     "--reasoning-effort",
-    type=click.Choice(["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
+    type=_generate_config_choice_type("reasoning_effort"),
     help="Constrains effort on reasoning. Defaults vary by provider and model and not all models support all values (please consult provider documentation for details).",
     envvar="SCOUT_SCAN_REASONING_EFFORT",
 )
@@ -403,14 +428,14 @@ reasoning_tokens_option = click.option(
 
 reasoning_summary_option = click.option(
     "--reasoning-summary",
-    type=click.Choice(["none", "concise", "detailed", "auto"]),
+    type=_generate_config_choice_type("reasoning_summary"),
     help="Provide summary of reasoning steps (OpenAI reasoning models only). Use 'auto' to access the most detailed summarizer available for the current model (defaults to 'auto' if your organization is verified by OpenAI).",
     envvar="SCOUT_SCAN_REASONING_SUMMARY",
 )
 
 reasoning_history_option = click.option(
     "--reasoning-history",
-    type=click.Choice(["none", "all", "last", "auto"]),
+    type=_generate_config_choice_type("reasoning_history"),
     help='Include reasoning in chat message history sent to generate (defaults to "auto", which uses the recommended default for each provider)',
     envvar="SCOUT_SCAN_REASONING_HISTORY",
 )

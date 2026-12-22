@@ -40,8 +40,9 @@ def is_validation_file(path: Path, *, allow_empty: bool = False) -> bool:
 
     Args:
         path: The file to check.
-        allow_empty: Also accept a YAML, JSON or JSONL file with no cases. Such a
-            file has no columns to check. An empty CSV set still has its header.
+        allow_empty: Also accept an empty YAML or JSON list, or an empty JSONL
+            file, which have no columns to check. An empty CSV set still has its
+            header.
     """
     if not path.is_file():
         return False
@@ -54,8 +55,11 @@ def is_validation_file(path: Path, *, allow_empty: bool = False) -> bool:
         # Import here to avoid circular imports
         from .writer import _load_raw_data
 
-        cases, _, is_valid = _load_raw_data(path)
-        return is_valid or (allow_empty and suffix != ".csv" and not cases)
+        cases, has_nested_splits, is_valid = _load_raw_data(path)
+        # The loader drops malformed split groups, so a file of split groups can
+        # have no cases without being empty.
+        is_empty = suffix != ".csv" and not cases and not has_nested_splits
+        return is_valid or (allow_empty and is_empty)
 
     except Exception:
         # If we can't read or parse the file, it's not a valid validation file

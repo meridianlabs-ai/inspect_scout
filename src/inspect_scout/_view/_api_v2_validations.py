@@ -322,7 +322,7 @@ def _validate_target_or_labels(
     labels: Mapping[str, JsonValue] | None,
     context: str,
 ) -> None:
-    """Validate that exactly one of target or labels is provided.
+    """Validate that exactly one of target or non-empty labels is provided.
 
     Args:
         target: The target value.
@@ -332,11 +332,16 @@ def _validate_target_or_labels(
     Raises:
         HTTPException with 400 status if validation fails.
     """
+    prefix = f"{context}: " if context else ""
     if (target is None) == (labels is None):
-        prefix = f"{context}: " if context else ""
         raise HTTPException(
             status_code=HTTP_400_BAD_REQUEST,
             detail=f"{prefix}must specify exactly one of 'target' or 'labels'",
+        )
+    if labels is not None and not labels:
+        raise HTTPException(
+            status_code=HTTP_400_BAD_REQUEST,
+            detail=f"{prefix}empty dictionaries are not supported for 'labels'",
         )
 
 

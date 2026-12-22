@@ -1349,9 +1349,7 @@ def no_trash(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_api_v2_validations, "send2trash", lambda p: Path(p).unlink())
 
 
-# Each file parses, but its content is not a validation set.
 NON_VALIDATION_FILES = {
-    "data.csv": "name,value\nfoo,3\n",
     "header_only.csv": "name,value\n",
     "zero_bytes.csv": "",
     "records.json": '[{"name": "foo"}]',
@@ -1360,6 +1358,7 @@ NON_VALIDATION_FILES = {
     "records.yaml": "- name: foo\n",
     "settings.yml": "name: foo\n",
     "records.jsonl": '{"name": "foo"}\n',
+    "split_counts.json": '[{"split": "dev", "cases": 42}]',
     "broken.json": "[",
     "notes.txt": "id,target\nt1,true\n",
 }
@@ -1378,17 +1377,15 @@ NON_VALIDATION_FILES = {
     ],
     ids=["read", "read-case", "upsert-case", "delete-case", "delete", "rename"],
 )
-@pytest.mark.parametrize("name", NON_VALIDATION_FILES)
-def test_routes_refuse_files_that_are_not_validation_sets(
+def test_routes_refuse_file_that_is_not_a_validation_set(
     client: TestClient,
     tmp_path: Path,
-    name: str,
     method: str,
     suffix: str,
     body: dict[str, JsonValue] | None,
 ) -> None:
-    file_path = tmp_path / name
-    file_path.write_text(NON_VALIDATION_FILES[name])
+    file_path = tmp_path / "data.csv"
+    file_path.write_text("name,value\nfoo,3\n")
 
     response = client.request(
         method, f"/validations/{_base64url(file_path.as_uri())}{suffix}", json=body
@@ -1396,7 +1393,22 @@ def test_routes_refuse_files_that_are_not_validation_sets(
 
     assert response.status_code == HTTP_400_BAD_REQUEST
     assert response.json()["detail"] == "File is not a validation set"
-    assert [p.name for p in tmp_path.iterdir()] == [name]
+    assert [p.name for p in tmp_path.iterdir()] == ["data.csv"]
+    assert file_path.read_text() == "name,value\nfoo,3\n"
+
+
+@pytest.mark.usefixtures("no_trash")
+@pytest.mark.parametrize("name", NON_VALIDATION_FILES)
+def test_delete_refuses_files_that_are_not_validation_sets(
+    client: TestClient, tmp_path: Path, name: str
+) -> None:
+    file_path = tmp_path / name
+    file_path.write_text(NON_VALIDATION_FILES[name])
+
+    response = client.delete(f"/validations/{_base64url(file_path.as_uri())}")
+
+    assert response.status_code == HTTP_400_BAD_REQUEST
+    assert response.json()["detail"] == "File is not a validation set"
     assert file_path.read_text() == NON_VALIDATION_FILES[name]
 
 
@@ -1433,11 +1445,31 @@ def test_emptied_nested_split_set_accepts_cases(
     client: TestClient, tmp_path: Path
 ) -> None:
     file_path = tmp_path / "nested.yaml"
-    file_path.write_text("- split: dev\n  cases: []\n")
+    file_path.write_text("- split: dev\n  cases:\n  - {id: t1, target: true}\n")
+    case_url = f"/validations/{_base64url(file_path.as_uri())}/{_base64url('t1')}"
 
-    response = client.post(
+    assert client.delete(case_url).status_code == 204
+    assert client.post(case_url, json={"target": True}).status_code == 200
+
+
+def test_empty_labels_are_rejected(client: TestClient, tmp_path: Path) -> None:
+    """Such a case would be saved without labels, leaving an unrecognized file."""
+    file_path = tmp_path / "set.json"
+    file_path.write_text("[]")
+
+    upsert = client.post(
         f"/validations/{_base64url(file_path.as_uri())}/{_base64url('t1')}",
-        json={"target": True},
+        json={"labels": {}},
+    )
+    create = client.post(
+        "/validations",
+        json={
+            "path": (tmp_path / "new.json").as_uri(),
+            "cases": [{"id": "t1", "labels": {}}],
+        },
     )
 
-    assert response.status_code == 200
+    assert upsert.status_code == HTTP_400_BAD_REQUEST
+    assert file_path.read_text() == "[]"
+    assert create.status_code == HTTP_400_BAD_REQUEST
+    assert not (tmp_path / "new.json").exists()

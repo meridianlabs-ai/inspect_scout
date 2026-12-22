@@ -342,7 +342,7 @@ class EvalLogTranscriptsView(TranscriptsView):
             if isinstance(self._logs_input, pd.DataFrame):
                 df = self._logs_input
             else:
-                df = _index_logs(self._logs_input)
+                df = await _index_logs_async(self._logs_input)
 
             # Guard: zero-column DataFrames produce invalid SQL
             # (e.g. eval logs with no samples). Set the empty flag and
@@ -352,19 +352,28 @@ class EvalLogTranscriptsView(TranscriptsView):
                 self._conn = sqlite3.connect(":memory:")
                 return
 
-            if self._cache_key:
+            if self._cache_key and self._cache_key in _sqlite_cache:
+                # Another reader missed the cache alongside us and finished
+                # populating it while we awaited the index above. Attach to
+                # its database rather than replacing, with if_exists, the
+                # table it is already reading.
                 self._conn = sqlite3.connect(
                     f"file:{self._cache_key}?mode=memory&cache=shared", uri=True
                 )
-                # Keep sentinel connection to prevent db from being destroyed
-                _sqlite_cache[self._cache_key] = sqlite3.connect(
-                    f"file:{self._cache_key}?mode=memory&cache=shared", uri=True
-                )
             else:
-                # No cache key (DataFrame input) - use anonymous memory db
-                self._conn = sqlite3.connect(":memory:")
+                if self._cache_key:
+                    self._conn = sqlite3.connect(
+                        f"file:{self._cache_key}?mode=memory&cache=shared", uri=True
+                    )
+                    # Keep sentinel connection to prevent db from being destroyed
+                    _sqlite_cache[self._cache_key] = sqlite3.connect(
+                        f"file:{self._cache_key}?mode=memory&cache=shared", uri=True
+                    )
+                else:
+                    # No cache key (DataFrame input) - use anonymous memory db
+                    self._conn = sqlite3.connect(":memory:")
 
-            df.to_sql(TRANSCRIPTS, self._conn, index=False, if_exists="replace")
+                df.to_sql(TRANSCRIPTS, self._conn, index=False, if_exists="replace")
 
         self._columns = {
             str(row[0])

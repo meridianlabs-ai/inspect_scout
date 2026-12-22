@@ -775,3 +775,81 @@ def test_reference_resolves_to_the_metadata_the_scanner_received(
     for values in rows:
         resolved = resolve_input_reference(dict(zip(columns, values, strict=True)))
         assert resolved.metadata["sample_metadata"]["big"] == big
+
+
+@pytest.mark.asyncio
+async def test_cold_reference_read(tmp_path: Path) -> None:
+    import asyncio
+    import shutil
+    from unittest.mock import patch
+
+    from inspect_ai.log import read_eval_log_sample_summaries_async
+    from inspect_scout.aio import resolve_input_reference_async
+
+    # A renamed log forces header discovery if the cache tries to parse filenames.
+    logs = Path(__file__).parents[1] / "recorder" / "logs"
+    log = tmp_path / "renamed.eval"
+    shutil.copy(next(logs.glob("*websearch-addition-problem*.eval")), log)
+    sample = (await read_eval_log_sample_summaries_async(str(log)))[0]
+    row = {
+        "input_storage": "reference",
+        "transcript_source_uri": str(log),
+        "transcript_id": sample.uuid,
+        "input_content": TranscriptContent(messages="all").to_json(),
+    }
+    loop = asyncio.get_running_loop()
+    with patch.object(
+        loop, "run_until_complete", wraps=loop.run_until_complete
+    ) as nested:
+        result = await resolve_input_reference_async(row)
+    nested.assert_not_called()
+    assert len(result.messages) == 2
+
+
+@pytest.mark.asyncio
+async def test_capped_reference_uses_transcript_database(tmp_path: Path) -> None:
+    from inspect_ai.model import ChatMessageUser
+    from inspect_scout import TranscriptTooLargeError, transcripts_db
+    from inspect_scout.aio import resolve_input_reference_async
+
+    location = str(tmp_path / "transcripts")
+    async with transcripts_db(location) as db:
+        await db.insert(
+            [
+                Transcript(transcript_id=tid, messages=[ChatMessageUser(content=tid)])
+                for tid in ("first", "second")
+            ]
+        )
+    row = {
+        "input_storage": "reference",
+        "transcript_source_uri": "stale.eval",
+        "transcript_id": "second",
+        "input_content": TranscriptContent(messages="all").to_json(),
+    }
+    with pytest.raises(TranscriptTooLargeError):
+        await resolve_input_reference_async(row, transcripts=location, max_bytes=1)
+    result = await resolve_input_reference_async(
+        row, transcripts=location, max_bytes=4096
+    )
+    assert [message.content for message in result.messages] == ["second"]
+
+
+@pytest.mark.asyncio
+async def test_capped_reference_external_parquet(tmp_path: Path) -> None:
+    """An external database can have only messages and no event columns."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from inspect_scout import TranscriptTooLargeError
+    from inspect_scout.aio import resolve_input_reference_async
+
+    messages = '[{"role":"user","content":"こんにちは"}]'
+    pq.write_table(
+        pa.table({"transcript_id": ["first", "second"], "messages": ["[]", messages]}),
+        tmp_path / "samples.parquet",
+    )
+    row = {"input_storage": "reference", "transcript_id": "second"}
+    size = len(messages.encode())
+    transcript = await resolve_input_reference_async(row, str(tmp_path), max_bytes=size)
+    assert [message.content for message in transcript.messages] == ["こんにちは"]
+    with pytest.raises(TranscriptTooLargeError):
+        await resolve_input_reference_async(row, str(tmp_path), max_bytes=size - 1)

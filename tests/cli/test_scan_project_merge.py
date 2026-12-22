@@ -82,15 +82,18 @@ def _run_cli_dry_run(
         pytest.param(
             "scanner",
             False,
-            [Worklist(scanner="always_fails", transcripts=["proj_t1", "proj_t2"])],
+            [
+                Worklist(scanner="always_fails", transcripts=["proj_t1", "proj_t2"]),
+                Worklist(scanner="proj_other", transcripts=["proj_o1"]),
+            ],
             id="project-only",
         ),
         pytest.param(
             "scanjob_yaml",
             False,
             [
-                Worklist(scanner="always_fails", transcripts=["proj_t1", "proj_t2"]),
                 Worklist(scanner="always_fails", transcripts=["job_t1"]),
+                Worklist(scanner="proj_other", transcripts=["proj_o1"]),
             ],
             id="project-and-scanjob",
         ),
@@ -110,13 +113,27 @@ def test_cli_project_worklist_merge_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`scout scan` merges `scout.yaml` worklist once and lets `--worklist` override it."""
+    other_scanner = tmp_path / "other_scanner.py"
+    other_scanner.write_text(
+        "from inspect_scout import Result, Scanner, Transcript, scanner\n"
+        "@scanner(messages='all')\n"
+        "def proj_other() -> Scanner[Transcript]:\n"
+        "    async def _scan(t: Transcript) -> Result:\n"
+        "        return Result(value=True)\n"
+        "    return _scan\n"
+    )
     _setup_project_dir(
         tmp_path,
         monkeypatch,
         f"transcripts: {LOGS_DIR}\n"
+        "scanners:\n"
+        f"  - file: {other_scanner}\n"
+        "    name: proj_other\n"
         "worklist:\n"
         "  - scanner: always_fails\n"
-        "    transcripts: [proj_t1, proj_t2]\n",
+        "    transcripts: [proj_t1, proj_t2]\n"
+        "  - scanner: proj_other\n"
+        "    transcripts: [proj_o1]\n",
     )
 
     if target_kind == "scanjob_yaml":
@@ -185,7 +202,9 @@ def test_api_scan_worklist_override_and_job_reuse(
         f"transcripts: {LOGS_DIR}\n"
         "worklist:\n"
         "  - scanner: noop\n"
-        "    transcripts: [proj_t1]\n",
+        "    transcripts: [proj_t1]\n"
+        "  - scanner: other\n"
+        "    transcripts: [proj_t2]\n",
     )
 
     @scanner(messages="all")
@@ -195,8 +214,15 @@ def test_api_scan_worklist_override_and_job_reuse(
 
         return _scan
 
+    @scanner(messages="all")
+    def other() -> Scanner[Transcript]:
+        async def _scan(transcript: Transcript) -> Result:
+            return Result(value=True)
+
+        return _scan
+
     # Reusing a ScanJob across dry_run calls does not duplicate scout.yaml's worklist
-    job = ScanJob(scanners=[noop()])
+    job = ScanJob(scanners=[noop(), other()])
     first = scan(
         job,
         scans=str(tmp_path / "s1"),
@@ -211,12 +237,16 @@ def test_api_scan_worklist_override_and_job_reuse(
         dry_run=True,
         display="none",
     )
-    assert first.spec.worklist == [Worklist(scanner="noop", transcripts=["proj_t1"])]
-    assert second.spec.worklist == [Worklist(scanner="noop", transcripts=["proj_t1"])]
+    expected_merged = [
+        Worklist(scanner="noop", transcripts=["proj_t1"]),
+        Worklist(scanner="other", transcripts=["proj_t2"]),
+    ]
+    assert first.spec.worklist == expected_merged
+    assert second.spec.worklist == expected_merged
 
     # Explicit worklist= overrides scout.yaml's worklist, matching CLI --worklist
     override = scan(
-        ScanJob(scanners=[noop()]),
+        ScanJob(scanners=[noop(), other()]),
         worklist=[Worklist(scanner="noop", transcripts=["api_t1"])],
         scans=str(tmp_path / "s3"),
         model="mockllm/model",

@@ -63,7 +63,7 @@ from typing_extensions import Unpack
 from inspect_scout._concurrency._mp_common import set_log_level
 from inspect_scout._project import read_project
 from inspect_scout._scanjob import (
-    entries_for_numbered_scanners,
+    entries_by_scanner,
     merge_project_into_scanjob,
     project_model_roles,
 )
@@ -1738,7 +1738,7 @@ def _resolve_validation(
         return {next(iter(scanjob.scanners)): validation}
     else:
         # dict/Mapping - validate keys and convert any string values
-        validation = entries_for_numbered_scanners(validation, scanjob)
+        validation = entries_by_scanner(validation, scanjob._given_names)
         for s in validation.keys():
             if s not in scanjob.scanners:
                 raise ValueError(

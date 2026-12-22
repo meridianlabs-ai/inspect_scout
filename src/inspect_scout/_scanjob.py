@@ -28,8 +28,10 @@ from inspect_ai._util.registry import (
     registry_add,
     registry_info,
     registry_kwargs,
+    registry_log_name,
     registry_lookup,
     registry_name,
+    registry_params,
     registry_tag,
     registry_unqualified_name,
 )
@@ -51,6 +53,8 @@ from inspect_scout._validation.validation import validation_set
 from ._concurrency import _mp_common
 from ._scanner.scanner import Scanner, scanner_create
 from ._transcript.transcripts import Transcripts
+
+_Entry = TypeVar("_Entry")
 
 Scanners: TypeAlias = (
     Sequence["Scanner[Any] | tuple[str, Scanner[Any]]"]
@@ -130,7 +134,6 @@ class ScanJob:
         self._tags = tags
         self._metadata = metadata
         self._log_level = log_level
-        self._numbered_names: dict[str, list[str]] = {}
 
         # resolve scanners and candidate names (we will ensure no duplicates)
         if isinstance(scanners, dict):
@@ -143,16 +146,47 @@ class ScanJob:
                 for scanner in scanners
             ]
 
+        self._named_scanners = named_scanners
+        self._project_scanners: dict[str, list[Scanner[Any]]] = {}
+        self._name_scanners()
+
+    def _name_scanners(self) -> None:
         # now built the dict, adding a numeric suffix for duplicated names
-        self._scanners: dict[str, Scanner[Any]] = {}
-        name_counts = Counter(t[0] for t in named_scanners)
-        current_counts: dict[str, int] = {k: 0 for k in name_counts.keys()}
-        for name, scanner in named_scanners:
-            name = safe_scanner_name(name)
+        name_counts = Counter(safe_scanner_name(t[0]) for t in self._named_scanners)
+        taken = {*name_counts, *self._project_scanners}
+        job_scanners: dict[str, Scanner[Any]] = {}
+        job_names: dict[str, str] = {}
+        for given_name, scanner in self._named_scanners:
+            name = safe_scanner_name(given_name)
+
             if name_counts[name] > 1:
-                current_counts[name] = current_counts[name] + 1
-                name = f"{name}_{current_counts[name]}"
-            self._scanners[name] = scanner
+                name = _numbered_name(name, taken)
+                taken.add(name)
+
+            job_scanners[name] = scanner
+            job_names[name] = given_name
+
+        project_scanners: dict[str, Scanner[Any]] = {}
+        numbered_names: dict[str, str] = {}
+        for given_name, scanners in self._project_scanners.items():
+            if len(scanners) == 1 or given_name in job_scanners:
+                project_scanners[given_name] = scanners[0]
+                continue
+
+            for scanner in scanners:
+                same_scanner = _names_of_same_scanner(scanner, job_scanners)
+                reusable = same_scanner - numbered_names.keys()
+                name = _numbered_name(given_name, taken - reusable)
+                taken.add(name)
+                project_scanners[name] = scanner
+                numbered_names[name] = given_name
+
+        self._scanners = {**project_scanners, **job_scanners}
+        self._given_names = {
+            **{name: name for name in project_scanners},
+            **job_names,
+            **numbered_names,
+        }
 
     @staticmethod
     def from_config(config: ScanJobConfig) -> "ScanJob":
@@ -533,6 +567,69 @@ def safe_scanner_name(scanner: str, max_length: int = 55) -> str:
     return safe
 
 
+def _numbered_name(name: str, taken: set[str]) -> str:
+    number = 1
+    while f"{name}_{number}" in taken:
+        number += 1
+
+    return f"{name}_{number}"
+
+
+def _names_of_same_scanner(
+    scanner: Scanner[Any], candidates: Mapping[str, Scanner[Any]]
+) -> set[str]:
+    return {
+        name
+        for name, candidate in candidates.items()
+        if registry_log_name(candidate) == registry_log_name(scanner)
+        and registry_params(candidate) == registry_params(scanner)
+    }
+
+
+def entries_by_scanner(
+    entries: Mapping[str, _Entry], given_names: Mapping[str, str]
+) -> dict[str, _Entry]:
+    """Key entries by the stored name of their scanner.
+
+    A match by stored name wins over the given name, and that over another form.
+    """
+    by_stored_name: dict[str, _Entry] = {}
+    by_given_name: dict[str, _Entry] = {}
+    by_other_form: dict[str, _Entry] = {}
+
+    for name, entry in entries.items():
+        given_this_name = [
+            stored for stored, given in given_names.items() if given == name
+        ]
+
+        if given_this_name:
+            by_given_name.update(dict.fromkeys(given_this_name, entry))
+        elif name in given_names:
+            by_stored_name[name] = entry
+        else:
+            same_form = _scanners_with_same_form(name, given_names)
+            by_other_form.update(dict.fromkeys(same_form or [name], entry))
+
+    return {**by_other_form, **by_given_name, **by_stored_name}
+
+
+def _scanners_with_same_form(name: str, given_names: Mapping[str, str]) -> list[str]:
+    forms = {name, _safe_form(name)}
+
+    return [
+        stored
+        for stored, given in given_names.items()
+        if forms & {stored, _safe_form(given)}
+    ]
+
+
+def _safe_form(name: str) -> str:
+    try:
+        return safe_scanner_name(name)
+    except ValueError:
+        return name
+
+
 def _validation_from_config(
     validation: dict[str, str | ValidationSet],
 ) -> dict[str, ValidationSet]:
@@ -545,8 +642,6 @@ def _validation_from_config(
 # ---------------------------------------------------------------------------
 # Project-to-ScanJob merging
 # ---------------------------------------------------------------------------
-
-_T = TypeVar("_T")
 
 
 def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:
@@ -566,7 +661,6 @@ def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     _merge_worklist(proj, scanjob)
     _merge_scanners(proj, scanjob)
     _merge_validation(proj, scanjob)
-    _number_worklist_and_validation(scanjob)
     _merge_model(proj, scanjob)
     _merge_tags(proj, scanjob)
     _merge_metadata(proj, scanjob)
@@ -673,67 +767,19 @@ def _merge_scanners(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     )
 
     # Resolve project ScannerSpecs to Scanner objects
-    proj_scanners_dict: dict[str, Any] = {}
+    proj_scanners_dict: dict[str, list[Scanner[Any]]] = {}
     if isinstance(proj.scanners, list):
         # Convert list to dict using scanner names from specs
         scanner_list = scanners_from_spec_list(proj.scanners)
-        counts = Counter(spec.name for spec in proj.scanners)
-        used = set(counts)
-        numbered: dict[str, list[str]] = {}
-
         for spec, scanner in zip(proj.scanners, scanner_list, strict=True):
-            name = spec.name
-            if counts[name] > 1 and name not in scanjob._scanners:
-                name = _next_free_name(name, used)
-                used.add(name)
-                numbered.setdefault(spec.name, []).append(name)
-
-            proj_scanners_dict[name] = scanner
-
-        scanjob._numbered_names = numbered
+            proj_scanners_dict.setdefault(spec.name, []).append(scanner)
     else:
-        proj_scanners_dict = scanners_from_spec_dict(proj.scanners)
+        for name, scanner in scanners_from_spec_dict(proj.scanners).items():
+            proj_scanners_dict[name] = [scanner]
 
     # Merge: project scanners first, then scanjob scanners (scanjob wins on conflicts)
-    scanjob._scanners = {**proj_scanners_dict, **scanjob._scanners}
-
-
-def _next_free_name(name: str, used: set[str]) -> str:
-    number = 1
-    while f"{name}_{number}" in used:
-        number += 1
-
-    return f"{name}_{number}"
-
-
-def _number_worklist_and_validation(scanjob: ScanJob) -> None:
-    if not scanjob._numbered_names:
-        return
-
-    if scanjob._worklist:
-        transcripts = {work.scanner: work.transcripts for work in scanjob._worklist}
-        scanjob._worklist = [
-            Worklist(scanner=name, transcripts=ids)
-            for name, ids in entries_for_numbered_scanners(transcripts, scanjob).items()
-        ]
-
-    if scanjob._validation:
-        scanjob._validation = entries_for_numbered_scanners(
-            scanjob._validation, scanjob
-        )
-
-
-def entries_for_numbered_scanners(
-    entries: Mapping[str, _T], scanjob: ScanJob
-) -> dict[str, _T]:
-    result = dict(entries)
-
-    for listed_name, numbered_names in scanjob._numbered_names.items():
-        if listed_name in result:
-            entry = result.pop(listed_name)
-            result = {**dict.fromkeys(numbered_names, entry), **result}
-
-    return result
+    scanjob._project_scanners = {**proj_scanners_dict, **scanjob._project_scanners}
+    scanjob._name_scanners()
 
 
 def _merge_validation(proj: "ProjectConfig", scanjob: ScanJob) -> None:

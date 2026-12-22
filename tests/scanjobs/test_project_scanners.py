@@ -5,6 +5,7 @@ import pytest
 from click.testing import CliRunner
 from inspect_ai.model import ChatMessageUser
 from inspect_scout import (
+    ScanJobConfig,
     Status,
     Transcript,
     grep_scanner,
@@ -146,8 +147,21 @@ def test_package_scanner_listed_twice() -> None:
         pytest.param(
             _listed(("tagged", "a"), ("tagged", "b"), ("tagged", "c")),
             _listed(("tagged", "d"), ("tagged", "e")),
-            {"tagged_1": "d", "tagged_2": "e", "tagged_3": "c"},
-            id="job-replaces-numbers",
+            {
+                "tagged_1": "d",
+                "tagged_2": "e",
+                "tagged_3": "a",
+                "tagged_4": "b",
+                "tagged_5": "c",
+            },
+            id="job-lists-it-twice-too",
+        ),
+        pytest.param(
+            _listed(("tagged", "a"), ("tagged", "a")),
+            "scanners:\n"
+            "  tagged_1: {name: tagged, file: scanners.py, params: {tag: a}}\n",
+            {"tagged_1": "a", "tagged_2": "a"},
+            id="job-has-one-of-two-equal",
         ),
     ],
 )
@@ -187,3 +201,65 @@ def test_cli_validation_entry_for_listed_name() -> None:
     )
 
     assert _validated(location) == VALIDATED
+
+
+@pytest.mark.parametrize(
+    ("job_scanner", "expected", "job_validated"),
+    [
+        pytest.param(
+            "{name: tagged, file: scanners.py, params: {tag: a}}",
+            {"tagged_1": "t1=a t2=a", "tagged_2": "t1=b t2=b"},
+            "t1",
+            id="same-scanner",
+        ),
+        pytest.param(
+            "{name: tagged, file: scanners.py, params: {tag: job}}",
+            {
+                "tagged_1": "t1=job t2=job",
+                "tagged_2": "t1=a t2=a",
+                "tagged_3": "t1=b t2=b",
+            },
+            "",
+            id="different-params",
+        ),
+        pytest.param(
+            "{name: tagged_1, file: scanners.py, params: {tag: a}}",
+            {
+                "tagged_1": "t1=a t2=a",
+                "tagged_2": "t1=a t2=a",
+                "tagged_3": "t1=b t2=b",
+            },
+            "",
+            id="different-scanner",
+        ),
+    ],
+)
+def test_job_scanner_named_like_a_numbered_one(
+    job_scanner: str, expected: dict[str, str], job_validated: str
+) -> None:
+    location = _scan_with_cli(
+        _listed(("tagged", "a"), ("tagged", "b")) + "validation: {tagged: t1.csv}\n",
+        f"scanners:\n  tagged_1: {job_scanner}\n",
+    )
+
+    assert _results(location) == expected
+    assert _validated(location) == {
+        **dict.fromkeys(expected, "t1"),
+        "tagged_1": job_validated,
+    }
+
+
+def test_scan_again_from_an_earlier_spec() -> None:
+    first = _scan(THREE_LISTED)
+
+    again = scan(
+        scanners=ScanJobConfig(scanners=first.spec.scanners),
+        transcripts=transcripts_from("transcripts"),
+        scans="scans",
+        max_processes=1,
+        display="none",
+    )
+
+    assert {name: spec.params for name, spec in again.spec.scanners.items()} == {
+        name: spec.params for name, spec in first.spec.scanners.items()
+    }

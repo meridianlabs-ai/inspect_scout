@@ -30,7 +30,7 @@ EXCLUDED_DIRS = frozenset(
 VALIDATION_EXTENSIONS = frozenset({".csv", ".yaml", ".yml", ".json", ".jsonl"})
 
 
-def is_validation_file(path: Path, *, allow_empty: bool = False) -> bool:
+def is_validation_file(path: Path, *, allow_unlabeled: bool = False) -> bool:
     """Check if a file is a valid validation file.
 
     A validation file must:
@@ -40,8 +40,9 @@ def is_validation_file(path: Path, *, allow_empty: bool = False) -> bool:
 
     Args:
         path: The file to check.
-        allow_empty: Also accept a YAML, JSON or JSONL file with no cases. Such a
-            file has no columns to check. An empty CSV set still has its header.
+        allow_unlabeled: Also accept a YAML, JSON or JSONL file with no cases, or
+            whose cases have an id and other case fields but no target or labels.
+            Deleting cases can leave a set like this. A CSV set keeps its header.
     """
     if not path.is_file():
         return False
@@ -52,10 +53,18 @@ def is_validation_file(path: Path, *, allow_empty: bool = False) -> bool:
 
     try:
         # Import here to avoid circular imports
+        from .types import ValidationCase
         from .writer import _load_raw_data
 
         cases, _, is_valid = _load_raw_data(path)
-        return is_valid or (allow_empty and suffix != ".csv" and not cases)
+        return is_valid or (
+            allow_unlabeled
+            and suffix != ".csv"
+            and all(
+                "id" in case and case.keys() <= ValidationCase.model_fields.keys()
+                for case in cases
+            )
+        )
 
     except Exception:
         # If we can't read or parse the file, it's not a valid validation file

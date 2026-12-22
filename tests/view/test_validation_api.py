@@ -1353,6 +1353,7 @@ NON_VALIDATION_FILES = {
     "header_only.csv": "name,value\n",
     "zero_bytes.csv": "",
     "records.json": '[{"name": "foo"}]',
+    "records_with_ids.json": '[{"id": "t1", "name": "foo"}]',
     "scalars.json": "[1, 2]",
     "settings.json": '{"name": "foo"}',
     "records.yaml": "- name: foo\n",
@@ -1494,6 +1495,30 @@ def test_set_is_recognized_when_first_case_has_no_target(
 
     assert response.status_code == 200
     assert [case["id"] for case in response.json()] == ["t1", "t2"]
+
+
+@pytest.mark.usefixtures("no_trash")
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("set.json", '[{"id": "t1", "target": true}, {"id": "t2", "split": "dev"}]'),
+        ("set.yaml", "- {id: t1, target: true}\n- {id: t2, split: dev}\n"),
+        ("set.jsonl", '{"id": "t1", "target": true}\n{"id": "t2", "split": "dev"}\n'),
+    ],
+)
+def test_set_stays_editable_when_only_unlabeled_cases_remain(
+    client: TestClient, tmp_path: Path, name: str, content: str
+) -> None:
+    file_path = tmp_path / name
+    file_path.write_text(content)
+    url = f"/validations/{_base64url(file_path.as_uri())}"
+
+    assert client.delete(f"{url}/{_base64url('t1')}").status_code == 204
+
+    assert client.get(url).json() == [{"id": "t2", "split": "dev"}]
+    case_url = f"{url}/{_base64url('t2')}"
+    assert client.post(case_url, json={"target": True}).status_code == 200
+    assert client.delete(url).status_code == 204
 
 
 def test_symlink_is_checked_in_the_format_of_its_target(

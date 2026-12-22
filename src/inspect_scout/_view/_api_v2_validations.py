@@ -397,9 +397,9 @@ def _existing_validation_file(encoded_uri: str, project_dir: Path) -> Path:
             detail="Validation file not found",
         )
 
-    # The viewer creates and empties sets, so a set with no cases is accepted.
+    # The viewer creates empty sets and can delete every labeled case from a set.
     # The writer resolves symlinks, so check the format of the resolved file.
-    if not is_validation_file(file_path.resolve(), allow_empty=True):
+    if not is_validation_file(file_path.resolve(), allow_unlabeled=True):
         raise HTTPException(
             status_code=HTTP_400_BAD_REQUEST,
             detail="File is not a validation set",

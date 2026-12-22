@@ -141,7 +141,7 @@ async def _scan_with_rows(location: str, scanners: list[str]) -> str:
     return recorder.scan_dir.as_posix()
 
 
-async def _record_row(recorder: FileRecorder, scanner: str) -> None:
+async def _record_row(recorder: FileRecorder, scanner: str, value: int = 1) -> None:
     await recorder.record(
         TranscriptInfo(
             transcript_id="t",
@@ -155,7 +155,7 @@ async def _record_row(recorder: FileRecorder, scanner: str) -> None:
                 input_type="message",
                 input_ids=[],
                 input=ChatMessageUser(content=""),
-                result=Result(value=1),
+                result=Result(value=value),
                 validation=None,
                 error=None,
                 events=[],
@@ -448,3 +448,29 @@ async def test_result_readers_skip_symlinked_results(
     assert (await scan_results_arrow_async(location)).scanners == ["s"]
     with await scan_results_db_async(location) as db:
         assert list(db.scanner_tables) == ["s"]
+
+
+@pytest.mark.parametrize("names", [("pkg/s", "pkg_s"), ("my scanner", "my_scanner")])
+@pytest.mark.asyncio
+async def test_scanners_whose_names_differ_in_replaced_characters_keep_their_results(
+    tmp_path: Path, scout_buffer_dir: Path, names: tuple[str, str]
+) -> None:
+    """Two names that differ only in characters unsafe in a path don't share results."""
+    recorder = FileRecorder()
+    await recorder.init(
+        ScanSpec(
+            scan_name="test",
+            scanners={name: ScannerSpec(name=name) for name in names},
+        ),
+        str(tmp_path / "scans"),
+    )
+    for value, name in enumerate(names):
+        await _record_row(recorder, name, value)
+    location = recorder.scan_dir.as_posix()
+
+    await FileRecorder.sync(location, complete=True)
+
+    results = await scan_results_df_async(location)
+    assert {name: list(results.scanners[name]["value"]) for name in names} == {
+        name: [value] for value, name in enumerate(names)
+    }

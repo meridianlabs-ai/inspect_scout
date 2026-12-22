@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from logging import getLogger
 from typing import Any, BinaryIO, Final, Sequence, Set, TypeVar, cast
+from urllib.parse import quote
 
 import anyio
 import jsonlines
@@ -674,11 +675,12 @@ def cleanup_buffer_dir(buffer_dir: UPath) -> None:
 
 
 def _sanitize_component(name: str) -> str:
-    """Make a string safe for use as a single path component."""
-    import re
+    """Make a string safe for use as a single path component.
 
-    # allow [A-Za-z0-9 _-+=.,@]; replace others with "_"
-    return re.sub(r"[^a-zA-Z0-9_\-=+.,@]", "_", name)
+    Percent-encoding keeps distinct names distinct, and leaves names that were
+    already safe unchanged, so buffers written before it still resume.
+    """
+    return quote(name, safe="=+,@")
 
 
 _SERIALIZED_INPUT_COLUMNS = frozenset({"input", "input_data"})

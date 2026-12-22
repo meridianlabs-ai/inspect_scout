@@ -1508,7 +1508,7 @@ class _ResultsBatchesPrepass(NamedTuple):
     """Whether the top-level value_type column has one distinct non-null value."""
 
     resultset_value_types_uniform: bool
-    """Whether the non-null expanded result types are uniform, none a list or dict."""
+    """Whether the non-null expanded result types are uniform."""
 
     resultset_null_value_dtype: str | pd.ArrowDtype
     """Value dtype for a batch of only null expanded results."""
@@ -1586,9 +1586,7 @@ def _results_batches_prepass(
     # strings (scalar rows, which stay uncast beside resultsets), or str
     expanded_types.discard("null")
     expanded_value_types.discard("null")
-    # lists and dicts are never cast, so they keep the whole file uncast
-    structured = bool(expanded_value_types & {"array", "object"})
-    uniform = len(expanded_types) == 1 and not structured
+    uniform = len(expanded_types) == 1
     if expanded_value_types and (
         expanded_value_types == {"number"} or (uniform and expanded_types == {"number"})
     ):

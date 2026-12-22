@@ -1147,6 +1147,59 @@ async def test_resultset_number_tag_keeps_structured_values_beside_null(
         assert [int(cell) for cell in found[1::2]] == [big] * n
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "null_id", [_FAILED, _SUCCEEDED], ids=["null_first", "null_last"]
+)
+async def test_resultset_big_integer_beside_null_is_exact(
+    null_id: str, tmp_path: Path
+) -> None:
+    """An integer float64 would round keeps its value beside a null finding."""
+    other_id = _SUCCEEDED if null_id == _FAILED else _FAILED
+    big = 2**65 + 1
+    scanner_ = tagged_scanner({other_id: [(big, None)], null_id: [(None, None)]})
+    location = _scan_two(scanner_, tmp_path)
+
+    for df, n in await _read_every_way(location, "tagged"):
+        assert [int(cell) for cell in df["value"].dropna()] == [big] * n
+
+
+@scanner(name="labeled", messages="all")
+def labeled_scanner(
+    results: dict[str, list[tuple[str, JsonValue, str | None]]],
+) -> Scanner[Transcript]:
+    async def scan_transcript(transcript: Transcript) -> list[Result]:
+        return [
+            Result(label=label, value=value, type=type)
+            for label, value, type in results[transcript.transcript_id]
+        ]
+
+    return scan_transcript
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("details", [{"acc": 1}, [1, 2]], ids=repr)
+@pytest.mark.parametrize(
+    "score_id", [_FAILED, _SUCCEEDED], ids=["score_first", "score_last"]
+)
+async def test_resultset_number_tag_casts_score_beside_structured_finding(
+    details: JsonValue, score_id: str, tmp_path: Path
+) -> None:
+    """A number-tagged list or dict stays intact and a separate score is numeric."""
+    other_id = _SUCCEEDED if score_id == _FAILED else _FAILED
+    scanner_ = labeled_scanner(
+        {
+            score_id: [("score", "5", "number")],
+            other_id: [("details", details, "number")],
+        }
+    )
+    location = _scan_two(scanner_, tmp_path)
+
+    for df, n in await _read_every_way(location, "labeled"):
+        assert df.loc[df["label"] == "score", "value"].mean() == 5.0
+        assert df.loc[df["label"] == "details", "value"].tolist() == [details] * n
+
+
 def test_duckdb_resultset_infers_value_type_for_all_types() -> None:
     """scan_results_db() infers value_type from JSON value when Result.type is unset."""
 

@@ -1057,7 +1057,7 @@ async def test_resultset_null_finding_keeps_numeric_cast(
         assert pd.isna(tags["null"])
 
 
-@scanner(name="tagged", messages="all")
+@scanner(name="tagged_findings", messages="all")
 def tagged_scanner(
     results: dict[str, list[tuple[JsonValue, str | None]]],
 ) -> Scanner[Transcript]:
@@ -1119,7 +1119,7 @@ async def test_resultset_number_text_beside_tagged_null_is_numeric(
     )
     location = _scan_two(scanner_, tmp_path)
 
-    for df, _ in await _read_every_way(location, "tagged"):
+    for df, _ in await _read_every_way(location, "tagged_findings"):
         assert df[["value"]].mean(numeric_only=True).to_dict() == {
             "value": float(value)
         }
@@ -1141,7 +1141,7 @@ async def test_resultset_number_tag_keeps_structured_values_beside_null(
     )
     location = _scan_two(scanner_, tmp_path)
 
-    for df, n in await _read_every_way(location, "tagged"):
+    for df, n in await _read_every_way(location, "tagged_findings"):
         found = df[df["value_type"] == "number"]["value"].tolist()
         assert found[::2] == [structured] * n
         assert [int(cell) for cell in found[1::2]] == [big] * n
@@ -1160,7 +1160,7 @@ async def test_resultset_big_integer_beside_null_is_exact(
     scanner_ = tagged_scanner({other_id: [(big, None)], null_id: [(None, None)]})
     location = _scan_two(scanner_, tmp_path)
 
-    for df, n in await _read_every_way(location, "tagged"):
+    for df, n in await _read_every_way(location, "tagged_findings"):
         assert [int(cell) for cell in df["value"].dropna()] == [big] * n
 
 

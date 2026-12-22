@@ -1,3 +1,4 @@
+import copy
 import inspect
 import re
 from collections.abc import Set
@@ -664,6 +665,14 @@ def _validation_from_config(
 # ---------------------------------------------------------------------------
 # Project-to-ScanJob merging
 # ---------------------------------------------------------------------------
+
+
+def copy_scanjob(scanjob: ScanJob) -> ScanJob:
+    """Return a per-call copy of `scanjob` so merges and scan overrides do not mutate it."""
+    cloned = copy.copy(scanjob)
+    if scanjob._generate_config is not None:
+        cloned._generate_config = scanjob._generate_config.model_copy()
+    return cloned
 
 
 def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:

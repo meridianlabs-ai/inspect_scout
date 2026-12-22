@@ -474,3 +474,54 @@ async def test_scanners_whose_names_differ_in_replaced_characters_keep_their_res
     assert {name: list(results.scanners[name]["value"]) for name in names} == {
         name: [value] for value, name in enumerate(names)
     }
+
+
+@pytest.mark.asyncio
+async def test_resume_ignores_a_buffer_directory_from_an_older_version(
+    tmp_path: Path, scout_buffer_dir: Path
+) -> None:
+    """Older versions buffered `pkg/s` in `scanner=pkg_s`; `pkg_s` must not claim it."""
+    names = ["pkg/s", "pkg_s"]
+    recorder = FileRecorder()
+    await recorder.init(
+        ScanSpec(
+            scan_name="test",
+            scanners={name: ScannerSpec(name=name) for name in names},
+        ),
+        str(tmp_path / "scans"),
+    )
+    await _record_row(recorder, "pkg/s")
+    location = recorder.scan_dir.as_posix()
+    buffer_dir = Path(RecorderBuffer.buffer_dir(location).as_posix())
+    [written] = buffer_dir.glob("scanner=*")
+    written.rename(buffer_dir / "scanner=pkg_s")
+
+    resumed = FileRecorder()
+    await resumed.resume(location)
+
+    assert [await resumed.is_recorded("t", name) for name in names] == [False, False]
+
+
+@pytest.mark.parametrize("name", ["é" * 42, "a b c " * 25])
+@pytest.mark.asyncio
+async def test_sync_handles_a_name_that_expands_when_made_path_safe(
+    tmp_path: Path, scout_buffer_dir: Path, name: str
+) -> None:
+    location = await _scan_with_row(str(tmp_path / "scans"), name)
+
+    await FileRecorder.sync(location, complete=True)
+
+    assert await _result_count(location, name) == 1
+
+
+@pytest.mark.parametrize(
+    "names", [("Alpha", "alpha"), ("s.", "s"), ("s" * 300, "s" * 301)]
+)
+def test_buffer_directories_stay_distinct_where_file_systems_fold_names(
+    names: tuple[str, str],
+) -> None:
+    """Case-insensitive volumes fold case; Windows drops a trailing dot."""
+    a, b = (_sanitize_component(name) for name in names)
+    assert a.casefold() != b.casefold()
+    assert not a.endswith(".") and not b.endswith(".")
+    assert len(f"scanner={a}".encode()) <= 255

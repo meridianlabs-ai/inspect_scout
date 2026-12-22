@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from logging import getLogger
 from typing import Any, BinaryIO, Final, Sequence, Set, TypeVar, cast
-from urllib.parse import quote
 
 import anyio
 import jsonlines
@@ -675,12 +674,17 @@ def cleanup_buffer_dir(buffer_dir: UPath) -> None:
 
 
 def _sanitize_component(name: str) -> str:
-    """Make a string safe for use as a single path component.
+    """Make a scanner name a unique, bounded, safe path component.
 
-    Percent-encoding keeps distinct names distinct, and leaves names that were
-    already safe unchanged, so buffers written before it still resume.
+    The readable prefix may collide (unsafe characters become `_`, and some
+    file systems ignore case), so a hash of the exact name keeps names apart.
+    `~` never appears in the names older versions wrote, so a buffer from an
+    older version is never read as this scanner's.
     """
-    return quote(name, safe="=+,@")
+    import re
+
+    readable = re.sub(r"[^a-zA-Z0-9_\-=+.,@]", "_", name)[:64]
+    return f"{readable}~{mm3_hash(name)}"
 
 
 _SERIALIZED_INPUT_COLUMNS = frozenset({"input", "input_data"})

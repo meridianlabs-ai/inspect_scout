@@ -14,6 +14,7 @@ from .provider import ObjectProxyBase, ObserveEmit
 def _openai_error_output(model_name: str, error: Exception) -> ModelOutput | None:
     """Map an OpenAI bad-request or mid-stream refusal error via inspect_ai."""
     from inspect_ai.model._openai import (
+        OpenAIResponseError,
         openai_handle_bad_request,
         openai_handle_stream_error,
     )
@@ -22,9 +23,44 @@ def _openai_error_output(model_name: str, error: Exception) -> ModelOutput | Non
     if isinstance(error, BadRequestError):
         handled = openai_handle_bad_request(model_name, error)
         return handled if isinstance(handled, ModelOutput) else None
-    if isinstance(error, APIError):
+    if isinstance(error, (APIError, OpenAIResponseError)):
         return openai_handle_stream_error(model_name, error)
     return None
+
+
+def _responses_event_error(event: Any) -> Exception | None:
+    """Extract an OpenAIResponseError from a Responses API error event, if any."""
+    if getattr(event, "type", None) == "error" and isinstance(
+        getattr(event, "message", None), str
+    ):
+        from inspect_ai.model._openai import OpenAIResponseError
+
+        code = getattr(event, "code", None)
+        # Positional args populate BaseException.args so repr() keeps code and message.
+        return OpenAIResponseError(
+            str(code) if code is not None else "server_error",
+            event.message,
+        )
+    return None
+
+
+def _responses_object_error(response: Any) -> Exception | None:
+    """Extract an OpenAIResponseError from a failed Responses API Response, if any."""
+    resp_error = getattr(response, "error", None)
+    if resp_error is None:
+        return None
+    code = getattr(resp_error, "code", None)
+    message = getattr(resp_error, "message", None)
+    if code is None and message is None:
+        return None
+    from inspect_ai.model._openai import OpenAIResponseError
+
+    code_str = str(code) if code is not None else "server_error"
+    message_str = str(message) if message is not None else ""
+    response_id = getattr(response, "id", None)
+    if response_id is not None:
+        return OpenAIResponseError(code_str, message_str, str(response_id))
+    return OpenAIResponseError(code_str, message_str)
 
 
 def _response_is_empty(response: Any) -> bool:
@@ -223,6 +259,8 @@ class OpenAIProvider:
         response = data["response"]
         api = data.get("api", "completions")
         error = data.get("error")
+        if error is None and api == "responses":
+            error = _responses_object_error(response)
 
         if error is not None and _response_is_empty(response):
             # Error fired before any usable response data — e.g. content-policy
@@ -604,8 +642,13 @@ class OpenAIResponsesStreamCapture(ObjectProxyBase):
         self._self_emit = emit
         self._self_response_snapshot: Any = None
 
+    def __enter__(self) -> "OpenAIResponsesStreamCapture":
+        self.__wrapped__.__enter__()
+        return self
+
     def __iter__(self) -> Iterator[Any]:
         error: Exception | None = None
+        event_error: Exception | None = None
         try:
             for event in self.__wrapped__:
                 # Track the latest Response snapshot from any lifecycle event
@@ -613,23 +656,27 @@ class OpenAIResponsesStreamCapture(ObjectProxyBase):
                 # mid-stream error still has something to emit.
                 if hasattr(event, "response"):
                     self._self_response_snapshot = event.response
+                stream_error = _responses_event_error(event)
+                if stream_error is not None:
+                    event_error = stream_error
                 yield event
         except Exception as e:
             error = e
             raise
         finally:
+            effective_error = error if error is not None else event_error
             # Emit when we have a snapshot, OR when an error fired before any
             # event arrived (so build_event can synthesize a content-filter
             # event from request + error). A clean iteration with no events
             # and no error stays silent.
-            if self._self_response_snapshot is not None or error is not None:
+            if self._self_response_snapshot is not None or effective_error is not None:
                 data: dict[str, Any] = {
                     "request": self._self_request_kwargs,
                     "response": self._self_response_snapshot,
                     "api": "responses",
                 }
-                if error is not None:
-                    data["error"] = error
+                if effective_error is not None:
+                    data["error"] = effective_error
                 self._self_emit(data)
 
 
@@ -647,8 +694,13 @@ class OpenAIResponsesAsyncStreamCapture(ObjectProxyBase):
         self._self_emit = emit
         self._self_response_snapshot: Any = None
 
+    async def __aenter__(self) -> "OpenAIResponsesAsyncStreamCapture":
+        await self.__wrapped__.__aenter__()
+        return self
+
     async def __aiter__(self) -> AsyncIterator[Any]:
         error: Exception | None = None
+        event_error: Exception | None = None
         try:
             async for event in self.__wrapped__:
                 # Track the latest Response snapshot from any lifecycle event
@@ -656,21 +708,25 @@ class OpenAIResponsesAsyncStreamCapture(ObjectProxyBase):
                 # mid-stream error still has something to emit.
                 if hasattr(event, "response"):
                     self._self_response_snapshot = event.response
+                stream_error = _responses_event_error(event)
+                if stream_error is not None:
+                    event_error = stream_error
                 yield event
         except Exception as e:
             error = e
             raise
         finally:
+            effective_error = error if error is not None else event_error
             # Emit when we have a snapshot, OR when an error fired before any
             # event arrived (so build_event can synthesize a content-filter
             # event from request + error). A clean iteration with no events
             # and no error stays silent.
-            if self._self_response_snapshot is not None or error is not None:
+            if self._self_response_snapshot is not None or effective_error is not None:
                 data: dict[str, Any] = {
                     "request": self._self_request_kwargs,
                     "response": self._self_response_snapshot,
                     "api": "responses",
                 }
-                if error is not None:
-                    data["error"] = error
+                if effective_error is not None:
+                    data["error"] = effective_error
                 self._self_emit(data)

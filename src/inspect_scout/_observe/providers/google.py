@@ -5,7 +5,7 @@ from typing import Any, AsyncIterator, Iterator
 
 from inspect_ai.event import Event, ModelEvent
 from inspect_ai.model._generate_config import GenerateConfig
-from inspect_ai.tool._tool_choice import ToolChoice
+from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_util import tool_to_tool_info
 from pydantic import PydanticUserError, TypeAdapter
@@ -73,6 +73,55 @@ def _normalize_google_tool_dict(tool: dict[str, Any]) -> dict[str, Any]:
                 normalized_decls.append(_normalize_google_func_decl(dumped))
             normalized[decl_key] = normalized_decls
     return normalized
+
+
+def _extract_google_system_instruction(value: Any) -> str | None:
+    """Normalize a Google systemInstruction (str, Content, Part, dict, or list) to text."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value or None
+    if isinstance(value, list):
+        pieces = [
+            text for item in value if (text := _extract_google_system_instruction(item))
+        ]
+        return " ".join(pieces) if pieces else None
+    dumped = _dump_google_object(value)
+    if isinstance(dumped, dict):
+        if isinstance(dumped.get("text"), str):
+            return dumped["text"] or None
+        parts = dumped.get("parts")
+        if isinstance(parts, list):
+            return _extract_google_system_instruction(parts)
+        return None
+    if hasattr(value, "parts") and value.parts:
+        pieces = [
+            part.text
+            for part in value.parts
+            if isinstance(getattr(part, "text", None), str) and part.text
+        ]
+        return " ".join(pieces) if pieces else None
+    if isinstance(getattr(value, "text", None), str):
+        return value.text or None
+    return None
+
+
+def _single_function_any_tool_choice(
+    tool_choice: ToolChoice | None, tool_config: Any
+) -> ToolChoice | None:
+    """Map ANY + one allowed function to ToolFunction on inspect-ai < 0.3.298."""
+    if tool_choice != "any" or not isinstance(tool_config, dict):
+        return tool_choice
+    fcc = tool_config.get("functionCallingConfig")
+    if not isinstance(fcc, dict):
+        return tool_choice
+    allowed = fcc.get("allowedFunctionNames")
+    if not isinstance(allowed, list) or not all(isinstance(n, str) for n in allowed):
+        return tool_choice
+    deduped = list(dict.fromkeys(allowed))
+    if len(deduped) == 1:
+        return ToolFunction(name=deduped[0])
+    return tool_choice
 
 
 def _normalize_google_tool_config_dict(tool_config: dict[str, Any]) -> dict[str, Any]:
@@ -459,11 +508,12 @@ class GoogleProvider:
         config_dict = dumped_config_arg if isinstance(dumped_config_arg, dict) else {}
 
         # Extract system instruction if present
-        system_instruction = request.get("system_instruction")
-        if system_instruction and hasattr(system_instruction, "parts"):
-            system_instruction = " ".join(
-                part.text for part in system_instruction.parts if hasattr(part, "text")
-            )
+        raw_system_instruction = request.get("system_instruction")
+        if raw_system_instruction is None:
+            raw_system_instruction = config_dict.get("systemInstruction")
+        if raw_system_instruction is None:
+            raw_system_instruction = config_dict.get("system_instruction")
+        system_instruction = _extract_google_system_instruction(raw_system_instruction)
 
         contents = request.get("contents", [])
         model_name = request.get("model", "unknown")
@@ -518,7 +568,10 @@ class GoogleProvider:
                     dumped_tool_config = _normalize_google_tool_config_dict(
                         dumped_tool_config
                     )
-                tool_choice = tool_choice_from_google_tool_config(dumped_tool_config)
+                tool_choice = _single_function_any_tool_choice(
+                    tool_choice_from_google_tool_config(dumped_tool_config),
+                    dumped_tool_config,
+                )
         except (BridgePolicyError, ValueError, TypeError, KeyError) as e:
             logger.warning(f"Failed to extract Google tool choice from request: {e}")
 

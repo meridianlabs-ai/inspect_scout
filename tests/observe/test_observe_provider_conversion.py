@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import subprocess
 import sys
@@ -13,14 +14,19 @@ import pytest
 from google import genai
 from google.genai import types as genai_types
 from inspect_ai.event import ModelEvent
-from inspect_ai.model import StopCategory, StopDetails
+from inspect_ai.model import ChatMessageSystem, StopCategory, StopDetails
 from inspect_ai.tool import ToolFunction
 from inspect_scout._observe.providers.google import GoogleProvider
 from inspect_scout._observe.providers.openai import (
     OpenAIChatStreamAccumulator,
     OpenAIProvider,
 )
-from openai.types.responses import Response
+from openai.types.responses import (
+    Response,
+    ResponseCreatedEvent,
+    ResponseErrorEvent,
+    ResponseFailedEvent,
+)
 from pydantic import BaseModel
 
 
@@ -91,6 +97,7 @@ async def test_google_installed_wrapper_extracts_sdk_config(
 
     client = genai.Client(api_key="test")
     sdk_config = genai_types.GenerateContentConfig(
+        system_instruction="be terse",
         tools=[
             genai_types.Tool(
                 function_declarations=[
@@ -126,6 +133,9 @@ async def test_google_installed_wrapper_extracts_sdk_config(
     assert len(captures) == 1
     event = await provider.build_event(captures[0])
     assert isinstance(event, ModelEvent)
+    assert len(event.input) == 1
+    assert isinstance(event.input[0], ChatMessageSystem)
+    assert event.input[0].text == "be terse"
     assert [t.name for t in event.tools] == ["get_weather", "computer"]
     assert event.tools[0].parameters.properties["city"].type == "string"
     assert event.tool_choice == ToolFunction(name="get_weather")
@@ -331,6 +341,136 @@ async def test_google_build_event_tool_choice(
 ) -> None:
     event = await _build_google_event({"config": {"tool_config": tool_config}})
     assert event.tool_choice == expected_choice
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allowed_names", "expected_choice"),
+    [
+        (["search"], ToolFunction(name="search")),
+        (["search", "search"], ToolFunction(name="search")),
+        (["search", "browse"], "any"),
+        ([], "any"),
+    ],
+    ids=["single", "deduped_single", "multiple", "empty"],
+)
+async def test_google_single_function_any_fallback_for_older_inspect_ai(
+    monkeypatch: pytest.MonkeyPatch,
+    allowed_names: list[str],
+    expected_choice: Any,
+) -> None:
+    """Single-function ANY maps to ToolFunction even when inspect_ai returns 'any' (0.3.295)."""
+    import inspect_ai.agent._bridge.google_api_impl as google_api_impl
+
+    monkeypatch.setattr(
+        google_api_impl,
+        "tool_choice_from_google_tool_config",
+        lambda _tool_config: "any",
+    )
+    tool_config = genai_types.ToolConfig(
+        function_calling_config=genai_types.FunctionCallingConfig(
+            mode=genai_types.FunctionCallingConfigMode.ANY,
+            allowed_function_names=allowed_names,
+        )
+    )
+    event = await _build_google_event({"config": {"tool_config": tool_config}})
+    assert event.tool_choice == expected_choice
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_extra", "expected_system"),
+    [
+        (
+            {
+                "config": genai_types.GenerateContentConfig(
+                    system_instruction="be terse"
+                )
+            },
+            "be terse",
+        ),
+        (
+            {
+                "config": genai_types.GenerateContentConfig(
+                    system_instruction=genai_types.Content(
+                        parts=[
+                            genai_types.Part(text="be terse"),
+                            genai_types.Part(text="use json"),
+                        ]
+                    )
+                )
+            },
+            "be terse use json",
+        ),
+        (
+            {
+                "config": genai_types.GenerateContentConfig(
+                    system_instruction=genai_types.Part(text="single part")
+                )
+            },
+            "single part",
+        ),
+        (
+            {
+                "config": genai_types.GenerateContentConfig(
+                    system_instruction=["first", "second"]
+                )
+            },
+            "first second",
+        ),
+        (
+            {
+                "config": genai_types.GenerateContentConfig(
+                    system_instruction=[
+                        genai_types.Part(text="p1"),
+                        genai_types.Part(text="p2"),
+                    ]
+                )
+            },
+            "p1 p2",
+        ),
+        (
+            {"config": {"systemInstruction": {"parts": [{"text": "from dict"}]}}},
+            "from dict",
+        ),
+        (
+            {"config": {"system_instruction": "snake dict"}},
+            "snake dict",
+        ),
+        (
+            {
+                "system_instruction": genai_types.Content(
+                    parts=[
+                        genai_types.Part(text="top level"),
+                        genai_types.Part(
+                            inline_data=genai_types.Blob(
+                                mime_type="text/plain", data=b"x"
+                            )
+                        ),
+                    ]
+                )
+            },
+            "top level",
+        ),
+    ],
+    ids=[
+        "config_str",
+        "config_content",
+        "config_part",
+        "config_list_str",
+        "config_list_part",
+        "dict_camel",
+        "dict_snake",
+        "top_level_content_with_non_text_part",
+    ],
+)
+async def test_google_build_event_system_instruction(
+    request_extra: dict[str, Any], expected_system: str
+) -> None:
+    event = await _build_google_event(request_extra)
+    assert len(event.input) == 1
+    assert isinstance(event.input[0], ChatMessageSystem)
+    assert event.input[0].text == expected_system
 
 
 @pytest.mark.asyncio
@@ -763,3 +903,341 @@ async def test_openai_responses_midstream_refusal_respects_status(
     choice = event.output.choices[0]
     assert choice.stop_reason == expected_stop
     assert choice.stop_details == expected_details
+
+
+# --------------------------------------------------------------------------- #
+# OpenAI Responses API: real SDK mocked-HTTP typed error events & failed bodies
+# --------------------------------------------------------------------------- #
+
+
+def _install_isolated_openai_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[OpenAIProvider, list[dict[str, Any]]]:
+    import openai.resources.chat.completions as chat_mod
+    import openai.resources.responses as resp_mod
+
+    for cls, attr in (
+        (chat_mod.Completions, "create"),
+        (chat_mod.AsyncCompletions, "create"),
+        (resp_mod.Responses, "create"),
+        (resp_mod.AsyncResponses, "create"),
+    ):
+        monkeypatch.setattr(cls, attr, getattr(cls, attr))
+
+    captures: list[dict[str, Any]] = []
+    provider = OpenAIProvider()
+    provider.install(captures.append)
+    return provider, captures
+
+
+def _responses_payload(
+    *,
+    status: str = "in_progress",
+    error: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": "resp_mock",
+        "object": "response",
+        "created_at": 1700000000,
+        "model": "gpt-5",
+        "output": [],
+        "parallel_tool_calls": False,
+        "tool_choice": "auto",
+        "tools": [],
+        "status": status,
+        "error": error,
+        "incomplete_details": None,
+        "instructions": None,
+        "max_output_tokens": None,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "metadata": {},
+    }
+
+
+def _sse_payload(events: list[dict[str, Any]]) -> bytes:
+    return "".join(
+        f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n" for ev in events
+    ).encode()
+
+
+RESPONSES_TYPED_STREAM_CASES = [
+    pytest.param(
+        [
+            {
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": _responses_payload(status="in_progress"),
+            },
+            {
+                "type": "error",
+                "sequence_number": 1,
+                "code": "bio_policy",
+                "message": "bio blocked",
+                "param": None,
+            },
+        ],
+        [ResponseCreatedEvent, ResponseErrorEvent],
+        "bio_policy",
+        "bio blocked",
+        "content_filter",
+        StopDetails(type="refusal", explanation="bio blocked"),
+        id="error_event_after_created",
+    ),
+    pytest.param(
+        [
+            {
+                "type": "error",
+                "sequence_number": 0,
+                "code": "cyber_policy",
+                "message": "cyber blocked",
+                "param": None,
+            },
+        ],
+        [ResponseErrorEvent],
+        "cyber_policy",
+        "cyber blocked",
+        "content_filter",
+        StopDetails(
+            type="refusal",
+            category="cyber",
+            explanation="cyber blocked",
+            categories=[StopCategory(category="cyber")],
+        ),
+        id="error_event_before_created",
+    ),
+    pytest.param(
+        [
+            {
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": _responses_payload(status="in_progress"),
+            },
+            {
+                "type": "response.failed",
+                "sequence_number": 1,
+                "response": _responses_payload(
+                    status="failed",
+                    error={"code": "invalid_prompt", "message": "prompt blocked"},
+                ),
+            },
+        ],
+        [ResponseCreatedEvent, ResponseFailedEvent],
+        "invalid_prompt",
+        "prompt blocked",
+        "content_filter",
+        StopDetails(type="refusal", explanation="prompt blocked"),
+        id="failed_event_refusal",
+    ),
+    pytest.param(
+        [
+            {
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": _responses_payload(status="in_progress"),
+            },
+            {
+                "type": "response.failed",
+                "sequence_number": 1,
+                "response": _responses_payload(
+                    status="failed",
+                    error={"code": "server_error", "message": "internal error"},
+                ),
+            },
+        ],
+        [ResponseCreatedEvent, ResponseFailedEvent],
+        "server_error",
+        "internal error",
+        "unknown",
+        None,
+        id="failed_event_server_error",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "sse_events",
+        "expected_types",
+        "expected_code",
+        "expected_msg",
+        "expected_stop",
+        "expected_details",
+    ),
+    RESPONSES_TYPED_STREAM_CASES,
+)
+async def test_openai_responses_sync_stream_typed_errors_over_mocked_http(
+    monkeypatch: pytest.MonkeyPatch,
+    sse_events: list[dict[str, Any]],
+    expected_types: list[type[Any]],
+    expected_code: str,
+    expected_msg: str,
+    expected_stop: str,
+    expected_details: StopDetails | None,
+) -> None:
+    """Real OpenAI sync SDK stream yields typed error/failed events unchanged while observe maps them."""
+    provider, captures = _install_isolated_openai_provider(monkeypatch)
+    body = _sse_payload(sse_events)
+    transport = httpx2.MockTransport(
+        lambda _req: httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=body
+        )
+    )
+    client = openai.OpenAI(
+        api_key="test", http_client=httpx2.Client(transport=transport)
+    )
+
+    with client.responses.create(model="gpt-5", input="hi", stream=True) as stream:
+        received = list(stream)
+
+    assert [type(ev) for ev in received] == expected_types
+    assert len(captures) == 1
+    event = await provider.build_event(captures[0])
+    assert isinstance(event, ModelEvent)
+    assert event.error is not None
+    assert expected_code in event.error
+    assert expected_msg in event.error
+    choice = event.output.choices[0]
+    assert choice.stop_reason == expected_stop
+    assert choice.stop_details == expected_details
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "sse_events",
+        "expected_types",
+        "expected_code",
+        "expected_msg",
+        "expected_stop",
+        "expected_details",
+    ),
+    RESPONSES_TYPED_STREAM_CASES,
+)
+async def test_openai_responses_async_stream_typed_errors_over_mocked_http(
+    monkeypatch: pytest.MonkeyPatch,
+    sse_events: list[dict[str, Any]],
+    expected_types: list[type[Any]],
+    expected_code: str,
+    expected_msg: str,
+    expected_stop: str,
+    expected_details: StopDetails | None,
+) -> None:
+    """Real OpenAI async SDK stream yields typed error/failed events unchanged while observe maps them."""
+    provider, captures = _install_isolated_openai_provider(monkeypatch)
+    body = _sse_payload(sse_events)
+    transport = httpx2.MockTransport(
+        lambda _req: httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=body
+        )
+    )
+    client = openai.AsyncOpenAI(
+        api_key="test", http_client=httpx2.AsyncClient(transport=transport)
+    )
+
+    stream = await client.responses.create(model="gpt-5", input="hi", stream=True)
+    async with stream as s:
+        received = [ev async for ev in s]
+
+    assert [type(ev) for ev in received] == expected_types
+    assert len(captures) == 1
+    event = await provider.build_event(captures[0])
+    assert isinstance(event, ModelEvent)
+    assert event.error is not None
+    assert expected_code in event.error
+    assert expected_msg in event.error
+    choice = event.output.choices[0]
+    assert choice.stop_reason == expected_stop
+    assert choice.stop_details == expected_details
+
+
+RESPONSES_NON_STREAM_FAILED_CASES = [
+    pytest.param(
+        "bio_policy",
+        "bio blocked",
+        "content_filter",
+        StopDetails(type="refusal", explanation="bio blocked"),
+        id="bio_policy",
+    ),
+    pytest.param(
+        "context_length_exceeded",
+        "context too long",
+        "model_length",
+        None,
+        id="context_length_exceeded",
+    ),
+    pytest.param(
+        "server_error",
+        "internal error",
+        "unknown",
+        None,
+        id="server_error",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_code", "error_msg", "expected_stop", "expected_details"),
+    RESPONSES_NON_STREAM_FAILED_CASES,
+)
+async def test_openai_responses_non_stream_failed_over_mocked_http(
+    monkeypatch: pytest.MonkeyPatch,
+    error_code: str,
+    error_msg: str,
+    expected_stop: str,
+    expected_details: StopDetails | None,
+) -> None:
+    """Real OpenAI sync and async SDK non-streaming failed Responses stay untouched for callers while observe maps them."""
+    provider, captures = _install_isolated_openai_provider(monkeypatch)
+    payload = _responses_payload(
+        status="failed", error={"code": error_code, "message": error_msg}
+    )
+
+    sync_client = openai.OpenAI(
+        api_key="test",
+        http_client=httpx2.Client(
+            transport=httpx2.MockTransport(
+                lambda _req: httpx2.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    json=payload,
+                )
+            )
+        ),
+    )
+    sync_resp = sync_client.responses.create(model="gpt-5", input="hi")
+    assert isinstance(sync_resp, Response)
+    assert sync_resp.status == "failed"
+    assert sync_resp.error is not None
+    assert sync_resp.error.code == error_code
+
+    async_client = openai.AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(
+                lambda _req: httpx2.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    json=payload,
+                )
+            )
+        ),
+    )
+    async_resp = await async_client.responses.create(model="gpt-5", input="hi")
+    assert isinstance(async_resp, Response)
+    assert async_resp.status == "failed"
+    assert async_resp.error is not None
+    assert async_resp.error.code == error_code
+
+    assert len(captures) == 2
+    for captured in captures:
+        event = await provider.build_event(captured)
+        assert isinstance(event, ModelEvent)
+        assert event.error is not None
+        assert error_code in event.error
+        assert error_msg in event.error
+        choice = event.output.choices[0]
+        assert choice.stop_reason == expected_stop
+        assert choice.stop_details == expected_details

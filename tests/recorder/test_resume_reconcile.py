@@ -495,3 +495,97 @@ async def test_failure_recorded_as_the_scan_is_cancelled_is_counted(
     await _record(resumed, "f1", 1)
     status = await FileRecorder.sync(await a.location(), complete=True)
     assert _counts(status.summary) == dict(scans=2, results=2, unscored=0, errors=0)
+
+
+@pytest.mark.asyncio
+async def test_retry_that_records_nothing_keeps_the_failed_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The live display, which reports to its own copy, matches the stored summary."""
+    machines = _Machines(tmp_path, monkeypatch)
+    a = await _start(machines, tmp_path)
+    location = await a.location()
+    for transcript_id in ("t1", "t2", "t3"):
+        await _record(a, transcript_id, 1)
+    await _record(a, "f1", None)
+    await FileRecorder.sync(location, complete=False)
+
+    resumed = await machines.resume("A", location)
+    display = await resumed.summary()
+    await resumed.record(_transcript("f1"), SCANNER, [], None)
+    display._report(_transcript("f1"), SCANNER, [], None)
+    status = await FileRecorder.sync(location, complete=False)
+    assert _counts(status.summary) == dict(scans=4, results=3, unscored=0, errors=1)
+    assert _counts(display) == _counts(status.summary)
+
+    # a later retry that does return results still replaces the attempt
+    reports = [_report("f1", Result(value=1))]
+    await resumed.record(_transcript("f1"), SCANNER, reports, None)
+    display._report(_transcript("f1"), SCANNER, reports, None)
+    status = await FileRecorder.sync(location, complete=True)
+    assert _counts(status.summary) == dict(scans=4, results=4, unscored=0, errors=0)
+    assert _counts(display) == _counts(status.summary)
+
+
+@pytest.mark.asyncio
+async def test_resume_reads_values_only_from_row_groups_with_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed attempt's rows are all found, even in more than one row group."""
+    machines = _Machines(tmp_path, monkeypatch)
+    machines.use("A")
+    recorder = FileRecorder()
+    await recorder.init(
+        ScanSpec(scan_name="groups", scanners={SCANNER: ScannerSpec(name="test")}),
+        "memory://scans",
+    )
+    location = await recorder.location()
+    results = f"{location}/{SCANNER}.parquet"
+    try:
+        # 20 row groups of 100 rows; "f" has a result in one and its error in the next
+        rows, group_rows, last = 2_000, 100, 1_000
+        transcript_ids = [f"t{i}" for i in range(rows)]
+        transcript_ids[last - 1] = transcript_ids[last] = "f"
+        values = [secrets.token_hex(1_000) for _ in range(rows)]
+        table = pa.table(
+            {
+                "transcript_id": transcript_ids,
+                "value": [None if i == last else v for i, v in enumerate(values)],
+                "value_type": [None if i == last else "string" for i in range(rows)],
+                "scan_error": ["failed" if i == last else None for i in range(rows)],
+            }
+        )
+        with file(results, "wb") as f:
+            pq.write_table(table, f, row_group_size=group_rows, compression="none")
+        summary = Summary(complete=False, scanners=[SCANNER])
+        summary[SCANNER].scans = rows - 1
+        summary[SCANNER].results = rows - 1
+        summary[SCANNER].errors = 1
+        with file(f"{location}/_summary.json", "wb") as f:
+            f.write(summary.model_dump_json().encode())
+        size = filesystem(results).info(results).size
+        with file(results, "rb") as f:
+            memory_file = type(f)
+
+        read = 0
+        original = memory_file.read
+
+        def counting_read(self: Any, n: int = -1) -> bytes:
+            nonlocal read
+            data = original(self, n)
+            read += len(data)
+            return data
+
+        monkeypatch.setattr(memory_file, "read", counting_read)
+        resumed = await machines.resume("B", location)
+        # two of the 20 row groups' values
+        assert 0 < read < size / 5
+
+        await resumed.record(
+            _transcript("f"), SCANNER, [_report("f", Result(value=1))], None
+        )
+        assert _counts(await resumed.summary()) == dict(
+            scans=rows - 1, results=rows - 1, unscored=0, errors=0
+        )
+    finally:
+        filesystem(location).rm(location, recursive=True)

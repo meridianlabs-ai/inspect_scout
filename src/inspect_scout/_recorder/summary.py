@@ -127,6 +127,15 @@ class Summary(BaseModel):
         results: Sequence[ResultReport],
         metrics: dict[str, dict[str, float]] | None,
     ) -> None:
+        # a retry that returned nothing records nothing, so the transcript's
+        # earlier attempt still stands (as in the recorded results)
+        if (
+            not results
+            and self._earlier_attempts
+            and (transcript.transcript_id, scanner) in self._earlier_attempts
+        ):
+            return
+
         # Collect validation entries from results
         new_entries: list[ValidationEntry] = []
         agg_results = 0
@@ -209,8 +218,8 @@ class Summary(BaseModel):
     ) -> None:
         """Have each retry replace its transcript's earlier attempt in the counts.
 
-        An attempt stays counted until its retry is reported, so a resume that
-        stops early still counts the attempts it didn't get to.
+        An attempt stays counted until its retry reports results, so a resume
+        that stops early still counts the attempts it didn't get to.
         """
         self._earlier_attempts = dict(earlier_attempts)
 

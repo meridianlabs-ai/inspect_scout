@@ -31,7 +31,9 @@ from .mocks import (
 )
 
 
-def _tool_round_trip_span(system: str, response: Any = "Sunny") -> dict[str, Any]:
+def _tool_round_trip_span(
+    system: str, response: Any = "Sunny", response_key: str = "response"
+) -> dict[str, Any]:
     input_messages = [
         {"role": "user", "parts": [{"type": "text", "content": "Weather?"}]},
         {
@@ -48,7 +50,7 @@ def _tool_round_trip_span(system: str, response: Any = "Sunny") -> dict[str, Any
         {
             "role": "user",
             "parts": [
-                {"type": "tool_call_response", "id": "toolu_1", "response": response}
+                {"type": "tool_call_response", "id": "toolu_1", response_key: response}
             ],
         },
     ]
@@ -244,6 +246,11 @@ class TestExtractInputMessages:
                 ],
                 id="malformed-blob",
             ),
+            pytest.param(
+                [{"type": "text", "content": "Sunny", "score": 1}],
+                [ContentText(text='{"type": "text", "content": "Sunny", "score": 1}')],
+                id="text-with-other-fields",
+            ),
             pytest.param([], [], id="empty"),
         ],
     )
@@ -258,6 +265,35 @@ class TestExtractInputMessages:
         assert isinstance(tool, ChatMessageTool)
         assert tool.tool_call_id == "toolu_1"
         assert tool.content == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "response_key,value",
+        [
+            pytest.param("response", ["red", "blue"], id="strings"),
+            pytest.param("response", [{"type": "fruit", "name": "fig"}], id="rows"),
+            pytest.param(
+                "response", [{"type": "text", "content": "red"}, "blue"], id="mixed"
+            ),
+            pytest.param("result", ["red", "blue"], id="pydantic-ai-strings"),
+            pytest.param(
+                "result",
+                [{"type": "text", "content": "red"}],
+                id="pydantic-ai-rows-like-parts",
+            ),
+            pytest.param("result", [], id="pydantic-ai-empty"),
+        ],
+    )
+    async def test_extract_anthropic_ordinary_list_result(
+        self, response_key: str, value: list[Any]
+    ) -> None:
+        """A list that isn't message parts stays one value (Pydantic AI on Claude)."""
+        span = _tool_round_trip_span("anthropic", value, response_key)
+        messages = await extract_input_messages(span, Instrumentor.ANTHROPIC)
+
+        tool = messages[2]
+        assert isinstance(tool, ChatMessageTool)
+        assert tool.content == str(value)
 
     @pytest.mark.asyncio
     async def test_empty_span_returns_empty_list(self) -> None:

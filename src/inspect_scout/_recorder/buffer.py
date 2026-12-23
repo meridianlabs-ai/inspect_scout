@@ -126,6 +126,7 @@ class RecorderBuffer:
         """
         self._buffer_dir = RecorderBuffer.buffer_dir(scan_location)
         self._buffer_dir.mkdir(parents=True, exist_ok=True)
+        move_older_buffer_files(self._buffer_dir)
         self._spec = spec
         self._pool_dedup = pool_dedup
 
@@ -671,6 +672,43 @@ def cleanup_buffer_dir(buffer_dir: UPath) -> None:
     # drop the in-process shared `_BufferState` so a future buffer for
     # this dir re-reads disk instead of keeping stale `Summary` state
     _invalidate_buffer_state(buffer_dir)
+
+
+def move_older_buffer_files(buffer_dir: UPath) -> None:
+    """Move files an older version buffered into their scanner's current dir.
+
+    Older versions named the dir `scanner=<readable>`, which two scanners
+    could share; each file's `scanner_key` names its exact scanner. The newer
+    of two files for one transcript wins. The old dirs stay: a process still
+    running an older version may write to them.
+    """
+    for older in buffer_dir.glob("scanner=*"):
+        if "~" in older.name:
+            continue
+        for path in older.glob("*.parquet"):
+            try:
+                keys = pq.read_table(path.as_posix(), columns=["scanner_key"])
+                scanners = set(keys["scanner_key"].to_pylist())
+            except FileNotFoundError:
+                continue  # another process moved it first
+            except Exception as ex:
+                raise RuntimeError(f"Cannot read older buffer file {path}") from ex
+            scanner = next(iter(scanners)) if len(scanners) == 1 else None
+            if not isinstance(scanner, str):
+                raise RuntimeError(
+                    f"Cannot attribute older buffer file {path} to one scanner "
+                    f"(scanner_key values: {sorted(map(str, scanners))})"
+                )
+            target = buffer_dir / f"scanner={_sanitize_component(scanner)}"
+            target.mkdir(exist_ok=True)
+            dest = target / path.name
+            try:
+                if dest.exists() and dest.stat().st_mtime >= path.stat().st_mtime:
+                    path.unlink()
+                else:
+                    os.replace(path.as_posix(), dest.as_posix())
+            except FileNotFoundError:
+                continue  # another process moved it first
 
 
 def _sanitize_component(name: str) -> str:

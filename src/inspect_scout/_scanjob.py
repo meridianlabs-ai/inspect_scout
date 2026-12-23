@@ -2,7 +2,7 @@ import copy
 import inspect
 import re
 from collections.abc import Set
-from functools import wraps
+from functools import cache, wraps
 from itertools import count
 from pathlib import Path
 from typing import (
@@ -56,7 +56,7 @@ from inspect_scout._validation.validation import validation_set
 
 from ._concurrency import _mp_common
 from ._recorder.buffer import sanitize_component
-from ._scanner.scanner import Scanner, scanner_create, scanner_file
+from ._scanner.scanner import Scanner, scanner_create, scanner_file, scanner_version
 from ._transcript.transcripts import Transcripts
 
 _Entry = TypeVar("_Entry")
@@ -247,6 +247,9 @@ class ScanJob:
             job_scanners[name] = scanner
             job_names[name] = given_name
 
+        # Project scanners get numbers clear of the names that are stored, not
+        # of job names that were renumbered, so a re-run finds the same numbers.
+        taken = {_storage_key(name) for name in [*job_scanners, *project]}
         # A project key belongs to its own entry, so another entry never reuses it.
         own_identities = {
             name: _scanner_identity(scanner)
@@ -664,25 +667,14 @@ def safe_scanner_name(scanner: str, max_length: int = 55) -> str:
 
 
 def _numbered_name(name: str, taken: set[str], reusable: Set[str] = frozenset()) -> str:
-    # A name this entry already has wins over a lower number that is free.
-    numbers = (
-        int(match.group(1))
-        for match in (
-            re.fullmatch(rf"{re.escape(name)}_([1-9][0-9]*)", r) for r in reusable
-        )
-        if match
-    )
-    reused = min(numbers, default=None)
-    if reused is not None:
-        return f"{name}_{reused}"
-
     return next(
         numbered
         for numbered in (f"{name}_{number}" for number in count(1))
-        if _storage_key(numbered) not in taken
+        if _storage_key(numbered) not in taken or numbered in reusable
     )
 
 
+@cache
 def _storage_key(name: str) -> str:
     """Key of the files that store a scanner's results, as compared on any filesystem."""
     return sanitize_component(name).lower()
@@ -691,6 +683,7 @@ def _storage_key(name: str) -> str:
 class _ScannerIdentity(NamedTuple):
     name: str
     file: str | None
+    version: int
     params: dict[str, Any]
 
 
@@ -698,6 +691,7 @@ def _scanner_identity(scanner: Scanner[Any]) -> _ScannerIdentity:
     return _ScannerIdentity(
         name=registry_log_name(scanner),
         file=scanner_file(scanner),
+        version=scanner_version(scanner),
         params=registry_params(scanner),
     )
 

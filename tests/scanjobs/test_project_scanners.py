@@ -1,6 +1,7 @@
 import asyncio
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
@@ -8,6 +9,7 @@ from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model import ChatMessageUser
 from inspect_scout import (
     ScanJobConfig,
+    Scanner,
     Status,
     Transcript,
     grep_scanner,
@@ -17,6 +19,8 @@ from inspect_scout import (
     transcripts_from,
 )
 from inspect_scout._cli.main import scout
+from inspect_scout._scancontext import scanners_from_spec_dict
+from inspect_scout._scanspec import ScannerSpec
 
 SCANNERS = """\
 from inspect_scout import Result, Scanner, Transcript, scanner
@@ -102,7 +106,7 @@ def _keyed(*scanners: tuple[str, str], file: str = "scanners.py") -> str:
     )
 
 
-def _rescan(scanners: ScanJobConfig) -> Status:
+def _rescan(scanners: ScanJobConfig | dict[str, Scanner[Any]]) -> Status:
     return scan(
         scanners=scanners,
         transcripts=transcripts_from("transcripts"),
@@ -307,39 +311,104 @@ def test_job_replaces_both_case_spellings(
 
 
 @pytest.mark.parametrize(
-    ("project", "job"),
+    ("project", "job", "expected"),
     [
         pytest.param(
             _keyed(("Tagged", "a"), ("tagged", "b"), ("tagged_1", "b")) + "worklist:\n"
             "  - {scanner: tagged, transcripts: [t1]}\n"
             "  - {scanner: tagged_1, transcripts: [t2]}\n",
             {"other": "job"},
+            {"tagged_2": "t1=b", "tagged_1": "t2=b"},
             id="project-key-like-a-number",
+        ),
+        pytest.param(
+            _listed(("tagged", "a"), ("tagged", "b")) + "worklist:\n"
+            "  - {scanner: tagged_2, transcripts: [t1]}\n"
+            "  - {scanner: tagged_9, transcripts: [t2]}\n",
+            {"tagged_9": "b"},
+            {"tagged_2": "t1=b", "tagged_9": "t2=b"},
+            id="job-key-like-a-later-number",
         ),
         pytest.param(
             _keyed(("Tagged", "a"), ("tagged", "b")),
             {"tagged_1": "c", "tagged-1": "d"},
+            {
+                "Tagged": "t1=a t2=a",
+                "tagged_1": "t1=b t2=b",
+                "tagged_1_1": "t1=c t2=c",
+                "tagged_1_2": "t1=d t2=d",
+            },
             id="number-the-job-gave-up",
         ),
         pytest.param(
             _keyed(("Tagged", "a"), ("tagged", "b"), ("tagged/1", "c")),
             {"other": "job"},
+            {
+                "Tagged": "t1=a t2=a",
+                "tagged_2": "t1=b t2=b",
+                "tagged/1": "t1=c t2=c",
+                "other": "t1=job t2=job",
+            },
             id="number-whose-results-path-another-name-uses",
         ),
     ],
 )
 def test_scan_again_keeps_each_scanner_and_its_results(
-    project: str, job: dict[str, str]
+    project: str, job: dict[str, str], expected: dict[str, str]
 ) -> None:
     Path("scout.yaml").write_text(project)
     first = _rescan(_job_config(job))
     again = _rescan(ScanJobConfig(scanners=first.spec.scanners))
     third = _rescan(ScanJobConfig(scanners=again.spec.scanners))
 
+    assert [_results(status.location) for status in (first, again, third)] == [
+        expected
+    ] * 3
     assert _params(again) == _params(first)
     assert _params(third) == _params(first)
-    assert _results(again.location) == _results(first.location)
-    assert _results(third.location) == _results(first.location)
+
+
+VERSIONED = """\
+from pathlib import Path
+
+from inspect_scout import Result, Scanner, Transcript, scanner
+
+VERSION = int(Path("version.txt").read_text())
+
+
+@scanner(messages="all", version=VERSION)
+def tagged(tag: str) -> Scanner[Transcript]:
+    async def scan(transcript: Transcript) -> Result:
+        return Result(value=f"v{VERSION}-{tag}")
+
+    return scan
+"""
+
+
+def test_job_scanner_from_an_earlier_version_of_a_project_scanner() -> None:
+    Path("versioned.py").write_text(VERSIONED)
+    Path("version.txt").write_text("1")
+    earlier = scanners_from_spec_dict(
+        {
+            "tagged_1": ScannerSpec(
+                name="tagged", file="versioned.py", params={"tag": "a"}
+            )
+        }
+    )
+    Path("version.txt").write_text("2")
+    Path("scout.yaml").write_text(
+        "scanners:\n"
+        "  - {name: tagged, file: versioned.py, params: {tag: a}}\n"
+        "  - {name: tagged, file: versioned.py, params: {tag: b}}\n"
+    )
+
+    status = _rescan(earlier)
+
+    assert _results(status.location) == {
+        "tagged_1": "t1=v1-a t2=v1-a",
+        "tagged_2": "t1=v2-a t2=v2-a",
+        "tagged_3": "t1=v2-b t2=v2-b",
+    }
 
 
 THREE_LISTED = _listed(("tagged", "a"), ("tagged", "b"), ("tagged", "c"))

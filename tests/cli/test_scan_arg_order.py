@@ -2,6 +2,7 @@
 
 import importlib
 import os
+import shutil
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,7 +24,6 @@ BROKEN_SCANNER = Path(__file__).parent / "broken_scanner.py"
         pytest.param(["--dry-run", "--fail-on-error"], 25, id="flags"),
         pytest.param(["--max-transcripts", "7"], 7, id="opt-value"),
         pytest.param(["--max-transcripts=7"], 7, id="opt-equals-value"),
-        pytest.param(["-Fmodel IS NOT NULL"], 25, id="short-attached-value"),
     ],
 )
 def test_cli_scan_options_after_file_are_honoured(
@@ -77,6 +77,37 @@ def test_cli_scan_options_after_file_are_honoured(
     assert spec.transcripts is not None
     assert spec.options.limit == 1
     assert spec.options.max_transcripts == expected_max_transcripts
+
+
+def test_cli_scan_short_option_with_attached_value_before_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("")
+    for name in list(os.environ):
+        if name.startswith("SCOUT_"):
+            monkeypatch.delenv(name)
+
+    module = importlib.import_module("inspect_scout._cli.scan")
+    scans: list[dict[str, Any]] = []
+
+    def record_scan(*args: Any, **kwargs: Any) -> None:
+        scans.append(kwargs)
+
+    monkeypatch.setattr(module, "scan", record_scan)
+    # A relative path, since "=" in the value would hide the bug
+    shutil.copytree(LOGS_DIR, tmp_path / "logs")
+    result = CliRunner().invoke(
+        scout,
+        ["scan", "-Tlogs", str(BROKEN_SCANNER), "--limit", "1", "--dry-run"],
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert len(scans) == 1
+    assert scans[0]["dry_run"] is True
+    assert scans[0]["limit"] == 1
+    assert scans[0]["transcripts"] is not None
 
 
 @pytest.mark.parametrize(

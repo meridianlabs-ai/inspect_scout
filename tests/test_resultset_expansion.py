@@ -799,3 +799,214 @@ def test_resultset_expansion_handles_pyarrow_all_na_with_numeric_target() -> Non
     # Must not raise.
     result = _expand_resultset_rows(df)
     assert len(result) == 2
+
+
+def test_duckdb_resultset_infers_value_type_for_all_types() -> None:
+    """scan_results_db() infers value_type from JSON value when Result.type is unset."""
+
+    @scanner(name="all_types_rs", messages="all")
+    def all_types_rs() -> Scanner[Transcript]:
+        async def run(transcript: Transcript) -> list[Result]:
+            return [
+                Result(label="bool_true", value=True),
+                Result(label="bool_false", value=False),
+                Result(label="pos_int", value=42),
+                Result(label="neg_int", value=-7),
+                Result(label="float_val", value=3.5),
+                Result(label="str_val", value="hello"),
+                Result(label="arr_val", value=[1, 2]),
+                Result(label="obj_val", value={"k": "v"}),
+                Result(label="none_val", value=None),
+                Result(label="explicit_type", value=True, type="custom"),
+            ]
+
+        return run
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        status = scan(
+            scanners=[all_types_rs()],
+            transcripts=transcripts_from(LOGS_DIR),
+            scans=tmpdir,
+            limit=1,
+            max_processes=1,
+        )
+        results_db = scan_results_db(status.location)
+        try:
+            rows = results_db.conn.execute(
+                "SELECT label, value_type FROM all_types_rs"
+            ).fetchall()
+        finally:
+            results_db.conn.close()
+
+        assert dict(rows) == {
+            "bool_true": "boolean",
+            "bool_false": "boolean",
+            "pos_int": "number",
+            "neg_int": "number",
+            "float_val": "number",
+            "str_val": "string",
+            "arr_val": "array",
+            "obj_val": "object",
+            "none_val": "null",
+            "explicit_type": "custom",
+        }
+
+
+def test_duckdb_resultset_null_metadata_is_valid_json() -> None:
+    """scan_results_db() emits '{}' (not '{{}}') when expanded result metadata is absent."""
+
+    @scanner(name="meta_rs", messages="all")
+    def meta_rs() -> Scanner[Transcript]:
+        async def run(transcript: Transcript) -> list[Result]:
+            return [
+                Result(label="no_meta", value=1),
+                Result(label="empty_meta", value=2, metadata={}),
+                Result(label="with_meta", value=3, metadata={"k": "v"}),
+            ]
+
+        return run
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        status = scan(
+            scanners=[meta_rs()],
+            transcripts=transcripts_from(LOGS_DIR),
+            scans=tmpdir,
+            limit=1,
+            max_processes=1,
+        )
+        results_db = scan_results_db(status.location)
+        try:
+            rows = dict(
+                results_db.conn.execute(
+                    "SELECT label, metadata FROM meta_rs"
+                ).fetchall()
+            )
+        finally:
+            results_db.conn.close()
+
+        assert rows["no_meta"] == "{}"
+        assert rows["empty_meta"] == "{}"
+        assert json.loads(rows["no_meta"]) == {}
+        assert json.loads(rows["empty_meta"]) == {}
+        assert json.loads(rows["with_meta"]) == {"k": "v"}
+
+
+def _first_transcript_ids(n: int) -> list[str]:
+    import asyncio
+
+    async def _read() -> list[str]:
+        async with transcripts_from(LOGS_DIR).reader() as tr:
+            return [info.transcript_id async for info in tr.index()][:n]
+
+    return asyncio.run(_read())
+
+
+def test_duckdb_resultset_nulls_validation_columns() -> None:
+    """scan_results_db() NULLs parent validation_* columns on expanded resultset rows."""
+    from inspect_scout import ValidationCase, ValidationSet
+
+    @scanner(name="validated_rs", messages="all")
+    def validated_rs() -> Scanner[Transcript]:
+        async def run(transcript: Transcript) -> list[Result]:
+            return [
+                Result(label="a", value=True),
+                Result(label="b", value=False),
+            ]
+
+        return run
+
+    tid = _first_transcript_ids(1)[0]
+    validation = ValidationSet(
+        cases=[ValidationCase(id=tid, labels={"a": True, "b": False})]
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        status = scan(
+            scanners=[validated_rs()],
+            transcripts=transcripts_from(LOGS_DIR),
+            validation={"validated_rs": validation},
+            scans=tmpdir,
+            limit=1,
+            max_processes=1,
+        )
+
+        # Expanded rows (rows="results") must NULL out all validation_* columns
+        db_results = scan_results_db(status.location, rows="results")
+        try:
+            df_results = db_results.conn.execute("SELECT * FROM validated_rs").fetchdf()
+        finally:
+            db_results.conn.close()
+
+        assert len(df_results) == 2
+        val_cols = [c for c in df_results.columns if c.startswith("validation_")]
+        assert "validation_target" in val_cols
+        assert "validation_result" in val_cols
+        assert "validation_result_a" in val_cols
+        assert "validation_result_b" in val_cols
+        for col in val_cols:
+            assert df_results[col].isna().all(), f"{col} leaked onto expanded rows"
+
+        # Unexpanded row (rows="transcripts") still keeps parent validation columns
+        db_tx = scan_results_db(status.location, rows="transcripts")
+        try:
+            df_tx = db_tx.conn.execute("SELECT * FROM validated_rs").fetchdf()
+        finally:
+            db_tx.conn.close()
+
+        assert len(df_tx) == 1
+        assert df_tx["validation_target"].notna().all()
+        assert df_tx["validation_result"].notna().all()
+        assert bool(df_tx["validation_result_a"].iloc[0]) is True
+        assert bool(df_tx["validation_result_b"].iloc[0]) is True
+
+
+def test_duckdb_mixed_scalar_and_resultset_keeps_scalar_validation() -> None:
+    """In a scanner with both scalar and resultset rows, only expanded rows NULL validation_*."""
+    from inspect_scout import ValidationCase, ValidationSet
+
+    @scanner(name="mixed_val_scanner", messages="all")
+    def mixed_val_scanner() -> Scanner[Transcript]:
+        seen = 0
+
+        async def run(transcript: Transcript) -> Result | list[Result]:
+            nonlocal seen
+            seen += 1
+            if seen == 1:
+                return Result(value=True, explanation="scalar row")
+            return [Result(label="a", value=True), Result(label="b", value=False)]
+
+        return run
+
+    tids = _first_transcript_ids(2)
+    assert len(tids) == 2
+
+    validation = ValidationSet(
+        cases=[
+            ValidationCase(id=tids[0], target=True),
+            ValidationCase(id=tids[1], target=True),
+        ]
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        status = scan(
+            scanners=[mixed_val_scanner()],
+            transcripts=transcripts_from(LOGS_DIR),
+            validation={"mixed_val_scanner": validation},
+            scans=tmpdir,
+            limit=2,
+            max_processes=1,
+        )
+        db = scan_results_db(status.location, rows="results")
+        try:
+            df = db.conn.execute("SELECT * FROM mixed_val_scanner").fetchdf()
+        finally:
+            db.conn.close()
+
+        scalar_rows = df[df["label"].isna()]
+        expanded_rows = df[df["label"].notna()]
+        assert len(scalar_rows) == 1
+        assert len(expanded_rows) == 2
+        assert scalar_rows["validation_target"].notna().all()
+        assert scalar_rows["validation_result"].notna().all()
+        assert expanded_rows["validation_target"].isna().all()
+        assert expanded_rows["validation_result"].isna().all()

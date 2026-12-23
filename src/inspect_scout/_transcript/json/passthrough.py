@@ -21,8 +21,9 @@ from inspect_ai.event._pool import (
 )
 from pydantic import JsonValue
 
+from ..._util import constants as constants_mod
 from ..._util._json import to_json_bytes_compact
-from ..types import Transcript, TranscriptInfo
+from ..types import Transcript, TranscriptInfo, TranscriptTooLargeToRecordError
 from ..util import LazyJSONDict, merge_metadata
 from .pool import slice_positions
 from .reducer import ATTACHMENT_REF_JSON_BYTES
@@ -176,6 +177,9 @@ def pooled_passthrough(
             )
         emit('],"timelines":[]}')
 
+        if len(envelope) > constants_mod.RECORD_CELL_MAX_BYTES:
+            raise TranscriptTooLargeToRecordError("input", len(envelope))
+
         envelope_json = envelope.read()
     finally:
         envelope.close()
@@ -241,6 +245,10 @@ def _emit_input_data(
             spool.write(b"}")
 
         spool.write(b"}")
+
+        if len(spool) > constants_mod.RECORD_CELL_MAX_BYTES:
+            raise TranscriptTooLargeToRecordError("input_data", len(spool))
+
         return spool.read()
     finally:
         spool.close()

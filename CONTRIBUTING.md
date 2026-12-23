@@ -123,9 +123,13 @@ merged commit types, opens a release PR that updates the changelog and version, 
 merging that PR tags the release; the publishes (PyPI and the npm viewer lib) then
 run once a maintainer approves each deployment.
 
-The npm publish job refuses a tarball with a member outside `package/`, a `..`
+The npm publish job refuses an artifact that holds anything besides one regular
+`.tgz` file, copies that file to a fixed path of its own, and checks and publishes
+the copy. It also refuses a tarball with a member outside `package/`, a `..`
 component, a duplicate member or a second `package.json`, and a manifest that sets
-`publishConfig` or `tag`; it always passes the npm registry to `npm publish`.
+`publishConfig` or `tag`. Before uploading, the job checks that npm's dry-run
+reports the verified package name and version. Both commands set the default and
+`@meridianlabs` registries to `https://registry.npmjs.org/`.
 
 Choose the type deliberately — `feat:` and `fix:` drive the version bump and
 headline the release notes:

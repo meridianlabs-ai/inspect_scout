@@ -4626,6 +4626,32 @@
         "title": "InputField",
         "type": "object"
       },
+      "InputReferenceError": {
+        "description": "Why a reference row's input is not shown.",
+        "properties": {
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "reason": {
+            "enum": [
+              "not_resolved",
+              "forbidden",
+              "not_found",
+              "too_large",
+              "unavailable"
+            ],
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "message"
+        ],
+        "title": "InputReferenceError",
+        "type": "object"
+      },
       "InterruptEvent": {
         "description": "Records that an agent's turn or sample was cut short.\n\nEmitted in three cases:\n\n- ``source=\"user_cancel\"`` \u2014 an ACP client (e.g. an editor or TUI)\n  called ``session/cancel`` while a turn was in flight.\n- ``source=\"limit\"`` \u2014 a sample-level limit (tokens, time, cost,\n  messages) tripped during execution.\n- ``source=\"system\"`` \u2014 the eval is shutting down for an external\n  reason and is cancelling active samples.\n\nThe ``interrupted`` field records what was running at the moment\nthe cancel reached the cancel scope. ``interrupted_tool_call_id``\nand ``interrupted_model_event_id`` give cross-references when\napplicable so downstream consumers can correlate this event with\nthe in-flight ``ToolEvent`` or ``ModelEvent``.",
         "properties": {
@@ -8658,6 +8684,15 @@
             "title": "Max Transcripts",
             "type": "integer"
           },
+          "record_input": {
+            "default": "copy",
+            "enum": [
+              "copy",
+              "reference"
+            ],
+            "title": "Record Input",
+            "type": "string"
+          },
           "results_buffer": {
             "anyOf": [
               {
@@ -8685,7 +8720,8 @@
           }
         },
         "required": [
-          "max_transcripts"
+          "max_transcripts",
+          "record_input"
         ],
         "title": "ScanOptions",
         "type": "object"
@@ -9418,6 +9454,9 @@
                   "$ref": "#/components/schemas/Timeline"
                 },
                 "type": "array"
+              },
+              {
+                "type": "null"
               }
             ],
             "title": "Input"
@@ -9426,6 +9465,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/EventsData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "input_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InputReferenceError"
               },
               {
                 "type": "null"
@@ -9447,8 +9496,7 @@
           }
         },
         "required": [
-          "input_type",
-          "input"
+          "input_type"
         ],
         "title": "ScannerInputResponse",
         "type": "object"
@@ -13501,6 +13549,11 @@
       "ValidationEntry": {
         "description": "A single validation result with its target.",
         "properties": {
+          "errored": {
+            "default": false,
+            "title": "Errored",
+            "type": "boolean"
+          },
           "id": {
             "anyOf": [
               {
@@ -13536,7 +13589,8 @@
         "required": [
           "id",
           "target",
-          "valid"
+          "valid",
+          "errored"
         ],
         "title": "ValidationEntry",
         "type": "object"
@@ -13596,6 +13650,11 @@
             "description": "Balanced accuracy: (Recall + Specificity) / 2.",
             "readOnly": true,
             "title": "Accuracy"
+          },
+          "errored": {
+            "default": 0,
+            "title": "Errored",
+            "type": "integer"
           },
           "f1": {
             "anyOf": [
@@ -13665,6 +13724,7 @@
             "type": "integer"
           },
           "total": {
+            "description": "Scored cases: TP + FP + TN + FN. Errored cases are not included.",
             "readOnly": true,
             "title": "Total",
             "type": "integer"
@@ -13680,6 +13740,7 @@
           "fp",
           "tn",
           "fn",
+          "errored",
           "total",
           "precision",
           "recall",

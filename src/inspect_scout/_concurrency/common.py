@@ -18,7 +18,7 @@ from .._scanner.result import ResultReport
 from .._scanner.scanner import Scanner
 from .._transcript.handle import TranscriptHandle
 from .._transcript.transcripts import TranscriptsReader
-from .._transcript.types import Transcript, TranscriptInfo
+from .._transcript.types import MetadataFilter, Transcript, TranscriptInfo
 
 
 @dataclass
@@ -110,11 +110,22 @@ class ScannerJob(NamedTuple):
     manager has exited and swallows whatever it raises (`single_process.py`).
     """
 
+    union_metadata: MetadataFilter = None
+    """`metadata` filter `union_transcript` was read with: `False` only when
+    every scanner in the scan declined metadata."""
+
     @property
     def transcript_info(self) -> TranscriptInfo:
-        """Metadata for the union transcript; a `Transcript` is itself one."""
+        """Info for the union transcript, without its content.
+
+        A worker process sends it to the parent with each job's results.
+        """
         union = self.union_transcript
-        return union if isinstance(union, Transcript) else union.info
+        if isinstance(union, Transcript):
+            return TranscriptInfo.model_construct(
+                **{name: getattr(union, name) for name in TranscriptInfo.model_fields}
+            )
+        return union.info
 
 
 class LoaderItemJob(NamedTuple):

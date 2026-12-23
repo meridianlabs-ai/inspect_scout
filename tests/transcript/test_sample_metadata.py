@@ -100,6 +100,19 @@ def test_typed_properties_exist() -> None:
     assert metadata.score_values["accuracy"] == 0.9
 
 
+@pytest.mark.parametrize(
+    "stored_target",
+    [
+        pytest.param("x,y", id="index-comma-joined-string"),
+        pytest.param(["x", "y"], id="read-list"),
+    ],
+)
+def test_target_string_or_list(stored_target: object) -> None:
+    """Test that target is a list for both the index and the read-transcript shape."""
+    transcript = create_test_transcript(metadata={"target": stored_target})
+    assert SampleMetadata(transcript).target == ["x", "y"]
+
+
 def test_optional_fields_defaults() -> None:
     """Test that optional properties return appropriate defaults."""
     transcript = create_test_transcript()

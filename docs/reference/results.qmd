@@ -16,6 +16,8 @@ reference: inspect_scout
 ### ScanResultsArrow
 ### scan_results_batches
 ### HEAVY_COLUMNS
+### resolve_input_reference
+### TranscriptTooLargeError
 
 ## Validation
 

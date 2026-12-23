@@ -6,7 +6,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from logging import getLogger
-from typing import Any, BinaryIO, Final, Sequence, Set, TypeVar, cast
+from typing import Any, BinaryIO, Final, Iterable, Mapping, Sequence, Set, TypeVar, cast
 
 import anyio
 import jsonlines
@@ -22,7 +22,7 @@ from pydantic import JsonValue
 from pydantic_core import to_json
 from upath import UPath
 
-from inspect_scout._recorder.summary import Summary
+from inspect_scout._recorder.summary import AttemptCounts, Summary, positive_results
 from inspect_scout._util.constants import TRANSCRIPT_METADATA_MAX_CHARS
 from inspect_scout._util.path import normalize_for_hashing
 
@@ -173,9 +173,7 @@ class RecorderBuffer:
         transcript_score_explanation = resolve_metadata_var(
             transcript.score_explanation, "score_explanation", m
         )
-        transcript_success = resolve_success_value(
-            transcript.success, cast(JsonValue | None, transcript_score)
-        )
+        transcript_success = resolve_success_value(transcript.success, transcript_score)
         transcript_message_count = resolve_metadata_var(
             transcript.message_count, "message_count", m
         )
@@ -188,7 +186,9 @@ class RecorderBuffer:
         transcript_error = resolve_metadata_var(transcript.error, "error", m)
         transcript_limit = resolve_metadata_var(transcript.limit, "limit", m)
 
-        transcript_metadata = _transcript_metadata_column(transcript)
+        transcript_metadata = _transcript_metadata_column(
+            transcript, thin=self._spec.options.record_input == "reference"
+        )
         records = [
             cast(
                 dict[str, str | bool | int | float | None],
@@ -267,18 +267,21 @@ class RecorderBuffer:
         # update and persist summary. the shared in-memory `Summary` is
         # the source of truth; the lock serializes mutation + write so
         # concurrent buffer instances against this buffer dir don't lose
-        # updates and never observe a partial state on disk.
-        async with self._state.lock:
-            assert self._state.summary is not None  # set in __init__
-            self._state.summary._report(transcript, scanner, results, metrics)
-            _persist_scan_summary(self._buffer_dir, self._state.summary)
-            # these results replace the transcript's earlier ones, so they
-            # also replace its earlier errors (e.g. on a successful retry)
-            self._replace_errors(
-                transcript.transcript_id,
-                scanner,
-                [result.error for result in results if result.error is not None],
-            )
+        # updates and never observe a partial state on disk. the results are
+        # already on disk, so a cancellation must not leave them uncounted: a
+        # resume takes an errored transcript's results back out of the summary.
+        with anyio.CancelScope(shield=True):
+            async with self._state.lock:
+                assert self._state.summary is not None  # set in __init__
+                self._state.summary._report(transcript, scanner, results, metrics)
+                _persist_scan_summary(self._buffer_dir, self._state.summary)
+                # these results replace the transcript's earlier ones, so they
+                # also replace its earlier errors (e.g. on a successful retry)
+                self._replace_errors(
+                    transcript.transcript_id,
+                    scanner,
+                    [result.error for result in results if result.error is not None],
+                )
 
     async def record_metrics(
         self,
@@ -309,6 +312,12 @@ class RecorderBuffer:
         table = pq.read_table(path.as_posix(), columns=["scan_error"])
         return bool(pc.any(pc.is_valid(table.column("scan_error"))).as_py())
 
+    def attempt_counts(self, transcript_id: str, scanner: str) -> AttemptCounts:
+        """What the transcript's buffered results added to the summary."""
+        path = self._transcript_file(transcript_id, scanner)
+        table = pq.read_table(path.as_posix(), columns=list(ATTEMPT_COLUMNS))
+        return count_attempt(table.to_pylist())
+
     def discard(self, transcript_id: str, scanner: str) -> None:
         """Remove the transcript's buffered results (its errors are kept)."""
         self._transcript_file(transcript_id, scanner).unlink(missing_ok=True)
@@ -331,6 +340,12 @@ class RecorderBuffer:
         self._state.error_counts = Counter((e.transcript_id, e.scanner) for e in errors)
         self._state.current_errors = len(errors)
         self._state.stale_lines = 0
+
+    def expect_retries(
+        self, earlier_attempts: Mapping[tuple[str, str], AttemptCounts]
+    ) -> None:
+        """Have recording these transcripts replace their attempts in the summary."""
+        self.scan_summary()._expect_retries(earlier_attempts)
 
     def _replace_errors(
         self, transcript_id: str, scanner: str, errors: Sequence[Error]
@@ -419,6 +434,27 @@ def decode_recorded_value(value: Any, value_type: str | None) -> JsonValue:
     return cast(JsonValue, value)
 
 
+ATTEMPT_COLUMNS = ("scan_error", "value", "value_type")
+"""The result columns `count_attempt` reads."""
+
+
+def count_attempt(rows: Iterable[Mapping[str, Any]]) -> AttemptCounts:
+    """What `Summary._report` counted when a transcript's result rows were recorded.
+
+    A row doesn't tell an error alone from an error that came with a `None`
+    result, so the latter isn't counted as unscored here.
+    """
+    results = unscored = errors = 0
+    for row in rows:
+        value = decode_recorded_value(row["value"], row["value_type"])
+        results += positive_results(value, row["value_type"])
+        if row.get("scan_error") is not None:
+            errors += 1
+        elif value is None:
+            unscored += 1
+    return AttemptCounts(results, unscored, errors)
+
+
 def resolve_metadata_var(
     value: T | None, metadata_key: str, metadata: dict[str, Any]
 ) -> T | None:
@@ -428,7 +464,7 @@ def resolve_metadata_var(
         return value
 
 
-def resolve_success_value(value: bool | None, score: JsonValue | None) -> bool | None:
+def resolve_success_value(value: bool | None, score: object) -> bool | None:
     if value is not None:
         return value  # Use explicit value when provided
     else:
@@ -535,22 +571,25 @@ def scanner_table(
     # 1. Pin columns with a known type (`fixed_types`): the first file may hold
     #    them as all-null, which would otherwise demote them to string, or lack
     #    them entirely (written by an older version), which would drop them
-    # 2. Promote other null-type columns to string (unknown type)
+    # 2. Promote other null-type columns to large_string (unknown type)
     # 3. Force 'value' and 'transcript_score' columns to string since they can have
     #    mixed types across different result reports / transcripts
     fixed_types: dict[str, pa.DataType] = {
         "transcript_success": pa.bool_(),
         "transcript_trust_content": pa.bool_(),
     }
-    corrected_fields = []
+    corrected_fields: list[pa.Field[Any]] = []
     for field in schema:
         if field.name in fixed_types:
             corrected_fields.append(
                 pa.field(field.name, fixed_types[field.name], nullable=True)
             )
         elif pa.types.is_null(field.type):
-            # Promote null type to string
-            corrected_fields.append(pa.field(field.name, pa.string(), nullable=True))
+            # Not pa.string(): casting a later fragment's large inline cells to
+            # 32-bit offsets overflows at 2 GiB.
+            corrected_fields.append(
+                pa.field(field.name, pa.large_string(), nullable=True)
+            )
         elif field.name in {"value", "transcript_score"}:
             # Force mixed-type columns to string
             corrected_fields.append(pa.field(field.name, pa.string(), nullable=True))
@@ -682,7 +721,13 @@ _SERIALIZED_INPUT_COLUMNS = frozenset({"input", "input_data"})
 """Columns `ResultReport.to_df_columns` fills with pre-serialized UTF-8 JSON."""
 
 
-def _transcript_metadata_column(transcript: TranscriptInfo) -> Any:
+def _transcript_metadata_column(transcript: TranscriptInfo, *, thin: bool) -> Any:
+    if thin:
+        # A reference scan: the source transcript holds the full metadata, so skip
+        # serializing it at all (it can be gigabytes).
+        return _normalize_scalar(
+            "transcript_metadata", _thin_metadata(transcript.metadata)
+        )
     serialized = _normalize_scalar("transcript_metadata", transcript.metadata)
     # Sample metadata can embed whole files; parquet strings must stay under 2 GiB.
     if isinstance(serialized, str) and len(serialized) > TRANSCRIPT_METADATA_MAX_CHARS:
@@ -713,6 +758,9 @@ def _thin_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
         # `thin_metadata` walks `.items()`, which yields an unread JSON value as
         # its raw text, so the object would be recorded as a (truncated) string.
         # Resolve those first; one that cannot fit is dropped without parsing.
+        # In a copy: the next scanner's row reads the same metadata, and a
+        # value that failed to parse here would read as plain text there.
+        metadata = metadata.copy()
         resolved: dict[str, Any] = {}
         for key in metadata:
             raw = metadata.unread_json(key)
@@ -721,9 +769,22 @@ def _thin_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
                 and len(raw) - sum(map(raw.count, " \t\n\r"))
                 > _JSON_MAX_SHRINK * _THIN_MAX_JSON_CHARS
             )
-            resolved[key] = _THIN_REMOVED if too_big else metadata[key]
+            try:
+                resolved[key] = _THIN_REMOVED if too_big else metadata[key]
+            except RecursionError:
+                # Nested past the JSON decoder's limit (about 1,000 levels on
+                # Python 3.11), so its brackets alone are over 1 KB.
+                resolved[key] = _THIN_REMOVED
         metadata = resolved
-    return thin_metadata(metadata)
+    thinned: dict[str, Any] = {}
+    for key, value in metadata.items():
+        try:
+            thinned.update(thin_metadata({key: value}))
+        except ValueError:
+            # Nested past the JSON serializer's limit (255 levels), so it
+            # cannot be measured; indented, as it is measured, it is over 1 KB.
+            thinned[key] = _THIN_REMOVED
+    return thinned
 
 
 def _normalize_scalar(key: str, v: Any) -> Any:

@@ -137,20 +137,18 @@ class Scan:
 
     def model(self, name: str, **model_args: Any) -> Model:
         """A model with credentials; by default the ones the scan was run with."""
+        args: dict[str, Any] = {
+            "record_to": str(self.requests_file),
+            "auth_token": ARG,
+            "region": "eu",
+        } | model_args
         return get_model(
             f"records_requests/{name}",
             config=GenerateConfig(
                 extra_headers={"Authorization": HEADER, "X-Trace": "kept"}
             ),
             memoize=False,
-            **(
-                {
-                    "record_to": str(self.requests_file),
-                    "auth_token": ARG,
-                    "region": "eu",
-                }
-                | model_args
-            ),
+            **args,
         )
 
     def resume(self, **credentials: Any) -> Status:

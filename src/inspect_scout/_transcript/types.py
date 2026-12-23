@@ -1,5 +1,6 @@
-from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+import json
+from collections.abc import AsyncIterable
+from dataclasses import asdict, dataclass, field
 from os import PathLike
 from typing import Any, Literal, Protocol, Sequence, TypeAlias, cast
 
@@ -26,7 +27,7 @@ MessageType = Literal["system", "user", "assistant", "tool"]
 class BytesStreamContextManager(Protocol):
     """Protocol for async context managers that yield byte streams with explicit cleanup."""
 
-    async def __aenter__(self) -> AsyncIterator[bytes]: ...
+    async def __aenter__(self) -> AsyncIterable[bytes]: ...
 
     async def __aexit__(
         self,
@@ -48,6 +49,15 @@ class TranscriptTooLargeError(Exception):
         self.size = size
         self.max_size = max_size
         super().__init__(f"Transcript {transcript_id}: {size} bytes exceeds {max_size}")
+
+
+class TranscriptTooLargeToRecordError(Exception):
+    """A serialized input cell is too big for a parquet cell; the row degrades to a reference."""
+
+    def __init__(self, cell: str, size: int):
+        super().__init__(cell, size)
+        self.cell = cell
+        self.size = size
 
 
 EventType = Literal[
@@ -104,6 +114,24 @@ class TranscriptContent:
     honored when every scanner in the scan declines; a scanner sharing a
     read with one that wants metadata receives it anyway.
     """
+
+    def __post_init__(self) -> None:
+        # A bare string names one type. Left as a string it would be matched
+        # by substring ("score" is in "score_edit") and unioned by character.
+        for name in ("messages", "events", "timeline"):
+            value = getattr(self, name)
+            if isinstance(value, str) and value != "all":
+                setattr(self, name, [value])
+
+    def to_json(self) -> str:
+        """Filters as JSON, for the results `input_content` column."""
+        # A filter may be any Sequence; json only encodes list and tuple.
+        return json.dumps(asdict(self), default=list)
+
+    @classmethod
+    def from_json(cls, s: str) -> "TranscriptContent":
+        """Filters from the JSON that `to_json` writes."""
+        return cls(**json.loads(s))
 
 
 class BytesContextManager:

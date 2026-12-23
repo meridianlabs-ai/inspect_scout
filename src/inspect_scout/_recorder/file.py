@@ -1,5 +1,6 @@
 import functools
 import io
+import itertools
 import json
 import os
 import secrets
@@ -41,14 +42,16 @@ from upath import UPath
 if TYPE_CHECKING:
     from pyarrow import Scalar
 
-from inspect_scout._recorder.summary import Summary
+from inspect_scout._recorder.summary import AttemptCounts, Summary
 
 from .._query.sql import quote_identifier
 from .._recorder.buffer import (
+    ATTEMPT_COLUMNS,
     SCAN_ERRORS,
     SCAN_SUMMARY,
     RecorderBuffer,
     cleanup_buffer_dir,
+    count_attempt,
     decode_recorded_value,
     read_buffer_errors,
     read_scan_errors,
@@ -170,7 +173,8 @@ class FileRecorder(ScanRecorder):
         `is_recorded` returns False for errored transcripts so they're
         re-processed. `_errors.jsonl` is rewritten with the outstanding
         errors, and recording a transcript replaces its entries, so an
-        error doesn't outlive a successful retry.
+        error doesn't outlive a successful retry. The retry replaces the
+        errored attempt in the summary's counts too.
 
         Results synced to the scan location count too, so a resume without
         this machine's buffer (e.g. on a new machine) skips them; see
@@ -191,6 +195,7 @@ class FileRecorder(ScanRecorder):
             _reconcile_with_synced, self._scan_dir, self.scan_spec, self._scan_buffer
         )
         self._scan_buffer.reset_errors(reconciled.errors)
+        self._scan_buffer.expect_retries(reconciled.errored_attempts)
         self._recorded = reconciled.recorded
         return self._scan_spec
 
@@ -835,6 +840,9 @@ class _Reconciled(NamedTuple):
     errors: list[Error]
     """Errors of the transcripts whose winning results include one."""
 
+    errored_attempts: dict[tuple[str, str], AttemptCounts]
+    """Per (transcript_id, scanner) of those, what its results count as."""
+
 
 def _reconcile_with_synced(
     scan_dir: UPath, spec: ScanSpec, buffer: RecorderBuffer
@@ -852,11 +860,13 @@ def _reconcile_with_synced(
     synced_errors = _read_scan_errors(scan_dir)
     recorded: dict[str, set[str]] = {}
     errors: list[Error] = []
+    errored_attempts: dict[tuple[str, str], AttemptCounts] = {}
     for scanner in spec.scanners:
         with _open_synced_parquet(scan_dir, scanner) as synced:
-            synced_all, synced_errored = (
-                _read_synced_index(synced) if synced is not None else (set(), set())
+            synced_all, errored_row_groups = (
+                _read_synced_index(synced) if synced is not None else (set(), {})
             )
+        synced_errored = errored_row_groups.keys()
         synced_ok = synced_all - synced_errored
         buffered: set[str] = set()
         ok: set[str] = set()
@@ -883,31 +893,66 @@ def _reconcile_with_synced(
             and e.transcript_id in synced_errored
             and e.transcript_id not in buffered
         )
-    return _Reconciled(recorded, errors)
+        for transcript_id in buffered_errored:
+            errored_attempts[transcript_id, scanner] = buffer.attempt_counts(
+                transcript_id, scanner
+            )
+        if synced_only := synced_errored - buffered:
+            for transcript_id, counts in _synced_attempts(
+                scan_dir, scanner, {t: errored_row_groups[t] for t in synced_only}
+            ).items():
+                errored_attempts[transcript_id, scanner] = counts
+    return _Reconciled(recorded, errors, errored_attempts)
 
 
-def _read_synced_index(parquet: pq.ParquetFile) -> tuple[set[str], set[str]]:
-    """Synced transcripts with results, and those with errors among them."""
-    transcripts: set[str] = set()
+def _read_synced_index(
+    parquet: pq.ParquetFile,
+) -> tuple[set[str], dict[str, list[int]]]:
+    """Synced transcripts with results, and the row groups of those with errors.
+
+    An errored transcript can also have rows without an error, so its row
+    groups are all those that hold any of its rows.
+    """
+    metadata = parquet.metadata
+    row_group_of_row = itertools.chain.from_iterable(
+        itertools.repeat(i, metadata.row_group(i).num_rows)
+        for i in range(metadata.num_row_groups)
+    )
+    row_group_transcripts: list[set[str]] = [
+        set() for _ in range(metadata.num_row_groups)
+    ]
     errored: set[str] = set()
-    for batch in _synced_batches(parquet, ["transcript_id", "scan_error"]):
-        for row in batch:
-            transcripts.add(row["transcript_id"])
-            if row.get("scan_error") is not None:
-                errored.add(row["transcript_id"])
-    return transcripts, errored
+    rows = itertools.chain.from_iterable(
+        _synced_batches(parquet, ["transcript_id", "scan_error"])
+    )
+    for row, row_group in zip(rows, row_group_of_row, strict=True):
+        row_group_transcripts[row_group].add(row["transcript_id"])
+        if row.get("scan_error") is not None:
+            errored.add(row["transcript_id"])
+    errored_row_groups: dict[str, list[int]] = {}
+    for row_group, transcript_ids in enumerate(row_group_transcripts):
+        for transcript_id in transcript_ids & errored:
+            errored_row_groups.setdefault(transcript_id, []).append(row_group)
+    return set().union(*row_group_transcripts), errored_row_groups
 
 
 def _synced_batches(
     parquet: pq.ParquetFile,
     columns: Sequence[str],
     include: Sequence[str] | None = None,
+    row_groups: list[int] | None = None,
 ) -> Iterator[list[dict[str, Any]]]:
-    """Synced rows a batch at a time, optionally only those of `include`."""
+    """Synced rows a batch at a time, optionally only those of `include`.
+
+    Every row's `columns` are read before `include` filters them, unless
+    `row_groups` limits which are read.
+    """
     names = set(parquet.schema_arrow.names)
     include_ids = pa.array(include, type=pa.string()) if include is not None else None
     for batch in parquet.iter_batches(
-        batch_size=_SYNCED_BATCH_ROWS, columns=[c for c in columns if c in names]
+        batch_size=_SYNCED_BATCH_ROWS,
+        row_groups=row_groups,
+        columns=[c for c in columns if c in names],
     ):
         if include_ids is not None:
             batch = batch.filter(
@@ -929,6 +974,31 @@ def _synced_values(
             yield [
                 decode_recorded_value(row["value"], row["value_type"]) for row in batch
             ]
+
+
+def _synced_attempts(
+    scan_dir: UPath, scanner: str, transcript_row_groups: Mapping[str, Sequence[int]]
+) -> dict[str, AttemptCounts]:
+    """What each transcript's synced results added to the summary.
+
+    Reads values only from the given row groups, those that hold its rows.
+    """
+    row_groups = sorted(set().union(*transcript_row_groups.values()))
+    attempts: dict[str, AttemptCounts] = {}
+    with _open_synced_parquet(scan_dir, scanner) as parquet:
+        if parquet is not None:
+            for batch in _synced_batches(
+                parquet,
+                ["transcript_id", *ATTEMPT_COLUMNS],
+                include=list(transcript_row_groups),
+                row_groups=row_groups,
+            ):
+                for row in batch:
+                    transcript_id = row["transcript_id"]
+                    attempts[transcript_id] = attempts.get(
+                        transcript_id, AttemptCounts()
+                    ).plus(count_attempt([row]))
+    return attempts
 
 
 @contextmanager
@@ -1296,28 +1366,12 @@ def _create_expanded_view_sql(
     ).description
     all_columns = [col[0] for col in result]
 
-    # These are the Result fields that need special handling during expansion
-    result_fields = {
-        "uuid",
-        "label",
-        "value",
-        "value_type",
-        "answer",
-        "explanation",
-        "metadata",
-        "message_references",
-        "event_references",
-    }
-
-    # These columns should be NULL in expanded rows to avoid incorrect aggregation
-    # (they represent the scan execution, not individual results)
-    scan_execution_fields = {"scan_total_tokens", "scan_model_usage"}
-
-    # Validation columns should also be NULL in expanded rows because:
-    # 1. Label-based validation can't create synthetic rows in SQL (too complex)
-    # 2. Without synthetic rows, validation results would be incomplete/misleading
-    # 3. Users should use Pandas (rows="results") for full validation support
-    validation_fields = {
+    # Columns that should be NULL in expanded rows: scan execution totals
+    # (avoid double-counting) and validation fields (SQL cannot synthesize
+    # absent-label rows; use scan_results_df for full label validation).
+    null_in_expanded = {
+        "scan_total_tokens",
+        "scan_model_usage",
         "validation_target",
         "validation_result",
         "validation_predicate",
@@ -1331,81 +1385,86 @@ def _create_expanded_view_sql(
     WHERE value_type != 'resultset' OR value_type IS NULL
     """
 
-    # Build the expanded resultset rows query
-    # Base columns are everything except the result fields and scan execution fields
-    base_columns = [
-        col
-        for col in all_columns
-        if col not in result_fields and col not in scan_execution_fields
-    ]
-
     # Extract value as string — downstream _cast_value_column() (Python) and
     # castValue() (TypeScript) handle typed conversion. Kept as string to avoid
     # DuckDB 1.5 mixed-type CASE expression errors.
     cast_value_expr = "json_extract_string(CAST(elem AS JSON), '$.value')"
 
     # Build column selects for expanded query in the same order as all_columns
-    expanded_col_selects = []
+    expanded_col_selects: list[str] = []
     for col in all_columns:
-        if col in base_columns:
-            # Base columns from the parquet table
-            expanded_col_selects.append(f"base_row.{quote_identifier(col)}")
-        elif col in scan_execution_fields:
-            # NULL out scan execution fields to avoid incorrect aggregation
-            expanded_col_selects.append(f"NULL AS {quote_identifier(col)}")
-        elif col in validation_fields or col.startswith("validation_result_"):
-            # NULL out validation fields in expanded rows because:
-            # 1. Label-based validation can't create synthetic rows in SQL
-            # 2. Without synthetic rows, validation results are incomplete/misleading
-            expanded_col_selects.append(f"NULL AS {quote_identifier(col)}")
-        elif col == "uuid":
-            expanded_col_selects.append(
-                "json_extract_string(CAST(elem AS JSON), '$.uuid') AS uuid"
-            )
-        elif col == "label":
-            expanded_col_selects.append(
-                "json_extract_string(CAST(elem AS JSON), '$.label') AS label"
-            )
-        elif col == "value":
-            expanded_col_selects.append(f"({cast_value_expr}) AS value")
-        elif col == "value_type":
-            expanded_col_selects.append(
-                "COALESCE(json_extract_string(CAST(elem AS JSON), '$.type'), 'null') AS value_type"
-            )
-        elif col == "answer":
-            expanded_col_selects.append(
-                "json_extract_string(CAST(elem AS JSON), '$.answer') AS answer"
-            )
-        elif col == "explanation":
-            expanded_col_selects.append(
-                "json_extract_string(CAST(elem AS JSON), '$.explanation') AS explanation"
-            )
-        elif col == "metadata":
-            expanded_col_selects.append(
-                "COALESCE(json_extract_string(CAST(elem AS JSON), '$.metadata'), '{{}}') AS metadata"
-            )
-        elif col == "message_references":
-            # Extract references array and filter by type="message"
-            # Use CASE to handle NULL references, scalar subquery to filter
-            expanded_col_selects.append(
-                "CAST(CASE WHEN json_extract(CAST(elem AS JSON), '$.references') IS NULL THEN '[]'::JSON "
-                "ELSE (SELECT COALESCE(to_json(list(ref)), '[]'::JSON) FROM UNNEST(CAST(json_extract(CAST(elem AS JSON), '$.references') AS JSON[])) AS t(ref) "
-                "WHERE json_extract_string(CAST(ref AS JSON), '$.type') = 'message') END AS JSON) AS message_references"
-            )
-        elif col == "event_references":
-            # Extract references array and filter by type="event"
-            # Use CASE to handle NULL references, scalar subquery to filter
-            expanded_col_selects.append(
-                "CAST(CASE WHEN json_extract(CAST(elem AS JSON), '$.references') IS NULL THEN '[]'::JSON "
-                "ELSE (SELECT COALESCE(to_json(list(ref)), '[]'::JSON) FROM UNNEST(CAST(json_extract(CAST(elem AS JSON), '$.references') AS JSON[])) AS t(ref) "
-                "WHERE json_extract_string(CAST(ref AS JSON), '$.type') = 'event') END AS JSON) AS event_references"
-            )
+        match col:
+            case "uuid":
+                expanded_col_selects.append(
+                    "json_extract_string(CAST(elem AS JSON), '$.uuid') AS uuid"
+                )
+            case "label":
+                expanded_col_selects.append(
+                    "json_extract_string(CAST(elem AS JSON), '$.label') AS label"
+                )
+            case "value":
+                expanded_col_selects.append(f"({cast_value_expr}) AS value")
+            case "value_type":
+                expanded_col_selects.append(
+                    "COALESCE("
+                    "json_extract_string(CAST(elem AS JSON), '$.type'), "
+                    "CASE json_type(json_extract(CAST(elem AS JSON), '$.value')) "
+                    "WHEN 'BOOLEAN' THEN 'boolean' "
+                    "WHEN 'UBIGINT' THEN 'number' "
+                    "WHEN 'BIGINT' THEN 'number' "
+                    "WHEN 'DOUBLE' THEN 'number' "
+                    "WHEN 'VARCHAR' THEN 'string' "
+                    "WHEN 'ARRAY' THEN 'array' "
+                    "WHEN 'OBJECT' THEN 'object' "
+                    "ELSE 'null' END"
+                    ") AS value_type"
+                )
+            case "answer":
+                expanded_col_selects.append(
+                    "json_extract_string(CAST(elem AS JSON), '$.answer') AS answer"
+                )
+            case "explanation":
+                expanded_col_selects.append(
+                    "json_extract_string(CAST(elem AS JSON), '$.explanation') AS explanation"
+                )
+            case "metadata":
+                expanded_col_selects.append(
+                    "COALESCE(json_extract_string(CAST(elem AS JSON), '$.metadata'), '{}') AS metadata"
+                )
+            case "message_references":
+                # Extract references array and filter by type="message"
+                # Use CASE to handle NULL references, scalar subquery to filter
+                expanded_col_selects.append(
+                    "CAST(CASE WHEN json_extract(CAST(elem AS JSON), '$.references') IS NULL THEN '[]'::JSON "
+                    "ELSE (SELECT COALESCE(to_json(list(ref)), '[]'::JSON) FROM UNNEST(CAST(json_extract(CAST(elem AS JSON), '$.references') AS JSON[])) AS t(ref) "
+                    "WHERE json_extract_string(CAST(ref AS JSON), '$.type') = 'message') END AS JSON) AS message_references"
+                )
+            case "event_references":
+                # Extract references array and filter by type="event"
+                # Use CASE to handle NULL references, scalar subquery to filter
+                expanded_col_selects.append(
+                    "CAST(CASE WHEN json_extract(CAST(elem AS JSON), '$.references') IS NULL THEN '[]'::JSON "
+                    "ELSE (SELECT COALESCE(to_json(list(ref)), '[]'::JSON) FROM UNNEST(CAST(json_extract(CAST(elem AS JSON), '$.references') AS JSON[])) AS t(ref) "
+                    "WHERE json_extract_string(CAST(ref AS JSON), '$.type') = 'event') END AS JSON) AS event_references"
+                )
+            case _ if col in null_in_expanded or col.startswith("validation_result_"):
+                expanded_col_selects.append(f"NULL AS {quote_identifier(col)}")
+            case _:
+                expanded_col_selects.append(f"base_row.{quote_identifier(col)}")
 
+    # Guard the UNNEST array cast so DuckDB 1.4.0 does not evaluate it on
+    # non-resultset rows before applying the WHERE filter.
     expanded_resultset_query = f"""
     SELECT
         {", ".join(expanded_col_selects)}
     FROM {quote_identifier(source_view)} base_row,
-    UNNEST(CAST(json_extract(base_row.{quote_identifier("value")}, '$') AS JSON[])) AS t(elem)
+    UNNEST(
+        CASE
+            WHEN base_row.{quote_identifier("value_type")} = 'resultset'
+            THEN CAST(json_extract(base_row.{quote_identifier("value")}, '$') AS JSON[])
+            ELSE CAST([] AS JSON[])
+        END
+    ) AS t(elem)
     WHERE base_row.{quote_identifier("value_type")} = 'resultset'
     """
 

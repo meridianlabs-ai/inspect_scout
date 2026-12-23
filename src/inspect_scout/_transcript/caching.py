@@ -11,9 +11,10 @@ from pathlib import Path
 import pandas as pd
 from inspect_ai._util._async import run_coroutine, tg_collect
 from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.constants import ALL_LOG_FORMATS
 from inspect_ai._util.file import FileInfo, filesystem
 from inspect_ai._util.kvstore import KVStore, inspect_kvstore
-from inspect_ai.log._file import EvalLogInfo, log_files_from_ls
+from inspect_ai.log._file import EvalLogInfo, is_log_file
 
 from .types import LogPaths
 
@@ -110,10 +111,35 @@ def samples_df_with_caching(
     Returns:
         DataFrame with transcript data
     """
-    # Resolve logs to a list of (path, etag) tuples
     if not (paths_and_etags := _resolve_logs(logs)):
         return pd.DataFrame()
+    return _samples_df_from_resolved(reader, paths_and_etags, cache_store, max_workers)
 
+
+async def samples_df_with_caching_async(
+    reader: Callable[[str], pd.DataFrame],
+    logs: LogPaths,
+    cache_store: str = "scout_transcript_info_cache",
+    max_workers: int = DEFAULT_READER_MAX_WORKERS,
+) -> pd.DataFrame:
+    """`samples_df_with_caching` for a caller with a running event loop.
+
+    Only the log expansion is awaited; the cached read stays synchronous and
+    blocks this thread exactly as the sync entry point does. See
+    `_resolve_logs_async` for why the expansion cannot nest.
+    """
+    if not (paths_and_etags := await _resolve_logs_async(logs)):
+        return pd.DataFrame()
+    return _samples_df_from_resolved(reader, paths_and_etags, cache_store, max_workers)
+
+
+def _samples_df_from_resolved(
+    reader: Callable[[str], pd.DataFrame],
+    paths_and_etags: list[tuple[str, str]],
+    cache_store: str,
+    max_workers: int,
+) -> pd.DataFrame:
+    """Read (and cache) each resolved log, returning one DataFrame."""
     with _transcript_info_kvstore(
         cache_store, max_entries=DEFAULT_MAX_CACHE_ENTRIES
     ) as kvstore:
@@ -196,9 +222,23 @@ def _resolve_logs(logs: LogPaths) -> list[tuple[str, str]]:
     Returns:
         List of (path, etag) tuples where etag is either from filesystem or mtime:size fallback
     """
-    # Normalize to list of str
+    return _resolved_logs(run_coroutine(_expand_logs(_log_paths(logs))))
+
+
+async def _resolve_logs_async(logs: LogPaths) -> list[tuple[str, str]]:
+    """`_resolve_logs` for a caller that already has a running event loop.
+
+    `run_coroutine` nests `asyncio.run` inside the running loop, which can
+    drain handles that loop's current iteration has already counted (#912).
+    An async caller awaits the expansion instead.
+    """
+    return _resolved_logs(await _expand_logs(_log_paths(logs)))
+
+
+def _log_paths(logs: LogPaths) -> list[str]:
+    """`logs` as a list of path strings."""
     logs_list = [logs] if isinstance(logs, str | PathLike | EvalLogInfo) else logs
-    logs_str = [
+    return [
         Path(log).as_posix()
         if isinstance(log, PathLike)
         else log.name
@@ -207,14 +247,17 @@ def _resolve_logs(logs: LogPaths) -> list[tuple[str, str]]:
         for log in logs_list
     ]
 
-    file_infos = run_coroutine(_expand_logs(logs_str))
 
-    # Create dict mapping log file name to etag (or fallback to mtime:size)
-    etag_map = {fi.name: fi.etag or f"{fi.mtime}:{fi.size}" for fi in file_infos}
-
-    eval_log_infos = log_files_from_ls(file_infos, sort=False)
-
-    return [(log_file.name, etag_map[log_file.name]) for log_file in eval_log_infos]
+def _resolved_logs(file_infos: list[FileInfo]) -> list[tuple[str, str]]:
+    """Expanded logs as (path, etag) pairs, etag falling back to mtime:size."""
+    # Parsing a renamed log's filename can trigger a synchronous header read.
+    # Only the path and version are needed for the cache.
+    extensions = [f".{fmt}" for fmt in ALL_LOG_FORMATS]
+    return [
+        (fi.name, fi.etag or f"{fi.mtime}:{fi.size}")
+        for fi in file_infos
+        if fi.type == "file" and is_log_file(fi.name, extensions)
+    ]
 
 
 async def _expand_logs(paths: list[str]) -> list[FileInfo]:

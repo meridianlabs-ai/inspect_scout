@@ -1,6 +1,7 @@
+import types
 from functools import reduce
 from logging import getLogger
-from typing import Any, Callable, Literal, TypeVar, cast
+from typing import Any, Callable, Literal, TypeVar, cast, get_args, get_origin
 
 import click
 from click.core import ParameterSource
@@ -25,11 +26,12 @@ from inspect_ai.model import (
 from typing_extensions import Unpack
 
 from inspect_scout._project._project import read_project
+from inspect_scout._util.type_hints import is_union_type
 from inspect_scout._validation import validation_set
 from inspect_scout._validation.predicates import PREDICATES, ValidationPredicate
 from inspect_scout._validation.types import ValidationSet
 
-from .._scan import scan
+from .._scan import _project_already_merged, scan
 from .._scanjob import (
     ScanJob,
     merge_project_into_scanjob,
@@ -104,6 +106,13 @@ class ScanGroup(click.Group):
             if isinstance(param, click.Option) and param.is_flag
             for opt in param.opts + param.secondary_opts
         }
+        short_value_options = {
+            opt
+            for param in self.get_params(ctx)
+            if isinstance(param, click.Option) and not param.is_flag
+            for opt in param.opts
+            if len(opt) == 2
+        }
         file_args: list[str] = []
         option_args = []
         i = 0
@@ -114,10 +123,11 @@ class ScanGroup(click.Group):
                 option_args.append(arg)
                 i += 1
                 # For options that take values, check if next arg exists and is not a flag
-                # (--opt=value already carries its value)
+                # (--opt=value and -Tvalue already carry their value)
                 if (
                     arg not in boolean_flags
                     and "=" not in arg
+                    and not (len(arg) > 2 and arg[:2] in short_value_options)
                     and i < len(normalized_args)
                     and not normalized_args[i].startswith("-")
                 ):
@@ -387,9 +397,32 @@ extra_headers_option = click.option(
     envvar="SCOUT_SCAN_EXTRA_HEADERS",
 )
 
+
+def _generate_config_choice_type(field_name: str) -> "click.ParamType[str, Any]":
+    """Derive click.Choice for a GenerateConfig string-Literal field.
+
+    Falls back to click.STRING if upstream changes the field's annotation shape
+    so importing the CLI never fails; Pydantic still validates the value.
+    """
+    field = GenerateConfig.model_fields.get(field_name)
+    if field is None:
+        return click.STRING
+    annotation = field.annotation
+    if is_union_type(annotation):
+        non_none = [arg for arg in get_args(annotation) if arg is not types.NoneType]
+        if len(non_none) != 1:
+            return click.STRING
+        annotation = non_none[0]
+    if get_origin(annotation) is Literal:
+        args = get_args(annotation)
+        if args and all(isinstance(arg, str) for arg in args):
+            return click.Choice(args)
+    return click.STRING
+
+
 reasoning_effort_option = click.option(
     "--reasoning-effort",
-    type=click.Choice(["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
+    type=_generate_config_choice_type("reasoning_effort"),
     help="Constrains effort on reasoning. Defaults vary by provider and model and not all models support all values (please consult provider documentation for details).",
     envvar="SCOUT_SCAN_REASONING_EFFORT",
 )
@@ -403,14 +436,14 @@ reasoning_tokens_option = click.option(
 
 reasoning_summary_option = click.option(
     "--reasoning-summary",
-    type=click.Choice(["none", "concise", "detailed", "auto"]),
+    type=_generate_config_choice_type("reasoning_summary"),
     help="Provide summary of reasoning steps (OpenAI reasoning models only). Use 'auto' to access the most detailed summarizer available for the current model (defaults to 'auto' if your organization is verified by OpenAI).",
     envvar="SCOUT_SCAN_REASONING_SUMMARY",
 )
 
 reasoning_history_option = click.option(
     "--reasoning-history",
-    type=click.Choice(["none", "all", "last", "auto"]),
+    type=_generate_config_choice_type("reasoning_history"),
     help='Include reasoning in chat message history sent to generate (defaults to "auto", which uses the recommended default for each provider)',
     envvar="SCOUT_SCAN_REASONING_HISTORY",
 )
@@ -778,29 +811,31 @@ def scan_command(
         ctx, "log_level", common.get("log_level", None), scanjob.log_level
     )
 
-    # run scan
-    status = scan(
-        scanners=scanjob,
-        transcripts=tx,
-        scans=scans,
-        worklist=scan_worklist,
-        validation=scan_validation,
-        model=scan_model,
-        model_config=scan_model_config,
-        model_base_url=scan_model_base_url,
-        model_args=scan_model_args,
-        model_roles=scan_model_roles,
-        max_transcripts=scan_max_transcripts,
-        max_processes=scan_max_processes,
-        limit=scan_limit,
-        shuffle=scan_shuffle,
-        results_buffer=scan_results_buffer,
-        tags=scan_tags,
-        metadata=scan_metadata,
-        fail_on_error=common["fail_on_error"],
-        log_level=scan_log_level,
-        dry_run=dry_run,
-    )
+    # run scan (the project was already merged into `scanjob` above so CLI
+    # resolution could honor CLI > job/project > env precedence)
+    with _project_already_merged(scanjob):
+        status = scan(
+            scanners=scanjob,
+            transcripts=tx,
+            scans=scans,
+            worklist=scan_worklist,
+            validation=scan_validation,
+            model=scan_model,
+            model_config=scan_model_config,
+            model_base_url=scan_model_base_url,
+            model_args=scan_model_args,
+            model_roles=scan_model_roles,
+            max_transcripts=scan_max_transcripts,
+            max_processes=scan_max_processes,
+            limit=scan_limit,
+            shuffle=scan_shuffle,
+            results_buffer=scan_results_buffer,
+            tags=scan_tags,
+            metadata=scan_metadata,
+            fail_on_error=common["fail_on_error"],
+            log_level=scan_log_level,
+            dry_run=dry_run,
+        )
 
     # exit non-zero when the user asked us to fail on error and the scan
     # didn't complete cleanly

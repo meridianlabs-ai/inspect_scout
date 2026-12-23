@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence, cast
+from typing import Any, Iterable, Literal, Sequence, cast
 
 import importlib_metadata
 from inspect_ai._util.constants import PKG_NAME as INSPECT_PKG_NAME
@@ -35,7 +35,7 @@ from inspect_scout._validation.spec import (
 from inspect_scout._validation.types import ValidationSet
 
 from ._recorder.factory import scan_recorder_type_for_location
-from ._scanjob import SCANJOB_FILE_ATTR, ScanJob
+from ._scanjob import SCANJOB_FILE_ATTR, ScanJob, entries_by_scanner
 from ._scanner.scanner import (
     SCANNER_FILE_ATTR,
     Scanner,
@@ -70,7 +70,9 @@ class ScanContext:
 
 
 async def create_scan(
-    scanjob: ScanJob, model_roles: dict[str, Model | list[Model]] | None
+    scanjob: ScanJob,
+    model_roles: dict[str, Model | list[Model]] | None,
+    record_input: Literal["copy", "reference"] = "copy",
 ) -> ScanContext:
     if scanjob.transcripts is None:
         raise PrerequisiteError("No transcripts specified for scan.")
@@ -92,7 +94,12 @@ async def create_scan(
         limit=scanjob.limit,
         shuffle=scanjob.shuffle,
         results_buffer=scanjob.results_buffer,
+        record_input=record_input,
     )
+
+    given_names = scanjob._given_names
+    worklist = _worklist_by_scanner(scanjob.worklist, given_names)
+    validation = entries_by_scanner(scanjob.validation or {}, given_names) or None
 
     # resolve model
     model = scanjob.model or None
@@ -104,8 +111,8 @@ async def create_scan(
         scan_args=job_args(scanjob),
         options=options or ScanOptions(),
         scanners=_spec_scanners(scanjob.scanners),
-        worklist=list(scanjob.worklist) if scanjob.worklist else None,
-        validation=validation_sets_to_specs(scanjob.validation),
+        worklist=worklist or None,
+        validation=validation_sets_to_specs(validation),
         tags=scanjob.tags,
         metadata=scanjob.metadata,
         model=model_to_model_config(model) if model is not None else None,
@@ -119,8 +126,8 @@ async def create_scan(
         spec=spec,
         transcripts=scanjob.transcripts,
         scanners=scanjob.scanners,
-        worklist=scanjob.worklist,
-        validation=scanjob.validation,
+        worklist=worklist,
+        validation=validation,
     )
 
 
@@ -137,10 +144,14 @@ async def resume_scan(
     spec = status.spec
     if spec.transcripts is None:
         raise RuntimeError("Cannot resume scan because it has no transcripts snapshot.")
+
+    # specs of older versions name scanners as given
+    stored_names = {name: name for name in spec.scanners}
+
     loaded_files: set[str] = set()
     validation = validation_sets_from_specs(
-        spec.validation,
-        predicate_overrides,
+        entries_by_scanner(spec.validation or {}, stored_names) or None,
+        entries_by_scanner(predicate_overrides or {}, stored_names),
         loaded_files=loaded_files,
     )
     transcripts = await transcripts_from_snapshot(spec.transcripts)
@@ -149,9 +160,23 @@ async def resume_scan(
         spec=spec,
         transcripts=transcripts,
         scanners=scanners,
-        worklist=spec.worklist,
+        worklist=_worklist_by_scanner(spec.worklist, stored_names),
         validation=validation,
     )
+
+
+def _worklist_by_scanner(
+    worklist: Sequence[Worklist] | None, given_names: Mapping[str, str]
+) -> list[Worklist] | None:
+    if worklist is None:
+        return None
+
+    transcripts = {work.scanner: work.transcripts for work in worklist}
+
+    return [
+        Worklist(scanner=name, transcripts=ids)
+        for name, ids in entries_by_scanner(transcripts, given_names).items()
+    ]
 
 
 def _spec_scanners(

@@ -48,6 +48,7 @@ from ._scanner.scanner import Scanner, scanner
 from ._scanner.scorer import as_scorer
 from ._scanner.types import ScannerInput
 from ._scanresults import (
+    resolve_input_reference,
     scan_results_arrow,
     scan_results_batches,
     scan_results_df,
@@ -89,6 +90,7 @@ from ._transcript.types import (
     Transcript,
     TranscriptContent,
     TranscriptInfo,
+    TranscriptTooLargeError,
 )
 from ._util.refusal import RefusalError
 from ._validation import (
@@ -139,6 +141,7 @@ __all__ = [
     "ScanResultsArrow",
     "scan_results_batches",
     "HEAVY_COLUMNS",
+    "resolve_input_reference",
     "Summary",
     # transcript
     "transcripts_db",
@@ -149,6 +152,7 @@ __all__ = [
     "TranscriptsReader",
     "Transcript",
     "TranscriptInfo",
+    "TranscriptTooLargeError",
     "TranscriptHandle",
     "Column",
     "Condition",

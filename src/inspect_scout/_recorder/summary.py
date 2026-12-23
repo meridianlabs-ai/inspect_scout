@@ -1,7 +1,7 @@
-from typing import Any, Sequence
+from typing import Any, Mapping, NamedTuple, Sequence
 
 from inspect_ai.model import ModelUsage
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, JsonValue, PrivateAttr, field_validator
 
 from inspect_scout._recorder.validation import (
     ValidationEntry,
@@ -72,6 +72,28 @@ class ScannerSummary(BaseModel):
         return None
 
 
+class AttemptCounts(NamedTuple):
+    """What recording a transcript's results once added to a scanner's summary."""
+
+    results: int = 0
+    unscored: int = 0
+    errors: int = 0
+
+    def plus(self, other: "AttemptCounts") -> "AttemptCounts":
+        return AttemptCounts(*(a + b for a, b in zip(self, other, strict=True)))
+
+
+def positive_results(value: JsonValue, value_type: str | None) -> int:
+    """How many results a result value counts as (members, for a result set)."""
+    if value_type == "resultset" and isinstance(value, list):
+        return sum(
+            1
+            for item in value
+            if isinstance(item, dict) and is_positive_value(item.get("value"))
+        )
+    return 1 if value else 0
+
+
 class Summary(BaseModel):
     """Summary of scan results."""
 
@@ -80,6 +102,11 @@ class Summary(BaseModel):
 
     scanners: dict[str, ScannerSummary] = Field(default_factory=dict)
     """Summary for each scanner."""
+
+    _earlier_attempts: dict[tuple[str, str], AttemptCounts] = PrivateAttr(
+        default_factory=dict
+    )
+    """Per (transcript_id, scanner) a resumed scan retries, its counted attempt."""
 
     def __init__(
         self,
@@ -100,6 +127,15 @@ class Summary(BaseModel):
         results: Sequence[ResultReport],
         metrics: dict[str, dict[str, float]] | None,
     ) -> None:
+        # a retry that returned nothing records nothing, so the transcript's
+        # earlier attempt still stands (as in the recorded results)
+        if (
+            not results
+            and self._earlier_attempts
+            and (transcript.transcript_id, scanner) in self._earlier_attempts
+        ):
+            return
+
         # Collect validation entries from results
         new_entries: list[ValidationEntry] = []
         agg_results = 0
@@ -111,18 +147,8 @@ class Summary(BaseModel):
         for result in results:
             if result.result is not None and result.result.value is None:
                 agg_unscored += 1
-            if result.result and result.result.value:
-                if result.result.type == "resultset" and isinstance(
-                    result.result.value, list
-                ):
-                    agg_results += sum(
-                        1
-                        for item in result.result.value
-                        if isinstance(item, dict)
-                        and is_positive_value(item.get("value"))
-                    )
-                else:
-                    agg_results += 1
+            if result.result is not None:
+                agg_results += positive_results(result.result.value, result.result.type)
             if result.validation is not None:
                 # Normalize input_ids: single string if length 1, else list
                 entry_id: str | list[str] = (
@@ -139,6 +165,7 @@ class Summary(BaseModel):
                         id=entry_id,
                         target=result.validation.target,
                         valid=result.validation.valid,
+                        errored=result.validation.errored,
                     )
                 )
             agg_errors += 1 if result.error is not None else 0
@@ -156,6 +183,12 @@ class Summary(BaseModel):
 
         # further aggregate
         tot_results = self.scanners[scanner]
+        if self._earlier_attempts:
+            earlier = self._earlier_attempts.pop(
+                (transcript.transcript_id, scanner), None
+            )
+            if earlier is not None:
+                _remove_attempt(tot_results, earlier)
         tot_results.scans += 1
         tot_results.results += agg_results
         tot_results.unscored += agg_unscored
@@ -172,8 +205,23 @@ class Summary(BaseModel):
             existing_entries = (
                 tot_results.validation.entries if tot_results.validation else []
             )
-            all_entries = existing_entries + new_entries
+            # A resumed scan re-runs a transcript that had an error and
+            # re-reports its cases; as with the buffer's results, a case's
+            # later entry replaces its earlier one rather than counting twice.
+            new_ids = {_entry_key(e.id) for e in new_entries}
+            kept = [e for e in existing_entries if _entry_key(e.id) not in new_ids]
+            all_entries = kept + new_entries
             tot_results.validation = ValidationResults.from_entries(all_entries)
+
+    def _expect_retries(
+        self, earlier_attempts: Mapping[tuple[str, str], AttemptCounts]
+    ) -> None:
+        """Have each retry replace its transcript's earlier attempt in the counts.
+
+        An attempt stays counted until its retry reports results, so a resume
+        that stops early still counts the attempts it didn't get to.
+        """
+        self._earlier_attempts = dict(earlier_attempts)
 
     def _report_metrics(
         self,
@@ -186,3 +234,17 @@ class Summary(BaseModel):
 
     def __getitem__(self, scanner: str) -> ScannerSummary:
         return self.scanners[scanner]
+
+
+def _remove_attempt(summary: ScannerSummary, attempt: AttemptCounts) -> None:
+    # Floored at zero: concurrent writers can leave the stored summary short of
+    # the recorded results (see `_persist_scan_summary`). The attempt's tokens
+    # and model usage were spent, so they stay.
+    summary.scans = max(summary.scans - 1, 0)
+    summary.results = max(summary.results - attempt.results, 0)
+    summary.unscored = max(summary.unscored - attempt.unscored, 0)
+    summary.errors = max(summary.errors - attempt.errors, 0)
+
+
+def _entry_key(entry_id: str | list[str]) -> str | tuple[str, ...]:
+    return entry_id if isinstance(entry_id, str) else tuple(entry_id)

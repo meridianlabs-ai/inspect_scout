@@ -156,6 +156,8 @@ The merge follows these rules:
 
 - For collection fields like `tags`, `metadata`, `scanners`, `worklist`, and `validation`, values from both the project and scan job are combined. If there are key conflicts, the scan job value takes precedence.
 
+- If the project lists a scanner more than once, each one gets a number that no other scanner uses (e.g. `refusal_1` and `refusal_2`). If the scan job has a scanner named `refusal`, that one runs instead of them. A `worklist` or `validation` entry for `refusal` applies to each one that has no entry of its own.
+
 For example, given this project:
 
 ```{.yaml filename="scout.yaml"}

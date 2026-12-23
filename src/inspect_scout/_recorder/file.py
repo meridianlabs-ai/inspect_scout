@@ -365,7 +365,9 @@ class FileRecorder(ScanRecorder):
         scan_spec = await _read_scan_spec(scan_dir)
         scan_buffer_dir = RecorderBuffer.buffer_dir(scan_location)
         if scan_buffer_dir.exists():
-            await anyio.to_thread.run_sync(move_older_buffer_files, scan_buffer_dir)
+            await anyio.to_thread.run_sync(
+                move_older_buffer_files, scan_buffer_dir, scan_spec.scanners
+            )
 
         # write each scanner's compacted parquet. when a prior sync has
         # already written one (e.g. on a multi-call eval_set lifecycle),

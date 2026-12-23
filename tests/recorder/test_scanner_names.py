@@ -588,8 +588,16 @@ async def test_the_newer_of_an_older_and_a_current_buffer_file_wins(
         pa.table({"scanner_key": pa.array([], pa.string())}),
         pa.table({"scanner_key": pa.array([None], pa.string())}),
         pa.table({"scanner_key": ["s", "other"]}),
+        pa.table({"scanner_key": ["other"]}),
     ],
-    ids=["unreadable", "no-scanner-key", "no-rows", "null-key", "two-keys"],
+    ids=[
+        "unreadable",
+        "no-scanner-key",
+        "no-rows",
+        "null-key",
+        "two-keys",
+        "not-in-scan",
+    ],
 )
 @pytest.mark.asyncio
 async def test_sync_stops_on_an_older_buffer_file_it_cannot_attribute(

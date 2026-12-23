@@ -6,7 +6,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from logging import getLogger
-from typing import Any, BinaryIO, Final, Sequence, Set, TypeVar, cast
+from typing import Any, BinaryIO, Collection, Final, Sequence, Set, TypeVar, cast
 
 import anyio
 import jsonlines
@@ -126,7 +126,7 @@ class RecorderBuffer:
         """
         self._buffer_dir = RecorderBuffer.buffer_dir(scan_location)
         self._buffer_dir.mkdir(parents=True, exist_ok=True)
-        move_older_buffer_files(self._buffer_dir)
+        move_older_buffer_files(self._buffer_dir, spec.scanners)
         self._spec = spec
         self._pool_dedup = pool_dedup
 
@@ -674,13 +674,14 @@ def cleanup_buffer_dir(buffer_dir: UPath) -> None:
     _invalidate_buffer_state(buffer_dir)
 
 
-def move_older_buffer_files(buffer_dir: UPath) -> None:
+def move_older_buffer_files(buffer_dir: UPath, scanners: Collection[str]) -> None:
     """Move files an older version buffered into their scanner's current dir.
 
     Older versions named the dir `scanner=<readable>`, which two scanners
     could share; each file's `scanner_key` names its exact scanner. The newer
     of two files for one transcript wins. The old dirs stay: a process still
-    running an older version may write to them.
+    running an older version may write to them. A file that is unreadable,
+    or whose rows do not name exactly one of `scanners`, raises and stays.
     """
     for older in buffer_dir.glob("scanner=*"):
         if "~" in older.name:
@@ -688,16 +689,16 @@ def move_older_buffer_files(buffer_dir: UPath) -> None:
         for path in older.glob("*.parquet"):
             try:
                 keys = pq.read_table(path.as_posix(), columns=["scanner_key"])
-                scanners = set(keys["scanner_key"].to_pylist())
+                keys_in_file = set(keys["scanner_key"].to_pylist())
             except FileNotFoundError:
                 continue  # another process moved it first
             except Exception as ex:
                 raise RuntimeError(f"Cannot read older buffer file {path}") from ex
-            scanner = next(iter(scanners)) if len(scanners) == 1 else None
-            if not isinstance(scanner, str):
+            scanner = next(iter(keys_in_file)) if len(keys_in_file) == 1 else None
+            if not isinstance(scanner, str) or scanner not in scanners:
                 raise RuntimeError(
                     f"Cannot attribute older buffer file {path} to one scanner "
-                    f"(scanner_key values: {sorted(map(str, scanners))})"
+                    f"of this scan (scanner_key values: {sorted(map(str, keys_in_file))})"
                 )
             target = buffer_dir / f"scanner={_sanitize_component(scanner)}"
             target.mkdir(exist_ok=True)

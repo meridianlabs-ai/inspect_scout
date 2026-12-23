@@ -580,6 +580,45 @@ async def test_the_newer_of_an_older_and_a_current_buffer_file_wins(
     assert list(results.scanners["s"]["value"]) == [expected]
 
 
+@pytest.mark.parametrize("step", ["read", "replace"])
+@pytest.mark.asyncio
+async def test_sync_skips_an_older_buffer_file_another_process_moved_first(
+    tmp_path: Path,
+    scout_buffer_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+) -> None:
+    location = (await _older_version_scan(tmp_path, ["s"])).scan_dir.as_posix()
+    older = _older_buffer_dir(location, "s") / "t.parquet"
+    current = (
+        Path(RecorderBuffer.buffer_dir(location).as_posix())
+        / f"scanner={_sanitize_component('s')}"
+        / "t.parquet"
+    )
+    real_read_table, real_replace = pq.read_table, os.replace
+
+    def other_process_moves(path: Any, at: str) -> None:
+        if at == step and Path(path) == older and older.exists():
+            current.parent.mkdir(exist_ok=True)
+            real_replace(older, current)
+
+    def read_table(path: Any, *args: Any, **kwargs: Any) -> pa.Table:
+        other_process_moves(path, "read")
+        return real_read_table(path, *args, **kwargs)
+
+    def replace(src: Any, dst: Any) -> None:
+        other_process_moves(src, "replace")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(pq, "read_table", read_table)
+    monkeypatch.setattr(os, "replace", replace)
+
+    await FileRecorder.sync(location, complete=True)
+
+    results = await scan_results_df_async(location)
+    assert list(results.scanners["s"]["value"]) == [0]
+
+
 @pytest.mark.parametrize(
     "contents",
     [

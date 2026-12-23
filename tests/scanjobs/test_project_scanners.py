@@ -1,5 +1,6 @@
 import asyncio
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -116,7 +117,7 @@ def _rescan(scanners: ScanJobConfig | dict[str, Scanner[Any]]) -> Status:
     )
 
 
-def _job_config(tags: dict[str, object]) -> ScanJobConfig:
+def _job_config(tags: Mapping[str, object]) -> ScanJobConfig:
     return ScanJobConfig.model_validate(
         {
             "scanners": {

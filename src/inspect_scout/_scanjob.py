@@ -1,5 +1,6 @@
 import copy
 import inspect
+import posixpath
 import re
 from collections.abc import Set
 from functools import cache, wraps
@@ -223,7 +224,7 @@ class ScanJob:
             )
 
         # Cached for this pass only: numbering probes the same names many times.
-        storage_key = cache(_storage_key)
+        storage_keys = cache(_storage_keys)
         named_scanners = [
             (given_name, scanner)
             for given_name, scanner in self._named_scanners
@@ -231,8 +232,9 @@ class ScanJob:
         ]
         name_counts = Counter(names[name].lower() for name, _ in named_scanners)
         taken = {
-            storage_key(name)
+            key
             for name in [*(names[name] for name, _ in named_scanners), *project]
+            for key in storage_keys(name)
         }
         job_scanners: dict[str, Scanner[Any]] = {}
         job_names: dict[str, str] = {}
@@ -243,15 +245,19 @@ class ScanJob:
             else:
                 collides = name_counts[name.lower()] > 1 or name.lower() in groups
             if collides:
-                name = _numbered_name(safe_scanner_name(given_name), taken, storage_key)
-                taken.add(storage_key(name))
+                name = _numbered_name(
+                    safe_scanner_name(given_name), taken, storage_keys
+                )
+                taken.update(storage_keys(name))
 
             job_scanners[name] = scanner
             job_names[name] = given_name
 
         # Project scanners get numbers clear of the names that are stored, not
         # of job names that were renumbered, so a re-run finds the same numbers.
-        taken = {storage_key(name) for name in [*job_scanners, *project]}
+        taken = {
+            key for name in [*job_scanners, *project] for key in storage_keys(name)
+        }
         # A project key belongs to its own entry, so another entry never reuses it.
         own_identities = {
             name: _scanner_identity(scanner)
@@ -277,8 +283,8 @@ class ScanJob:
                     if candidate == identity
                 }
                 reusable = same_scanner - numbered_names.keys()
-                name = _numbered_name(given_name, taken, storage_key, reusable)
-                taken.add(storage_key(name))
+                name = _numbered_name(given_name, taken, storage_keys, reusable)
+                taken.update(storage_keys(name))
                 project_scanners[name] = scanner
                 numbered_names[name] = given_name
 
@@ -670,20 +676,23 @@ def safe_scanner_name(scanner: str, max_length: int = 55) -> str:
 
 def _numbered_name(
     name: str,
-    taken: set[str],
-    storage_key: Callable[[str], str],
+    taken: Set[tuple[str, str]],
+    storage_keys: Callable[[str], tuple[tuple[str, str], ...]],
     reusable: Set[str] = frozenset(),
 ) -> str:
     return next(
         numbered
         for numbered in (f"{name}_{number}" for number in count(1))
-        if storage_key(numbered) not in taken or numbered in reusable
+        if taken.isdisjoint(storage_keys(numbered)) or numbered in reusable
     )
 
 
-def _storage_key(name: str) -> str:
-    """Key of the files that store a scanner's results, as compared on any filesystem."""
-    return sanitize_component(name).lower()
+def _storage_keys(name: str) -> tuple[tuple[str, str], ...]:
+    """Keys of the buffer and the file that store a scanner's results, as compared on any filesystem."""
+    return (
+        ("buffer", sanitize_component(name).lower()),
+        ("file", posixpath.normpath(f"{name}.parquet").lower()),
+    )
 
 
 class _ScannerIdentity(NamedTuple):

@@ -285,6 +285,13 @@ def test_package_scanner_listed_twice() -> None:
             {"Tagged": "a", "tagged_2": "b", "tagged/1": "c", "other": "job"},
             id="number-whose-results-path-another-name-uses",
         ),
+        pytest.param(
+            _keyed(("Tagged", "a"), ("tagged", "b"), ("./tagged_1", "c")),
+            OTHER_JOB,
+            # Results are read back by file name, so `./tagged_1` reads as `tagged_1`.
+            {"Tagged": "a", "tagged_2": "b", "tagged_1": "c", "other": "job"},
+            id="number-whose-results-file-another-name-uses",
+        ),
     ],
 )
 def test_listed_scanners(project: str, job: str, expected: dict[str, str]) -> None:

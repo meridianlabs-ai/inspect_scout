@@ -43,11 +43,13 @@ def _dump_google_object(obj: Any) -> Any:
 
 
 def _normalize_google_param_schema(obj: Any) -> Any:
-    """Dump nested Google Schema objects and lowercase OpenAPI type strings."""
+    """Dump nested Google Schema objects, drop None fields, and lowercase OpenAPI types."""
     dumped = _dump_google_object(obj)
     if isinstance(dumped, dict):
         out: dict[str, Any] = {}
         for key, value in dumped.items():
+            if value is None:
+                continue
             if (
                 key == "type"
                 and isinstance(value, str)
@@ -64,12 +66,11 @@ def _normalize_google_param_schema(obj: Any) -> Any:
 
 def _normalize_google_func_decl(func_decl: dict[str, Any]) -> dict[str, Any]:
     out = dict(func_decl)
-    if "parameters_json_schema" in out:
-        if out.get("parameters") is None:
-            out.pop("parameters", None)
-        if "parametersJsonSchema" not in out:
-            out["parametersJsonSchema"] = out.pop("parameters_json_schema")
-    if out.get("parameters") is not None:
+    if "parameters_json_schema" in out and "parametersJsonSchema" not in out:
+        out["parametersJsonSchema"] = out.pop("parameters_json_schema")
+    if out.get("parameters") is None:
+        out.pop("parameters", None)
+    else:
         out["parameters"] = _normalize_google_param_schema(out["parameters"])
     return out
 

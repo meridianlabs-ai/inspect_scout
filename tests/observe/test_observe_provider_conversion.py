@@ -294,6 +294,44 @@ else:
             ["get_weather"],
             "string",
         ),
+        (
+            [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "get_weather",
+                            "description": "Get weather",
+                            "parameters": None,
+                            "parametersJsonSchema": {
+                                "type": "object",
+                                "properties": {"city": {"type": "string"}},
+                            },
+                        }
+                    ]
+                }
+            ],
+            ["get_weather"],
+            "string",
+        ),
+        (
+            [
+                {
+                    "function_declarations": [
+                        {
+                            "name": "get_weather",
+                            "description": "Get weather",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": {"city": {"type": "STRING"}},
+                                "required": None,
+                            },
+                        }
+                    ]
+                }
+            ],
+            ["get_weather"],
+            "string",
+        ),
     ],
     ids=[
         "sdk_enum_function_declaration",
@@ -306,6 +344,8 @@ else:
         "sdk_code_execution",
         "dict_uppercase_param_schema",
         "dict_nested_sdk_schema",
+        "dict_null_parameters_with_json_schema",
+        "dict_null_required_in_parameters",
     ],
 )
 async def test_google_build_event_tools(
@@ -668,6 +708,25 @@ async def test_google_build_event_logs_warning_on_malformed_request_fields(
     assert len(caplog.records) == 3
 
 
+@pytest.mark.asyncio
+async def test_google_build_event_preserves_other_settings_on_bridge_policy_schema_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A dict responseSchema that raises BridgePolicyError still preserves other settings."""
+    with caplog.at_level(logging.WARNING):
+        event = await _build_google_event(
+            {
+                "config": {
+                    "temperature": 0.4,
+                    "responseSchema": {"properties": "oops"},
+                }
+            }
+        )
+    assert event.config.temperature == 0.4
+    assert event.config.response_schema is None
+    assert len(caplog.records) == 1
+
+
 # --------------------------------------------------------------------------- #
 # OpenAI: refusal and limit error mapping via openai_handle_bad_request
 # --------------------------------------------------------------------------- #
@@ -695,6 +754,28 @@ def _openai_api_error(
         )
     else:
         err = openai.APIError(message, request=req, body=body)
+    err.code = code
+    err.type = error_type
+    return err
+
+
+def _openai_status_error(
+    status: int,
+    *,
+    code: str | None,
+    error_type: str | None,
+    message: str,
+) -> openai.APIStatusError:
+    req = httpx2.Request("POST", "http://test")
+    resp = httpx2.Response(status, request=req)
+    body: dict[str, Any] = {"type": error_type, "code": code, "message": message}
+    cls_map: dict[int, type[openai.APIStatusError]] = {
+        400: openai.BadRequestError,
+        403: openai.PermissionDeniedError,
+        422: openai.UnprocessableEntityError,
+    }
+    err_cls = cls_map.get(status, openai.APIStatusError)
+    err = err_cls(message=message, response=resp, body=body)
     err.code = code
     err.type = error_type
     return err
@@ -820,6 +901,54 @@ OPENAI_ERROR_CASES = [
         None,
         "context too long",
         id="context_length_exceeded",
+    ),
+    pytest.param(
+        _openai_status_error(
+            422,
+            code="context_length_exceeded",
+            error_type="invalid_request_error",
+            message="context too long (422)",
+        ),
+        "model_length",
+        None,
+        "context too long (422)",
+        id="unprocessable_422_context_length",
+    ),
+    pytest.param(
+        _openai_status_error(
+            422,
+            code="content_filter",
+            error_type="invalid_request_error",
+            message="filtered (422)",
+        ),
+        "content_filter",
+        StopDetails(type="refusal", explanation="filtered (422)"),
+        "filtered (422)",
+        id="unprocessable_422_content_filter",
+    ),
+    pytest.param(
+        _openai_status_error(
+            403,
+            code="content_policy_violation",
+            error_type="invalid_request_error",
+            message="policy violation (403)",
+        ),
+        "content_filter",
+        StopDetails(type="refusal", explanation="policy violation (403)"),
+        "policy violation (403)",
+        id="permission_denied_403_policy_code",
+    ),
+    pytest.param(
+        _openai_status_error(
+            413,
+            code="context_length_exceeded",
+            error_type="invalid_request_error",
+            message="payload too large (413)",
+        ),
+        "model_length",
+        None,
+        "payload too large (413)",
+        id="payload_too_large_413_context_length",
     ),
     pytest.param(
         _openai_permission_blocked_error(),
@@ -1743,7 +1872,15 @@ async def test_openai_responses_explicit_close_after_next_and_anext_emits_captur
     await async_stream.close()
     await async_stream.close()
 
-    assert len(captures) == 2
+    async_stream_aclose = await async_client.responses.create(
+        model="gpt-5", input="hi", stream=True
+    )
+    assert isinstance(await anext(async_stream_aclose), ResponseCreatedEvent)
+    assert isinstance(await anext(async_stream_aclose), ResponseErrorEvent)
+    await async_stream_aclose.aclose()
+    await async_stream_aclose.aclose()
+
+    assert len(captures) == 3
     for captured in captures:
         event = await provider.build_event(captured)
         assert isinstance(event, ModelEvent)
@@ -1753,3 +1890,69 @@ async def test_openai_responses_explicit_close_after_next_and_anext_emits_captur
         assert event.output.choices[0].stop_details == StopDetails(
             type="refusal", explanation="bio blocked"
         )
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_next_and_anext_exhaustion_and_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Draining or failing via next()/anext() emits once with the terminal state."""
+    provider, captures = _install_isolated_openai_provider(monkeypatch)
+    body = _sse_payload(
+        [
+            {
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": _responses_payload(status="in_progress"),
+            },
+            {
+                "type": "error",
+                "sequence_number": 1,
+                "code": "bio_policy",
+                "message": "bio blocked",
+                "param": None,
+            },
+        ]
+    )
+
+    sync_client = openai.OpenAI(
+        api_key="test",
+        http_client=httpx2.Client(
+            transport=httpx2.MockTransport(
+                lambda _req: httpx2.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=body
+                )
+            )
+        ),
+    )
+    sync_stream = sync_client.responses.create(model="gpt-5", input="hi", stream=True)
+    assert isinstance(next(sync_stream), ResponseCreatedEvent)
+    assert isinstance(next(sync_stream), ResponseErrorEvent)
+    with pytest.raises(StopIteration):
+        next(sync_stream)
+
+    async_client = openai.AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(
+                lambda _req: httpx2.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=body
+                )
+            )
+        ),
+    )
+    async_stream = await async_client.responses.create(
+        model="gpt-5", input="hi", stream=True
+    )
+    assert isinstance(await anext(async_stream), ResponseCreatedEvent)
+    assert isinstance(await anext(async_stream), ResponseErrorEvent)
+    with pytest.raises(StopAsyncIteration):
+        await anext(async_stream)
+
+    assert len(captures) == 2
+    for captured in captures:
+        event = await provider.build_event(captured)
+        assert isinstance(event, ModelEvent)
+        assert event.error is not None
+        assert "bio_policy" in event.error
+        assert event.output.choices[0].stop_reason == "content_filter"

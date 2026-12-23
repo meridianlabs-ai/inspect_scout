@@ -12,17 +12,38 @@ from .provider import ObjectProxyBase, ObserveEmit
 
 
 def _openai_error_output(model_name: str, error: Exception) -> ModelOutput | None:
-    """Map an OpenAI bad-request or mid-stream refusal error via inspect_ai."""
+    """Map an OpenAI bad-request or refusal/limit error via inspect_ai."""
     from inspect_ai.model._openai import (
         OpenAIResponseError,
         openai_handle_bad_request,
         openai_handle_stream_error,
+        openai_refusal_model_output,
     )
-    from openai import APIError, BadRequestError
+    from openai import (
+        APIError,
+        APIStatusError,
+        BadRequestError,
+        UnprocessableEntityError,
+    )
 
-    if isinstance(error, BadRequestError):
+    if isinstance(error, (BadRequestError, UnprocessableEntityError)):
         handled = openai_handle_bad_request(model_name, error)
         return handled if isinstance(handled, ModelOutput) else None
+    if isinstance(error, APIStatusError):
+        # Non-400/422 HTTP errors (e.g. 403 IP block) must not trigger the
+        # invalid_request_error + "blocked" text heuristic, so only match
+        # explicit refusal/limit error codes.
+        if error.code is None:
+            return None
+        body = error.body
+        content = (
+            str(body["message"])
+            if isinstance(body, dict) and "message" in body
+            else error.message
+        )
+        return openai_refusal_model_output(
+            model_name, error.code, None, error.message, content
+        )
     if isinstance(error, (APIError, OpenAIResponseError)):
         return openai_handle_stream_error(model_name, error)
     return None
@@ -629,6 +650,54 @@ class OpenAIChatAsyncStreamCapture(ObjectProxyBase):
             self._self_emit(data)
 
 
+class _OpenAIResponsesStreamState:
+    """Shared capture state for sync and async OpenAI Responses API streams."""
+
+    def __init__(self, request_kwargs: dict[str, Any], emit: ObserveEmit) -> None:
+        self.request_kwargs = request_kwargs
+        self.emit = emit
+        self.response_snapshot: Any = None
+        self.error: Exception | None = None
+        self.event_error: Exception | None = None
+        self.has_unemitted = False
+        self.context_depth = 0
+
+    def record_event(self, event: Any) -> None:
+        # Track the latest Response snapshot from any lifecycle event
+        # (created/queued/in_progress/completed/incomplete/failed) so a
+        # mid-stream error still has something to emit.
+        if hasattr(event, "response") and event.response is not None:
+            self.response_snapshot = event.response
+            self.has_unemitted = True
+        stream_error = _responses_event_error(event)
+        if stream_error is not None:
+            self.event_error = stream_error
+            self.has_unemitted = True
+
+    def record_error(self, error: Exception) -> None:
+        self.error = error
+        self.has_unemitted = True
+
+    def emit_pending(self) -> None:
+        if not self.has_unemitted:
+            return
+        effective_error = self.error if self.error is not None else self.event_error
+        # Emit when we have a snapshot, OR when an error fired before any
+        # event arrived (so build_event can synthesize a content-filter
+        # event from request + error). A clean iteration with no events
+        # and no error stays silent.
+        if self.response_snapshot is not None or effective_error is not None:
+            self.has_unemitted = False
+            data: dict[str, Any] = {
+                "request": self.request_kwargs,
+                "response": self.response_snapshot,
+                "api": "responses",
+            }
+            if effective_error is not None:
+                data["error"] = effective_error
+            self.emit(data)
+
+
 class OpenAIResponsesStreamCapture(ObjectProxyBase):
     """Capture wrapper for OpenAI Responses API sync streams."""
 
@@ -639,90 +708,44 @@ class OpenAIResponsesStreamCapture(ObjectProxyBase):
         emit: ObserveEmit,
     ) -> None:
         super().__init__(stream)
-        self._self_request_kwargs = request_kwargs
-        self._self_emit = emit
-        self._self_response_snapshot: Any = None
-        self._self_error: Exception | None = None
-        self._self_event_error: Exception | None = None
-        self._self_has_unemitted = False
-        self._self_context_depth = 0
-
-    def _self_record_event(self, event: Any) -> None:
-        # Track the latest Response snapshot from any lifecycle event
-        # (created/queued/in_progress/completed/incomplete/failed) so a
-        # mid-stream error still has something to emit.
-        if hasattr(event, "response") and event.response is not None:
-            self._self_response_snapshot = event.response
-            self._self_has_unemitted = True
-        stream_error = _responses_event_error(event)
-        if stream_error is not None:
-            self._self_event_error = stream_error
-            self._self_has_unemitted = True
-
-    def _self_emit_pending(self) -> None:
-        if not self._self_has_unemitted:
-            return
-        effective_error = (
-            self._self_error if self._self_error is not None else self._self_event_error
-        )
-        # Emit when we have a snapshot, OR when an error fired before any
-        # event arrived (so build_event can synthesize a content-filter
-        # event from request + error). A clean iteration with no events
-        # and no error stays silent.
-        if self._self_response_snapshot is not None or effective_error is not None:
-            self._self_has_unemitted = False
-            data: dict[str, Any] = {
-                "request": self._self_request_kwargs,
-                "response": self._self_response_snapshot,
-                "api": "responses",
-            }
-            if effective_error is not None:
-                data["error"] = effective_error
-            self._self_emit(data)
+        self._self_state = _OpenAIResponsesStreamState(request_kwargs, emit)
 
     def close(self) -> Any:
         try:
             return self.__wrapped__.close()
         finally:
-            self._self_emit_pending()
+            self._self_state.emit_pending()
 
     def __enter__(self) -> "OpenAIResponsesStreamCapture":
         self.__wrapped__.__enter__()
-        self._self_context_depth += 1
+        self._self_state.context_depth += 1
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
-        self._self_context_depth = max(0, self._self_context_depth - 1)
+        self._self_state.context_depth = max(0, self._self_state.context_depth - 1)
         try:
             return self.__wrapped__.__exit__(exc_type, exc_val, exc_tb)
         finally:
-            if self._self_context_depth == 0:
-                self._self_emit_pending()
+            if self._self_state.context_depth == 0:
+                self._self_state.emit_pending()
 
     def __next__(self) -> Any:
         try:
             event = next(self.__wrapped__)
         except StopIteration:
-            self._self_emit_pending()
+            self._self_state.emit_pending()
             raise
         except Exception as e:
-            self._self_error = e
-            self._self_has_unemitted = True
-            self._self_emit_pending()
+            self._self_state.record_error(e)
+            self._self_state.emit_pending()
             raise
-        self._self_record_event(event)
+        self._self_state.record_event(event)
         return event
 
     def __iter__(self) -> Iterator[Any]:
         completed = False
+        wrapped_iter = iter(self.__wrapped__)
         try:
-            try:
-                wrapped_iter = iter(self.__wrapped__)
-            except Exception as e:
-                self._self_error = e
-                self._self_has_unemitted = True
-                completed = True
-                raise
             while True:
                 try:
                     event = next(wrapped_iter)
@@ -730,15 +753,14 @@ class OpenAIResponsesStreamCapture(ObjectProxyBase):
                     completed = True
                     return
                 except Exception as e:
-                    self._self_error = e
-                    self._self_has_unemitted = True
+                    self._self_state.record_error(e)
                     completed = True
                     raise
-                self._self_record_event(event)
+                self._self_state.record_event(event)
                 yield event
         finally:
-            if completed or self._self_context_depth == 0:
-                self._self_emit_pending()
+            if completed or self._self_state.context_depth == 0:
+                self._self_state.emit_pending()
 
 
 class OpenAIResponsesAsyncStreamCapture(ObjectProxyBase):
@@ -751,90 +773,50 @@ class OpenAIResponsesAsyncStreamCapture(ObjectProxyBase):
         emit: ObserveEmit,
     ) -> None:
         super().__init__(stream)
-        self._self_request_kwargs = request_kwargs
-        self._self_emit = emit
-        self._self_response_snapshot: Any = None
-        self._self_error: Exception | None = None
-        self._self_event_error: Exception | None = None
-        self._self_has_unemitted = False
-        self._self_context_depth = 0
-
-    def _self_record_event(self, event: Any) -> None:
-        # Track the latest Response snapshot from any lifecycle event
-        # (created/queued/in_progress/completed/incomplete/failed) so a
-        # mid-stream error still has something to emit.
-        if hasattr(event, "response") and event.response is not None:
-            self._self_response_snapshot = event.response
-            self._self_has_unemitted = True
-        stream_error = _responses_event_error(event)
-        if stream_error is not None:
-            self._self_event_error = stream_error
-            self._self_has_unemitted = True
-
-    def _self_emit_pending(self) -> None:
-        if not self._self_has_unemitted:
-            return
-        effective_error = (
-            self._self_error if self._self_error is not None else self._self_event_error
-        )
-        # Emit when we have a snapshot, OR when an error fired before any
-        # event arrived (so build_event can synthesize a content-filter
-        # event from request + error). A clean iteration with no events
-        # and no error stays silent.
-        if self._self_response_snapshot is not None or effective_error is not None:
-            self._self_has_unemitted = False
-            data: dict[str, Any] = {
-                "request": self._self_request_kwargs,
-                "response": self._self_response_snapshot,
-                "api": "responses",
-            }
-            if effective_error is not None:
-                data["error"] = effective_error
-            self._self_emit(data)
+        self._self_state = _OpenAIResponsesStreamState(request_kwargs, emit)
 
     async def close(self) -> Any:
         try:
             return await self.__wrapped__.close()
         finally:
-            self._self_emit_pending()
+            self._self_state.emit_pending()
+
+    async def aclose(self) -> Any:
+        try:
+            return await self.__wrapped__.aclose()
+        finally:
+            self._self_state.emit_pending()
 
     async def __aenter__(self) -> "OpenAIResponsesAsyncStreamCapture":
         await self.__wrapped__.__aenter__()
-        self._self_context_depth += 1
+        self._self_state.context_depth += 1
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
-        self._self_context_depth = max(0, self._self_context_depth - 1)
+        self._self_state.context_depth = max(0, self._self_state.context_depth - 1)
         try:
             return await self.__wrapped__.__aexit__(exc_type, exc_val, exc_tb)
         finally:
-            if self._self_context_depth == 0:
-                self._self_emit_pending()
+            if self._self_state.context_depth == 0:
+                self._self_state.emit_pending()
 
     async def __anext__(self) -> Any:
         try:
             event = await self.__wrapped__.__anext__()
         except StopAsyncIteration:
-            self._self_emit_pending()
+            self._self_state.emit_pending()
             raise
         except Exception as e:
-            self._self_error = e
-            self._self_has_unemitted = True
-            self._self_emit_pending()
+            self._self_state.record_error(e)
+            self._self_state.emit_pending()
             raise
-        self._self_record_event(event)
+        self._self_state.record_event(event)
         return event
 
     async def __aiter__(self) -> AsyncIterator[Any]:
         completed = False
+        wrapped_iter = aiter(self.__wrapped__)
         try:
-            try:
-                wrapped_iter = aiter(self.__wrapped__)
-            except Exception as e:
-                self._self_error = e
-                self._self_has_unemitted = True
-                completed = True
-                raise
             while True:
                 try:
                     event = await anext(wrapped_iter)
@@ -842,12 +824,11 @@ class OpenAIResponsesAsyncStreamCapture(ObjectProxyBase):
                     completed = True
                     return
                 except Exception as e:
-                    self._self_error = e
-                    self._self_has_unemitted = True
+                    self._self_state.record_error(e)
                     completed = True
                     raise
-                self._self_record_event(event)
+                self._self_state.record_event(event)
                 yield event
         finally:
-            if completed or self._self_context_depth == 0:
-                self._self_emit_pending()
+            if completed or self._self_state.context_depth == 0:
+                self._self_state.emit_pending()

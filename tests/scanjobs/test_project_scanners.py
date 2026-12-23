@@ -370,6 +370,13 @@ def test_job_replaces_both_case_spellings(
             id="number-the-job-gave-up",
         ),
         pytest.param(
+            _keyed(("Tagged", "a"), ("tagged", "b")) + "worklist:\n"
+            "  - {scanner: tagged_1, transcripts: [t1]}\n",
+            {"tagged_1": "c", "tagged-1": "d"},
+            {"tagged_1": "t1=b"},
+            id="number-the-job-gave-up-in-a-worklist",
+        ),
+        pytest.param(
             _keyed(("Tagged", "a"), ("tagged", "b")),
             {"tagged": "c", "TAGGED": "d"},
             {
@@ -447,6 +454,43 @@ def test_job_scanner_from_an_earlier_version_of_a_project_scanner() -> None:
         "tagged_1": "t1=v1-a t2=v1-a",
         "tagged_2": "t1=v2-a t2=v2-a",
         "tagged_3": "t1=v2-b t2=v2-b",
+    }
+
+
+GAVE_UP_JOB = {"tagged_1": "c", "tagged-1": "d"}
+
+
+@pytest.mark.parametrize("source", ["cli", "scan", "scan-job-config"])
+def test_validation_entry_for_the_number_the_job_gave_up(source: str) -> None:
+    project = _keyed(("Tagged", "a"), ("tagged", "b"))
+    if source == "cli":
+        location = _scan_with_cli(
+            project,
+            "scanners:\n"
+            "  tagged_1: {name: tagged, file: scanners.py, params: {tag: c}}\n"
+            "  tagged-1: {name: tagged, file: scanners.py, params: {tag: d}}\n",
+            "-V",
+            "tagged:t1.csv",
+        )
+    else:
+        Path("scout.yaml").write_text(project)
+        job = _job_config(GAVE_UP_JOB)
+        if source == "scan-job-config":
+            job.validation = {"tagged": "t1.csv"}
+        location = scan(
+            scanners=job,
+            transcripts=transcripts_from("transcripts"),
+            scans="scans",
+            max_processes=1,
+            display="none",
+            validation={"tagged": "t1.csv"} if source == "scan" else None,
+        ).location
+
+    assert _validated(location) == {
+        "Tagged": "",
+        "tagged_1": "t1",
+        "tagged_1_1": "",
+        "tagged_1_2": "",
     }
 
 

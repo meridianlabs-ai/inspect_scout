@@ -745,6 +745,8 @@ def entries_by_scanner(
 ) -> dict[str, _Entry]:
     """Key entries by the stored name of their scanner.
 
+    A name that a scanner is stored under but was not given, such as a number,
+    selects that scanner even when another scanner was given that name.
     A match by stored name wins over the given name, and that over another form.
     """
     by_stored_name: dict[str, _Entry] = {}
@@ -756,10 +758,10 @@ def entries_by_scanner(
             stored for stored, given in given_names.items() if given == name
         ]
 
-        if given_this_name:
-            by_given_name.update(dict.fromkeys(given_this_name, entry))
-        elif name in given_names:
+        if given_names.get(name, name) != name:
             by_stored_name[name] = entry
+        elif given_this_name:
+            by_given_name.update(dict.fromkeys(given_this_name, entry))
         else:
             same_form = _scanners_with_same_form(name, given_names)
             by_other_form.update(dict.fromkeys(same_form or [name], entry))

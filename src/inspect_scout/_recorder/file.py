@@ -1,5 +1,6 @@
 import functools
 import io
+import itertools
 import json
 import os
 import secrets
@@ -41,14 +42,16 @@ from upath import UPath
 if TYPE_CHECKING:
     from pyarrow import Scalar
 
-from inspect_scout._recorder.summary import Summary
+from inspect_scout._recorder.summary import AttemptCounts, Summary
 
 from .._query.sql import quote_identifier
 from .._recorder.buffer import (
+    ATTEMPT_COLUMNS,
     SCAN_ERRORS,
     SCAN_SUMMARY,
     RecorderBuffer,
     cleanup_buffer_dir,
+    count_attempt,
     decode_recorded_value,
     move_older_buffer_files,
     read_buffer_errors,
@@ -171,7 +174,8 @@ class FileRecorder(ScanRecorder):
         `is_recorded` returns False for errored transcripts so they're
         re-processed. `_errors.jsonl` is rewritten with the outstanding
         errors, and recording a transcript replaces its entries, so an
-        error doesn't outlive a successful retry.
+        error doesn't outlive a successful retry. The retry replaces the
+        errored attempt in the summary's counts too.
 
         Results synced to the scan location count too, so a resume without
         this machine's buffer (e.g. on a new machine) skips them; see
@@ -192,6 +196,7 @@ class FileRecorder(ScanRecorder):
             _reconcile_with_synced, self._scan_dir, self.scan_spec, self._scan_buffer
         )
         self._scan_buffer.reset_errors(reconciled.errors)
+        self._scan_buffer.expect_retries(reconciled.errored_attempts)
         self._recorded = reconciled.recorded
         return self._scan_spec
 
@@ -840,6 +845,9 @@ class _Reconciled(NamedTuple):
     errors: list[Error]
     """Errors of the transcripts whose winning results include one."""
 
+    errored_attempts: dict[tuple[str, str], AttemptCounts]
+    """Per (transcript_id, scanner) of those, what its results count as."""
+
 
 def _reconcile_with_synced(
     scan_dir: UPath, spec: ScanSpec, buffer: RecorderBuffer
@@ -857,11 +865,13 @@ def _reconcile_with_synced(
     synced_errors = _read_scan_errors(scan_dir)
     recorded: dict[str, set[str]] = {}
     errors: list[Error] = []
+    errored_attempts: dict[tuple[str, str], AttemptCounts] = {}
     for scanner in spec.scanners:
         with _open_synced_parquet(scan_dir, scanner) as synced:
-            synced_all, synced_errored = (
-                _read_synced_index(synced) if synced is not None else (set(), set())
+            synced_all, errored_row_groups = (
+                _read_synced_index(synced) if synced is not None else (set(), {})
             )
+        synced_errored = errored_row_groups.keys()
         synced_ok = synced_all - synced_errored
         buffered: set[str] = set()
         ok: set[str] = set()
@@ -888,31 +898,66 @@ def _reconcile_with_synced(
             and e.transcript_id in synced_errored
             and e.transcript_id not in buffered
         )
-    return _Reconciled(recorded, errors)
+        for transcript_id in buffered_errored:
+            errored_attempts[transcript_id, scanner] = buffer.attempt_counts(
+                transcript_id, scanner
+            )
+        if synced_only := synced_errored - buffered:
+            for transcript_id, counts in _synced_attempts(
+                scan_dir, scanner, {t: errored_row_groups[t] for t in synced_only}
+            ).items():
+                errored_attempts[transcript_id, scanner] = counts
+    return _Reconciled(recorded, errors, errored_attempts)
 
 
-def _read_synced_index(parquet: pq.ParquetFile) -> tuple[set[str], set[str]]:
-    """Synced transcripts with results, and those with errors among them."""
-    transcripts: set[str] = set()
+def _read_synced_index(
+    parquet: pq.ParquetFile,
+) -> tuple[set[str], dict[str, list[int]]]:
+    """Synced transcripts with results, and the row groups of those with errors.
+
+    An errored transcript can also have rows without an error, so its row
+    groups are all those that hold any of its rows.
+    """
+    metadata = parquet.metadata
+    row_group_of_row = itertools.chain.from_iterable(
+        itertools.repeat(i, metadata.row_group(i).num_rows)
+        for i in range(metadata.num_row_groups)
+    )
+    row_group_transcripts: list[set[str]] = [
+        set() for _ in range(metadata.num_row_groups)
+    ]
     errored: set[str] = set()
-    for batch in _synced_batches(parquet, ["transcript_id", "scan_error"]):
-        for row in batch:
-            transcripts.add(row["transcript_id"])
-            if row.get("scan_error") is not None:
-                errored.add(row["transcript_id"])
-    return transcripts, errored
+    rows = itertools.chain.from_iterable(
+        _synced_batches(parquet, ["transcript_id", "scan_error"])
+    )
+    for row, row_group in zip(rows, row_group_of_row, strict=True):
+        row_group_transcripts[row_group].add(row["transcript_id"])
+        if row.get("scan_error") is not None:
+            errored.add(row["transcript_id"])
+    errored_row_groups: dict[str, list[int]] = {}
+    for row_group, transcript_ids in enumerate(row_group_transcripts):
+        for transcript_id in transcript_ids & errored:
+            errored_row_groups.setdefault(transcript_id, []).append(row_group)
+    return set().union(*row_group_transcripts), errored_row_groups
 
 
 def _synced_batches(
     parquet: pq.ParquetFile,
     columns: Sequence[str],
     include: Sequence[str] | None = None,
+    row_groups: list[int] | None = None,
 ) -> Iterator[list[dict[str, Any]]]:
-    """Synced rows a batch at a time, optionally only those of `include`."""
+    """Synced rows a batch at a time, optionally only those of `include`.
+
+    Every row's `columns` are read before `include` filters them, unless
+    `row_groups` limits which are read.
+    """
     names = set(parquet.schema_arrow.names)
     include_ids = pa.array(include, type=pa.string()) if include is not None else None
     for batch in parquet.iter_batches(
-        batch_size=_SYNCED_BATCH_ROWS, columns=[c for c in columns if c in names]
+        batch_size=_SYNCED_BATCH_ROWS,
+        row_groups=row_groups,
+        columns=[c for c in columns if c in names],
     ):
         if include_ids is not None:
             batch = batch.filter(
@@ -934,6 +979,31 @@ def _synced_values(
             yield [
                 decode_recorded_value(row["value"], row["value_type"]) for row in batch
             ]
+
+
+def _synced_attempts(
+    scan_dir: UPath, scanner: str, transcript_row_groups: Mapping[str, Sequence[int]]
+) -> dict[str, AttemptCounts]:
+    """What each transcript's synced results added to the summary.
+
+    Reads values only from the given row groups, those that hold its rows.
+    """
+    row_groups = sorted(set().union(*transcript_row_groups.values()))
+    attempts: dict[str, AttemptCounts] = {}
+    with _open_synced_parquet(scan_dir, scanner) as parquet:
+        if parquet is not None:
+            for batch in _synced_batches(
+                parquet,
+                ["transcript_id", *ATTEMPT_COLUMNS],
+                include=list(transcript_row_groups),
+                row_groups=row_groups,
+            ):
+                for row in batch:
+                    transcript_id = row["transcript_id"]
+                    attempts[transcript_id] = attempts.get(
+                        transcript_id, AttemptCounts()
+                    ).plus(count_attempt([row]))
+    return attempts
 
 
 @contextmanager

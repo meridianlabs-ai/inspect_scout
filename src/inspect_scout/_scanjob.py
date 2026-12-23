@@ -180,14 +180,24 @@ class ScanJob:
             name: self._job_scanner_name(name, numbered)
             for name, _ in self._named_scanners
         }
+        given_uses = Counter(name for name, _ in self._named_scanners)
         name_uses = Counter(names[name] for name, _ in self._named_scanners)
-        replacements = {
-            names[given_name]: scanner
-            for given_name, scanner in self._named_scanners
-            if names[given_name] in project and name_uses[names[given_name]] == 1
+        # A job key equal to a project key replaces that scanner even when
+        # another job key normalizes to it; that other key alone would too.
+        replacers = {
+            names[given_name]: given_name
+            for given_name, _ in self._named_scanners
+            if names[given_name] in project
+            and (
+                given_uses[given_name] == 1
+                if given_name == names[given_name]
+                else name_uses[names[given_name]] == 1
+            )
         }
-        job_keys = {
-            names[given_name]: given_name for given_name, _ in self._named_scanners
+        job_scanners_by_key = dict(self._named_scanners)
+        replacements = {
+            name: job_scanners_by_key[given_name]
+            for name, given_name in replacers.items()
         }
 
         # A replayed spec repeats the project's own entries; only when two of
@@ -200,9 +210,15 @@ class ScanJob:
             and len(project[name]) == 1
             and _scanner_identity(project[name][0]) == _scanner_identity(scanner)
         }
+        repeated = {replacers[name] for name in repeats}
         replacements = {
             name: scanner
             for name, scanner in replacements.items()
+            if name not in repeats
+        }
+        replacers = {
+            name: given_name
+            for name, given_name in replacers.items()
             if name not in repeats
         }
         conflict = next(
@@ -217,7 +233,7 @@ class ScanJob:
         )
         if conflict:
             raise PrerequisiteError(
-                f"The scan job entries {[job_keys[name] for name in conflict]} "
+                f"The scan job entries {[replacers[name] for name in conflict]} "
                 f"replace project scanners {conflict}, whose names differ only in "
                 "case, so their results would share one file. Rename or remove one "
                 "of these scan job entries."
@@ -228,7 +244,7 @@ class ScanJob:
         named_scanners = [
             (given_name, scanner)
             for given_name, scanner in self._named_scanners
-            if names[given_name] not in repeats
+            if given_name not in repeated
         ]
         name_counts = Counter(names[name].lower() for name, _ in named_scanners)
         taken = {
@@ -241,7 +257,7 @@ class ScanJob:
         for given_name, scanner in named_scanners:
             name = names[given_name]
             if name in project:
-                collides = name not in replacements
+                collides = replacers.get(name) != given_name
             else:
                 collides = name_counts[name.lower()] > 1 or name.lower() in groups
             if collides:

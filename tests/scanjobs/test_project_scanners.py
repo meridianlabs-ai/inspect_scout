@@ -268,6 +268,18 @@ def test_package_scanner_listed_twice() -> None:
             id="job-has-exact-name-and-case-alias",
         ),
         pytest.param(
+            _keyed(("tagged", "a")),
+            _keyed(("Tagged", "c"), ("tagged", "d")),
+            {"tagged": "d", "tagged_1": "c"},
+            id="job-has-lowercase-exact-name-and-case-alias",
+        ),
+        pytest.param(
+            _keyed(("Tagged", "a"), ("tagged", "b")),
+            _keyed(("tagged", "c"), ("TAGGED", "d")),
+            {"Tagged_2": "a", "tagged": "c", "tagged_1": "d"},
+            id="job-replaces-later-case-spelling-beside-an-alias",
+        ),
+        pytest.param(
             _keyed(("Tagged", "a"), ("tagged", "b")),
             _keyed(("tagged_1", "b"), file="elsewhere.py"),
             {"Tagged": "a", "tagged_1": "elsewhere-b", "tagged_2": "b"},
@@ -346,6 +358,16 @@ def test_job_replaces_both_case_spellings(
                 "tagged_1_2": "t1=d t2=d",
             },
             id="number-the-job-gave-up",
+        ),
+        pytest.param(
+            _keyed(("Tagged", "a"), ("tagged", "b")),
+            {"tagged": "c", "TAGGED": "d"},
+            {
+                "Tagged_2": "t1=a t2=a",
+                "tagged": "t1=c t2=c",
+                "tagged_1": "t1=d t2=d",
+            },
+            id="exact-name-beside-an-alias",
         ),
         pytest.param(
             _keyed(("Tagged", "a"), ("tagged", "b"), ("tagged/1", "c")),

@@ -106,6 +106,13 @@ class ScanGroup(click.Group):
             if isinstance(param, click.Option) and param.is_flag
             for opt in param.opts + param.secondary_opts
         }
+        short_value_options = {
+            opt
+            for param in self.get_params(ctx)
+            if isinstance(param, click.Option) and not param.is_flag
+            for opt in param.opts
+            if len(opt) == 2
+        }
         file_args: list[str] = []
         option_args = []
         i = 0
@@ -116,10 +123,11 @@ class ScanGroup(click.Group):
                 option_args.append(arg)
                 i += 1
                 # For options that take values, check if next arg exists and is not a flag
-                # (--opt=value already carries its value)
+                # (--opt=value and -Tvalue already carry their value)
                 if (
                     arg not in boolean_flags
                     and "=" not in arg
+                    and not (len(arg) > 2 and arg[:2] in short_value_options)
                     and i < len(normalized_args)
                     and not normalized_args[i].startswith("-")
                 ):

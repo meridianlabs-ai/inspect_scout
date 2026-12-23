@@ -23,6 +23,7 @@ BROKEN_SCANNER = Path(__file__).parent / "broken_scanner.py"
         pytest.param(["--dry-run", "--fail-on-error"], 25, id="flags"),
         pytest.param(["--max-transcripts", "7"], 7, id="opt-value"),
         pytest.param(["--max-transcripts=7"], 7, id="opt-equals-value"),
+        pytest.param(["-Fmodel IS NOT NULL"], 25, id="short-attached-value"),
     ],
 )
 def test_cli_scan_options_after_file_are_honoured(
@@ -142,6 +143,9 @@ def test_cli_scan_subcommand_help_after_group_flag() -> None:
         ),
         pytest.param(["FILE", "-T", "LOGS", "--verbose"], "--verbose", id="no-value"),
         pytest.param(["FILE", "-T", "LOGS", "-x"], "-x", id="short"),
+        pytest.param(
+            ["-T./logs", "FILE", "--limt", "2"], "--limt", id="short-attached-value"
+        ),
         pytest.param(["--limt", "2"], "--limt", id="no-file"),
         pytest.param(["--limt", "resume", "./results"], "--limt", id="subcommand"),
     ],

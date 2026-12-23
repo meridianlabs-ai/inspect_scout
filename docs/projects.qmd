@@ -158,7 +158,7 @@ The merge follows these rules:
 
 - If the project lists a scanner more than once, each one gets a number that no other scanner uses (e.g. `refusal_1` and `refusal_2`). If the scan job has a scanner named `refusal`, that one runs instead of them. A `worklist` or `validation` entry for `refusal` applies to each one that has no entry of its own.
 
-- If project scanner names differ only in case (e.g. `Refusal` and `refusal`), only one keeps its name and the others get numbers, because their results would share one file on a case-insensitive filesystem (macOS and Windows). A scanner that the scan job replaces keeps its name (`Refusal_1` and the scan job's `refusal`). Otherwise the first one in the project keeps its name (`Refusal` and `refusal_1`). A scan job can replace only one of them.
+- If project scanner names differ only in case (e.g. `Refusal` and `refusal`), only one keeps its name and the others get numbers, because their results would share one file on a case-insensitive filesystem (macOS and Windows). A scanner that the scan job replaces keeps its name (`Refusal_1` and the scan job's `refusal`). Otherwise the first one that the project lists only once keeps its name (`Refusal` and `refusal_1`). A scan job can replace only one of them. A scan job scanner named like one of these numbers keeps its case (`Refusal_9`), so a saved scan spec maps back to the same scanners.
 
 For example, given this project:
 

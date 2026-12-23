@@ -14,7 +14,7 @@ from inspect_scout import Result
 from inspect_scout._recorder import file as recorder_file
 from inspect_scout._recorder.buffer import (
     RecorderBuffer,
-    _sanitize_component,
+    sanitize_component,
     scanner_table,
 )
 from inspect_scout._recorder.file import FileRecorder
@@ -232,7 +232,7 @@ async def test_sync_does_not_decode_a_percent_encoded_dotdot_out_of_the_scan_dir
     scan_uri = "file://" + str(scan_dir)
     buffered = (
         Path(RecorderBuffer.buffer_dir(scan_uri).as_posix())
-        / f"scanner={_sanitize_component(name)}"
+        / f"scanner={sanitize_component(name)}"
     )
     buffered.mkdir(parents=True)
     pq.write_table(pa.table({"x": [1, 2, 3]}), buffered / "t.parquet")

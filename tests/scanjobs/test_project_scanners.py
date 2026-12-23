@@ -1,4 +1,5 @@
 import asyncio
+import re
 from pathlib import Path
 
 import pytest
@@ -274,6 +275,12 @@ def test_package_scanner_listed_twice() -> None:
             {"tagged_1": "elsewhere-a", "tagged_2": "a", "tagged_3": "b"},
             id="job-scanner-from-another-file-named-like-a-listed-one",
         ),
+        pytest.param(
+            _keyed(("Tagged", "a"), ("tagged", "b"), ("tagged/1", "c")),
+            OTHER_JOB,
+            {"Tagged": "a", "tagged_2": "b", "tagged/1": "c", "other": "job"},
+            id="number-whose-results-path-another-name-uses",
+        ),
     ],
 )
 def test_listed_scanners(project: str, job: str, expected: dict[str, str]) -> None:
@@ -283,12 +290,56 @@ def test_listed_scanners(project: str, job: str, expected: dict[str, str]) -> No
     assert len({name.lower() for name in results}) == len(results)
 
 
-def test_job_replaces_both_case_spellings() -> None:
+@pytest.mark.parametrize(
+    ("job", "entries"),
+    [
+        ({"Tagged": "c", "tagged": "d"}, ["Tagged", "tagged"]),
+        ({"TAGGED": "c", "Tagged": "d"}, ["Tagged", "TAGGED"]),
+    ],
+)
+def test_job_replaces_both_case_spellings(
+    job: dict[str, str], entries: list[str]
+) -> None:
     Path("scout.yaml").write_text(_keyed(("Tagged", "a"), ("tagged", "b")))
-    job = _job_config({"Tagged": "c", "tagged": "d"})
 
-    with pytest.raises(PrerequisiteError, match="differ only in case"):
-        _rescan(job)
+    with pytest.raises(PrerequisiteError, match=re.escape(f"entries {entries}")):
+        _rescan(_job_config(job))
+
+
+@pytest.mark.parametrize(
+    ("project", "job"),
+    [
+        pytest.param(
+            _keyed(("Tagged", "a"), ("tagged", "b"), ("tagged_1", "b")) + "worklist:\n"
+            "  - {scanner: tagged, transcripts: [t1]}\n"
+            "  - {scanner: tagged_1, transcripts: [t2]}\n",
+            {"other": "job"},
+            id="project-key-like-a-number",
+        ),
+        pytest.param(
+            _keyed(("Tagged", "a"), ("tagged", "b")),
+            {"tagged_1": "c", "tagged-1": "d"},
+            id="number-the-job-gave-up",
+        ),
+        pytest.param(
+            _keyed(("Tagged", "a"), ("tagged", "b"), ("tagged/1", "c")),
+            {"other": "job"},
+            id="number-whose-results-path-another-name-uses",
+        ),
+    ],
+)
+def test_scan_again_keeps_each_scanner_and_its_results(
+    project: str, job: dict[str, str]
+) -> None:
+    Path("scout.yaml").write_text(project)
+    first = _rescan(_job_config(job))
+    again = _rescan(ScanJobConfig(scanners=first.spec.scanners))
+    third = _rescan(ScanJobConfig(scanners=again.spec.scanners))
+
+    assert _params(again) == _params(first)
+    assert _params(third) == _params(first)
+    assert _results(again.location) == _results(first.location)
+    assert _results(third.location) == _results(first.location)
 
 
 THREE_LISTED = _listed(("tagged", "a"), ("tagged", "b"), ("tagged", "c"))

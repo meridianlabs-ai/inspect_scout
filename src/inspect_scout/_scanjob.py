@@ -3,12 +3,14 @@ import inspect
 import re
 from collections.abc import Set
 from functools import wraps
+from itertools import count
 from pathlib import Path
 from typing import (
     Any,
     Callable,
     Counter,
     Mapping,
+    NamedTuple,
     Sequence,
     TypeAlias,
     TypedDict,
@@ -53,7 +55,8 @@ from inspect_scout._validation.types import ValidationSet
 from inspect_scout._validation.validation import validation_set
 
 from ._concurrency import _mp_common
-from ._scanner.scanner import Scanner, scanner_create, scanner_file, scanner_version
+from ._recorder.buffer import sanitize_component
+from ._scanner.scanner import Scanner, scanner_create, scanner_file
 from ._transcript.transcripts import Transcripts
 
 _Entry = TypeVar("_Entry")
@@ -182,6 +185,9 @@ class ScanJob:
             for given_name, scanner in self._named_scanners
             if names[given_name] in project and name_uses[names[given_name]] == 1
         }
+        job_keys = {
+            names[given_name]: given_name for given_name, _ in self._named_scanners
+        }
 
         # A replayed spec repeats the project's own entries; only when two of
         # them replace one case group does that need telling apart.
@@ -191,23 +197,29 @@ class ScanJob:
             for name, scanner in replacements.items()
             if replaced_groups[name.lower()] > 1
             and len(project[name]) == 1
-            and _names_of_same_scanner(project[name][0], {name: scanner})
+            and _scanner_identity(project[name][0]) == _scanner_identity(scanner)
         }
         replacements = {
             name: scanner
             for name, scanner in replacements.items()
             if name not in repeats
         }
-        conflicts = [
-            sorted(name for name in replacements if name.lower() == group)
-            for group, count in Counter(name.lower() for name in replacements).items()
-            if count > 1
-        ]
-        if conflicts:
+        conflict = next(
+            (
+                sorted(name for name in replacements if name.lower() == group)
+                for group, uses in Counter(
+                    name.lower() for name in replacements
+                ).items()
+                if uses > 1
+            ),
+            None,
+        )
+        if conflict:
             raise PrerequisiteError(
-                f"The scan job replaces project scanners {conflicts[0]}, whose names "
-                "differ only in case, so their results would share one file. Rename "
-                "or remove one of them in the scan job."
+                f"The scan job entries {[job_keys[name] for name in conflict]} "
+                f"replace project scanners {conflict}, whose names differ only in "
+                "case, so their results would share one file. Rename or remove one "
+                "of these scan job entries."
             )
 
         named_scanners = [
@@ -216,7 +228,10 @@ class ScanJob:
             if names[given_name] not in repeats
         ]
         name_counts = Counter(names[name].lower() for name, _ in named_scanners)
-        taken = set(name_counts) | set(groups)
+        taken = {
+            _storage_key(name)
+            for name in [*(names[name] for name, _ in named_scanners), *project]
+        }
         job_scanners: dict[str, Scanner[Any]] = {}
         job_names: dict[str, str] = {}
         for given_name, scanner in named_scanners:
@@ -227,15 +242,16 @@ class ScanJob:
                 collides = name_counts[name.lower()] > 1 or name.lower() in groups
             if collides:
                 name = _numbered_name(safe_scanner_name(given_name), taken)
-                taken.add(name)
+                taken.add(_storage_key(name))
 
             job_scanners[name] = scanner
             job_names[name] = given_name
 
-        own_names = {
-            name: scanner
+        # A project key belongs to its own entry, so another entry never reuses it.
+        own_identities = {
+            name: _scanner_identity(scanner)
             for name, scanner in job_scanners.items()
-            if job_names[name] == name
+            if job_names[name] == name and name not in project
         }
         unnumbered = {name.lower() for name in replacements}
         project_scanners: dict[str, Scanner[Any]] = {}
@@ -249,10 +265,15 @@ class ScanJob:
                 continue
 
             for scanner in scanners:
-                same_scanner = _names_of_same_scanner(scanner, own_names)
+                identity = _scanner_identity(scanner)
+                same_scanner = {
+                    name
+                    for name, candidate in own_identities.items()
+                    if candidate == identity
+                }
                 reusable = same_scanner - numbered_names.keys()
                 name = _numbered_name(given_name, taken, reusable)
-                taken.add(name.lower())
+                taken.add(_storage_key(name))
                 project_scanners[name] = scanner
                 numbered_names[name] = given_name
 
@@ -643,26 +664,42 @@ def safe_scanner_name(scanner: str, max_length: int = 55) -> str:
 
 
 def _numbered_name(name: str, taken: set[str], reusable: Set[str] = frozenset()) -> str:
-    number = 1
-    numbered = f"{name}_{number}"
-    while numbered.lower() in taken and numbered not in reusable:
-        number += 1
-        numbered = f"{name}_{number}"
+    # A name this entry already has wins over a lower number that is free.
+    numbers = (
+        int(match.group(1))
+        for match in (
+            re.fullmatch(rf"{re.escape(name)}_([1-9][0-9]*)", r) for r in reusable
+        )
+        if match
+    )
+    reused = min(numbers, default=None)
+    if reused is not None:
+        return f"{name}_{reused}"
 
-    return numbered
+    return next(
+        numbered
+        for numbered in (f"{name}_{number}" for number in count(1))
+        if _storage_key(numbered) not in taken
+    )
 
 
-def _names_of_same_scanner(
-    scanner: Scanner[Any], candidates: Mapping[str, Scanner[Any]]
-) -> set[str]:
-    return {
-        name
-        for name, candidate in candidates.items()
-        if registry_log_name(candidate) == registry_log_name(scanner)
-        and scanner_file(candidate) == scanner_file(scanner)
-        and scanner_version(candidate) == scanner_version(scanner)
-        and registry_params(candidate) == registry_params(scanner)
-    }
+def _storage_key(name: str) -> str:
+    """Key of the files that store a scanner's results, as compared on any filesystem."""
+    return sanitize_component(name).lower()
+
+
+class _ScannerIdentity(NamedTuple):
+    name: str
+    file: str | None
+    params: dict[str, Any]
+
+
+def _scanner_identity(scanner: Scanner[Any]) -> _ScannerIdentity:
+    return _ScannerIdentity(
+        name=registry_log_name(scanner),
+        file=scanner_file(scanner),
+        params=registry_params(scanner),
+    )
 
 
 def entries_by_scanner(

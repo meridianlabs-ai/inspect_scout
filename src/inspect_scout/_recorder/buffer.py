@@ -248,7 +248,7 @@ class RecorderBuffer:
         table = _records_to_arrow(records)
 
         # Ensure destination directory exists
-        sdir = self._buffer_dir / f"scanner={_sanitize_component(scanner)}"
+        sdir = self._buffer_dir / f"scanner={sanitize_component(scanner)}"
         sdir.mkdir(parents=True, exist_ok=True)
 
         # One-shot write per transcript
@@ -303,7 +303,7 @@ class RecorderBuffer:
 
     def buffered_transcripts(self, scanner: str) -> list[str]:
         """Ids of the transcripts with buffered results for `scanner`."""
-        sdir = self._buffer_dir / f"scanner={_sanitize_component(scanner)}"
+        sdir = self._buffer_dir / f"scanner={sanitize_component(scanner)}"
         return [p.stem for p in sdir.glob("*.parquet")] if sdir.exists() else []
 
     def is_errored(self, transcript_id: str, scanner: str) -> bool:
@@ -323,7 +323,7 @@ class RecorderBuffer:
         self._transcript_file(transcript_id, scanner).unlink(missing_ok=True)
 
     def _transcript_file(self, transcript_id: str, scanner: str) -> UPath:
-        sdir = self._buffer_dir / f"scanner={_sanitize_component(scanner)}"
+        sdir = self._buffer_dir / f"scanner={sanitize_component(scanner)}"
         return sdir / f"{transcript_id}.parquet"
 
     async def is_recorded(self, transcript_id: str, scanner: str) -> bool:
@@ -527,7 +527,7 @@ def scanner_table(
     # duplicates and must be filtered out — otherwise rows double-count
     # when `sync` runs more than once without clearing the buffer between
     # calls (e.g. an `eval_set` resume cycle where `complete=False`).
-    sdir = buffer_dir / f"scanner={_sanitize_component(scanner)}"
+    sdir = buffer_dir / f"scanner={sanitize_component(scanner)}"
     buffer_inputs: list[str] = []
     buffer_tids: list[str] = []
     if sdir.exists():
@@ -709,7 +709,7 @@ def cleanup_buffer_dir(buffer_dir: UPath) -> None:
     _invalidate_buffer_state(buffer_dir)
 
 
-def _sanitize_component(name: str) -> str:
+def sanitize_component(name: str) -> str:
     """Make a string safe for use as a single path component."""
     import re
 

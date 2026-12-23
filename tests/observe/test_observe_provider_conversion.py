@@ -6,6 +6,7 @@ import json
 import logging
 import subprocess
 import sys
+from collections.abc import AsyncGenerator
 from typing import Any, NamedTuple
 
 import httpx2
@@ -23,6 +24,7 @@ from inspect_scout._observe.providers.openai import (
 )
 from openai.types.responses import (
     Response,
+    ResponseCompletedEvent,
     ResponseCreatedEvent,
     ResponseErrorEvent,
     ResponseFailedEvent,
@@ -1445,3 +1447,309 @@ async def test_openai_responses_async_stream_early_break_emits_on_aexit(
     assert event.output.choices[0].stop_details == StopDetails(
         type="refusal", explanation="bio blocked"
     )
+
+
+RESPONSES_PAUSE_RESUME_CASES = [
+    pytest.param(
+        {
+            "type": "response.completed",
+            "sequence_number": 1,
+            "response": {
+                **_responses_payload(status="completed"),
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": "done",
+                                "annotations": [],
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+        ResponseCompletedEvent,
+        "completed",
+        None,
+        "stop",
+        None,
+        "done",
+        id="completed",
+    ),
+    pytest.param(
+        {
+            "type": "error",
+            "sequence_number": 1,
+            "code": "bio_policy",
+            "message": "bio blocked",
+            "param": None,
+        },
+        ResponseErrorEvent,
+        "in_progress",
+        "bio_policy",
+        "content_filter",
+        StopDetails(type="refusal", explanation="bio blocked"),
+        "",
+        id="error_event_refusal",
+    ),
+    pytest.param(
+        {
+            "type": "response.failed",
+            "sequence_number": 1,
+            "response": _responses_payload(
+                status="failed",
+                error={"code": "invalid_prompt", "message": "prompt blocked"},
+            ),
+        },
+        ResponseFailedEvent,
+        "failed",
+        "invalid_prompt",
+        "content_filter",
+        StopDetails(type="refusal", explanation="prompt blocked"),
+        "",
+        id="failed_event_refusal",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_context", [False, True], ids=["unmanaged", "managed"])
+@pytest.mark.parametrize(
+    (
+        "terminal_event",
+        "expected_terminal_type",
+        "expected_status",
+        "expected_error_substr",
+        "expected_stop",
+        "expected_details",
+        "expected_text",
+    ),
+    RESPONSES_PAUSE_RESUME_CASES,
+)
+async def test_openai_responses_sync_pause_and_resume_captures_terminal_event(
+    monkeypatch: pytest.MonkeyPatch,
+    use_context: bool,
+    terminal_event: dict[str, Any],
+    expected_terminal_type: type[Any],
+    expected_status: str,
+    expected_error_substr: str | None,
+    expected_stop: str,
+    expected_details: StopDetails | None,
+    expected_text: str,
+) -> None:
+    """Pausing a sync Responses stream after response.created and resuming still captures the terminal event."""
+    provider, captures = _install_isolated_openai_provider(monkeypatch)
+    body = _sse_payload(
+        [
+            {
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": _responses_payload(status="in_progress"),
+            },
+            terminal_event,
+        ]
+    )
+    client = openai.OpenAI(
+        api_key="test",
+        http_client=httpx2.Client(
+            transport=httpx2.MockTransport(
+                lambda _req: httpx2.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=body
+                )
+            )
+        ),
+    )
+
+    first: list[Any] = []
+    if use_context:
+        with client.responses.create(model="gpt-5", input="hi", stream=True) as stream:
+            for ev in stream:
+                first.append(ev)
+                break
+            rest = list(stream)
+    else:
+        stream = client.responses.create(model="gpt-5", input="hi", stream=True)
+        for ev in stream:
+            first.append(ev)
+            break
+        rest = list(stream)
+
+    assert [type(ev) for ev in first] == [ResponseCreatedEvent]
+    assert [type(ev) for ev in rest] == [expected_terminal_type]
+    if use_context:
+        assert len(captures) == 1
+    else:
+        assert len(captures) >= 1
+
+    final_capture = captures[-1]
+    assert final_capture["response"].status == expected_status
+    event = await provider.build_event(final_capture)
+    assert isinstance(event, ModelEvent)
+    if expected_error_substr is None:
+        assert event.error is None
+    else:
+        assert event.error is not None
+        assert expected_error_substr in event.error
+    choice = event.output.choices[0]
+    assert choice.stop_reason == expected_stop
+    assert choice.stop_details == expected_details
+    assert choice.message.text == expected_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_context", [False, True], ids=["unmanaged", "managed"])
+@pytest.mark.parametrize(
+    (
+        "terminal_event",
+        "expected_terminal_type",
+        "expected_status",
+        "expected_error_substr",
+        "expected_stop",
+        "expected_details",
+        "expected_text",
+    ),
+    RESPONSES_PAUSE_RESUME_CASES,
+)
+async def test_openai_responses_async_pause_and_resume_captures_terminal_event(
+    monkeypatch: pytest.MonkeyPatch,
+    use_context: bool,
+    terminal_event: dict[str, Any],
+    expected_terminal_type: type[Any],
+    expected_status: str,
+    expected_error_substr: str | None,
+    expected_stop: str,
+    expected_details: StopDetails | None,
+    expected_text: str,
+) -> None:
+    """Closing an async Responses iterator after response.created and draining still captures the terminal event."""
+    provider, captures = _install_isolated_openai_provider(monkeypatch)
+    body = _sse_payload(
+        [
+            {
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": _responses_payload(status="in_progress"),
+            },
+            terminal_event,
+        ]
+    )
+    client = openai.AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(
+                lambda _req: httpx2.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=body
+                )
+            )
+        ),
+    )
+
+    stream = await client.responses.create(model="gpt-5", input="hi", stream=True)
+    if use_context:
+        async with stream as s:
+            it = aiter(s)
+            first_ev = await anext(it)
+            assert isinstance(it, AsyncGenerator)
+            await it.aclose()
+            rest = [ev async for ev in s]
+    else:
+        it = aiter(stream)
+        first_ev = await anext(it)
+        assert isinstance(it, AsyncGenerator)
+        await it.aclose()
+        rest = [ev async for ev in stream]
+
+    assert isinstance(first_ev, ResponseCreatedEvent)
+    assert [type(ev) for ev in rest] == [expected_terminal_type]
+    if use_context:
+        assert len(captures) == 1
+    else:
+        assert len(captures) >= 1
+
+    final_capture = captures[-1]
+    assert final_capture["response"].status == expected_status
+    event = await provider.build_event(final_capture)
+    assert isinstance(event, ModelEvent)
+    if expected_error_substr is None:
+        assert event.error is None
+    else:
+        assert event.error is not None
+        assert expected_error_substr in event.error
+    choice = event.output.choices[0]
+    assert choice.stop_reason == expected_stop
+    assert choice.stop_details == expected_details
+    assert choice.message.text == expected_text
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_explicit_close_after_next_and_anext_emits_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit close() after next()/anext() flushes the captured snapshot once."""
+    provider, captures = _install_isolated_openai_provider(monkeypatch)
+    body = _sse_payload(
+        [
+            {
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": _responses_payload(status="in_progress"),
+            },
+            {
+                "type": "error",
+                "sequence_number": 1,
+                "code": "bio_policy",
+                "message": "bio blocked",
+                "param": None,
+            },
+        ]
+    )
+
+    sync_client = openai.OpenAI(
+        api_key="test",
+        http_client=httpx2.Client(
+            transport=httpx2.MockTransport(
+                lambda _req: httpx2.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=body
+                )
+            )
+        ),
+    )
+    sync_stream = sync_client.responses.create(model="gpt-5", input="hi", stream=True)
+    assert isinstance(next(sync_stream), ResponseCreatedEvent)
+    assert isinstance(next(sync_stream), ResponseErrorEvent)
+    sync_stream.close()
+    sync_stream.close()
+
+    async_client = openai.AsyncOpenAI(
+        api_key="test",
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(
+                lambda _req: httpx2.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=body
+                )
+            )
+        ),
+    )
+    async_stream = await async_client.responses.create(
+        model="gpt-5", input="hi", stream=True
+    )
+    assert isinstance(await anext(async_stream), ResponseCreatedEvent)
+    assert isinstance(await anext(async_stream), ResponseErrorEvent)
+    await async_stream.close()
+    await async_stream.close()
+
+    assert len(captures) == 2
+    for captured in captures:
+        event = await provider.build_event(captured)
+        assert isinstance(event, ModelEvent)
+        assert event.error is not None
+        assert "bio_policy" in event.error
+        assert event.output.choices[0].stop_reason == "content_filter"
+        assert event.output.choices[0].stop_details == StopDetails(
+            type="refusal", explanation="bio blocked"
+        )

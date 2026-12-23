@@ -717,6 +717,10 @@ def sanitize_component(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_\-=+.,@]", "_", name)
 
 
+# inspect_ai's scan integration imports the old name.
+_sanitize_component = sanitize_component
+
+
 _SERIALIZED_INPUT_COLUMNS = frozenset({"input", "input_data"})
 """Columns `ResultReport.to_df_columns` fills with pre-serialized UTF-8 JSON."""
 

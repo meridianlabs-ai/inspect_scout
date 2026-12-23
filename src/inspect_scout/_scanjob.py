@@ -222,6 +222,8 @@ class ScanJob:
                 "of these scan job entries."
             )
 
+        # Cached for this pass only: numbering probes the same names many times.
+        storage_key = cache(_storage_key)
         named_scanners = [
             (given_name, scanner)
             for given_name, scanner in self._named_scanners
@@ -229,7 +231,7 @@ class ScanJob:
         ]
         name_counts = Counter(names[name].lower() for name, _ in named_scanners)
         taken = {
-            _storage_key(name)
+            storage_key(name)
             for name in [*(names[name] for name, _ in named_scanners), *project]
         }
         job_scanners: dict[str, Scanner[Any]] = {}
@@ -241,15 +243,15 @@ class ScanJob:
             else:
                 collides = name_counts[name.lower()] > 1 or name.lower() in groups
             if collides:
-                name = _numbered_name(safe_scanner_name(given_name), taken)
-                taken.add(_storage_key(name))
+                name = _numbered_name(safe_scanner_name(given_name), taken, storage_key)
+                taken.add(storage_key(name))
 
             job_scanners[name] = scanner
             job_names[name] = given_name
 
         # Project scanners get numbers clear of the names that are stored, not
         # of job names that were renumbered, so a re-run finds the same numbers.
-        taken = {_storage_key(name) for name in [*job_scanners, *project]}
+        taken = {storage_key(name) for name in [*job_scanners, *project]}
         # A project key belongs to its own entry, so another entry never reuses it.
         own_identities = {
             name: _scanner_identity(scanner)
@@ -275,8 +277,8 @@ class ScanJob:
                     if candidate == identity
                 }
                 reusable = same_scanner - numbered_names.keys()
-                name = _numbered_name(given_name, taken, reusable)
-                taken.add(_storage_key(name))
+                name = _numbered_name(given_name, taken, storage_key, reusable)
+                taken.add(storage_key(name))
                 project_scanners[name] = scanner
                 numbered_names[name] = given_name
 
@@ -666,15 +668,19 @@ def safe_scanner_name(scanner: str, max_length: int = 55) -> str:
     return safe
 
 
-def _numbered_name(name: str, taken: set[str], reusable: Set[str] = frozenset()) -> str:
+def _numbered_name(
+    name: str,
+    taken: set[str],
+    storage_key: Callable[[str], str],
+    reusable: Set[str] = frozenset(),
+) -> str:
     return next(
         numbered
         for numbered in (f"{name}_{number}" for number in count(1))
-        if _storage_key(numbered) not in taken or numbered in reusable
+        if storage_key(numbered) not in taken or numbered in reusable
     )
 
 
-@cache
 def _storage_key(name: str) -> str:
     """Key of the files that store a scanner's results, as compared on any filesystem."""
     return sanitize_component(name).lower()

@@ -116,7 +116,7 @@ def _rescan(scanners: ScanJobConfig | dict[str, Scanner[Any]]) -> Status:
     )
 
 
-def _job_config(tags: dict[str, str]) -> ScanJobConfig:
+def _job_config(tags: dict[str, object]) -> ScanJobConfig:
     return ScanJobConfig.model_validate(
         {
             "scanners": {
@@ -320,16 +320,19 @@ def test_listed_scanners(project: str, job: str, expected: dict[str, str]) -> No
 
 
 @pytest.mark.parametrize(
-    ("job", "entries"),
+    ("project", "job", "entries"),
     [
-        ({"Tagged": "c", "tagged": "d"}, ["Tagged", "tagged"]),
-        ({"TAGGED": "c", "Tagged": "d"}, ["Tagged", "TAGGED"]),
+        (("a", "b"), {"Tagged": "c", "tagged": "d"}, ["Tagged", "tagged"]),
+        (("a", "b"), {"TAGGED": "c", "Tagged": "d"}, ["Tagged", "TAGGED"]),
+        (("1", "2"), {"Tagged": True, "tagged": 3}, ["Tagged", "tagged"]),
     ],
 )
 def test_job_replaces_both_case_spellings(
-    job: dict[str, str], entries: list[str]
+    project: tuple[str, str], job: dict[str, object], entries: list[str]
 ) -> None:
-    Path("scout.yaml").write_text(_keyed(("Tagged", "a"), ("tagged", "b")))
+    Path("scout.yaml").write_text(
+        _keyed(("Tagged", project[0]), ("tagged", project[1]))
+    )
 
     with pytest.raises(PrerequisiteError, match=re.escape(f"entries {entries}")):
         _rescan(_job_config(job))

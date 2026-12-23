@@ -723,8 +723,21 @@ def _scanner_identity(scanner: Scanner[Any]) -> _ScannerIdentity:
         name=registry_log_name(scanner),
         file=scanner_file(scanner),
         version=scanner_version(scanner),
-        params=registry_params(scanner),
+        params=_typed(registry_params(scanner)),
     )
+
+
+def _typed(value: Any) -> Any:
+    """`value` with booleans told apart from the numbers they equal."""
+    match value:
+        case bool():
+            return (bool, value)
+        case dict():
+            return {key: _typed(item) for key, item in value.items()}
+        case list() | tuple():
+            return [_typed(item) for item in value]
+        case _:
+            return value
 
 
 def entries_by_scanner(

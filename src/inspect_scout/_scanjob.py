@@ -170,11 +170,11 @@ class ScanJob:
         project = self._project_scanners
         # Names that differ only in case share a results file on
         # case-insensitive filesystems, so they are numbered like duplicates.
-        groups = Counter(name.lower() for name in project)
+        groups = Counter(name.casefold() for name in project)
         numbered = {
             name
             for name, scanners in project.items()
-            if len(scanners) > 1 or groups[name.lower()] > 1
+            if len(scanners) > 1 or groups[name.casefold()] > 1
         }
         names = {
             name: self._job_scanner_name(name, numbered)
@@ -202,11 +202,11 @@ class ScanJob:
 
         # A replayed spec repeats the project's own entries; only when two of
         # them replace one case group does that need telling apart.
-        replaced_groups = Counter(name.lower() for name in replacements)
+        replaced_groups = Counter(name.casefold() for name in replacements)
         repeats = {
             name
             for name, scanner in replacements.items()
-            if replaced_groups[name.lower()] > 1
+            if replaced_groups[name.casefold()] > 1
             and len(project[name]) == 1
             and _scanner_identity(project[name][0]) == _scanner_identity(scanner)
         }
@@ -223,9 +223,9 @@ class ScanJob:
         }
         conflict = next(
             (
-                sorted(name for name in replacements if name.lower() == group)
+                sorted(name for name in replacements if name.casefold() == group)
                 for group, uses in Counter(
-                    name.lower() for name in replacements
+                    name.casefold() for name in replacements
                 ).items()
                 if uses > 1
             ),
@@ -246,7 +246,7 @@ class ScanJob:
             for given_name, scanner in self._named_scanners
             if given_name not in repeated
         ]
-        name_counts = Counter(names[name].lower() for name, _ in named_scanners)
+        name_counts = Counter(names[name].casefold() for name, _ in named_scanners)
         taken = {
             key
             for name in [*(names[name] for name, _ in named_scanners), *project]
@@ -259,7 +259,7 @@ class ScanJob:
             if name in project:
                 collides = replacers.get(name) != given_name
             else:
-                collides = name_counts[name.lower()] > 1 or name.lower() in groups
+                collides = name_counts[name.casefold()] > 1 or name.casefold() in groups
             if collides:
                 name = _numbered_name(
                     safe_scanner_name(given_name), taken, storage_keys
@@ -280,14 +280,14 @@ class ScanJob:
             for name, scanner in job_scanners.items()
             if job_names[name] == name and name not in project
         }
-        unnumbered = {name.lower() for name in replacements}
+        unnumbered = {name.casefold() for name in replacements}
         project_scanners: dict[str, Scanner[Any]] = {}
         numbered_names: dict[str, str] = {}
         for given_name, scanners in project.items():
             if given_name in replacements or (
-                len(scanners) == 1 and given_name.lower() not in unnumbered
+                len(scanners) == 1 and given_name.casefold() not in unnumbered
             ):
-                unnumbered.add(given_name.lower())
+                unnumbered.add(given_name.casefold())
                 project_scanners[given_name] = scanners[0]
                 continue
 
@@ -706,8 +706,8 @@ def _numbered_name(
 def _storage_keys(name: str) -> tuple[tuple[str, str], ...]:
     """Keys of the buffer and the file that store a scanner's results, as compared on any filesystem."""
     return (
-        ("buffer", sanitize_component(name).lower()),
-        ("file", posixpath.normpath(f"{name}.parquet").lower()),
+        ("buffer", sanitize_component(name).casefold()),
+        ("file", posixpath.normpath(f"{name}.parquet").casefold()),
     )
 
 

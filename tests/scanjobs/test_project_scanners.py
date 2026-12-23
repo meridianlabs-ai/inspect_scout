@@ -250,6 +250,12 @@ def test_package_scanner_listed_twice() -> None:
             id="project-names-that-differ-only-in-case-upper-later",
         ),
         pytest.param(
+            _keyed(("tagΣ", "a"), ("tagσ", "b")),
+            OTHER_JOB,
+            {"tagΣ": "a", "tagσ_1": "b", "other": "job"},
+            id="project-names-that-differ-only-in-unicode-case",
+        ),
+        pytest.param(
             _keyed(("Tagged", "a"), ("tagged", "b")),
             _keyed(("tagged", "c")),
             {"Tagged_1": "a", "tagged": "c"},
@@ -310,7 +316,7 @@ def test_listed_scanners(project: str, job: str, expected: dict[str, str]) -> No
     results = _results(_scan_with_cli(project, job))
 
     assert results == {name: f"t1={tag} t2={tag}" for name, tag in expected.items()}
-    assert len({name.lower() for name in results}) == len(results)
+    assert len({name.casefold() for name in results}) == len(results)
 
 
 @pytest.mark.parametrize(

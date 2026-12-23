@@ -6,7 +6,18 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from logging import getLogger
-from typing import Any, BinaryIO, Final, Iterable, Mapping, Sequence, Set, TypeVar, cast
+from typing import (
+    Any,
+    BinaryIO,
+    Collection,
+    Final,
+    Iterable,
+    Mapping,
+    Sequence,
+    Set,
+    TypeVar,
+    cast,
+)
 
 import anyio
 import jsonlines
@@ -126,6 +137,7 @@ class RecorderBuffer:
         """
         self._buffer_dir = RecorderBuffer.buffer_dir(scan_location)
         self._buffer_dir.mkdir(parents=True, exist_ok=True)
+        move_older_buffer_files(self._buffer_dir, spec.scanners)
         self._spec = spec
         self._pool_dedup = pool_dedup
 
@@ -709,12 +721,56 @@ def cleanup_buffer_dir(buffer_dir: UPath) -> None:
     _invalidate_buffer_state(buffer_dir)
 
 
+def move_older_buffer_files(buffer_dir: UPath, scanners: Collection[str]) -> None:
+    """Move files an older version buffered into their scanner's current dir.
+
+    Older versions named the dir `scanner=<readable>`, which two scanners
+    could share; each file's `scanner_key` names its exact scanner. The newer
+    of two files for one transcript wins. The old dirs stay: a process still
+    running an older version may write to them. A file that is unreadable,
+    or whose rows do not name exactly one of `scanners`, raises and stays.
+    """
+    for older in buffer_dir.glob("scanner=*"):
+        if "~" in older.name:
+            continue
+        for path in older.glob("*.parquet"):
+            try:
+                keys = pq.read_table(path.as_posix(), columns=["scanner_key"])
+                keys_in_file = set(keys["scanner_key"].to_pylist())
+            except FileNotFoundError:
+                continue  # another process moved it first
+            except Exception as ex:
+                raise RuntimeError(f"Cannot read older buffer file {path}") from ex
+            scanner = next(iter(keys_in_file)) if len(keys_in_file) == 1 else None
+            if not isinstance(scanner, str) or scanner not in scanners:
+                raise RuntimeError(
+                    f"Cannot attribute older buffer file {path} to one scanner "
+                    f"of this scan (scanner_key values: {sorted(map(str, keys_in_file))})"
+                )
+            target = buffer_dir / f"scanner={_sanitize_component(scanner)}"
+            target.mkdir(exist_ok=True)
+            dest = target / path.name
+            try:
+                if dest.exists() and dest.stat().st_mtime >= path.stat().st_mtime:
+                    path.unlink()
+                else:
+                    os.replace(path.as_posix(), dest.as_posix())
+            except FileNotFoundError:
+                continue  # another process moved it first
+
+
 def _sanitize_component(name: str) -> str:
-    """Make a string safe for use as a single path component."""
+    """Make a scanner name a unique, bounded, safe path component.
+
+    The readable prefix may collide (unsafe characters become `_`, and some
+    file systems ignore case), so a hash of the exact name keeps names apart.
+    `~` never appears in the names older versions wrote, so a buffer from an
+    older version is never read as this scanner's.
+    """
     import re
 
-    # allow [A-Za-z0-9 _-+=.,@]; replace others with "_"
-    return re.sub(r"[^a-zA-Z0-9_\-=+.,@]", "_", name)
+    readable = re.sub(r"[^a-zA-Z0-9_\-=+.,@]", "_", name)[:64]
+    return f"{readable}~{mm3_hash(name)}"
 
 
 _SERIALIZED_INPUT_COLUMNS = frozenset({"input", "input_data"})

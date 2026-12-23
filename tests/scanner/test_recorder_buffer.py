@@ -9,7 +9,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from inspect_ai.model import ChatMessageUser
-from inspect_scout._recorder.buffer import RecorderBuffer, scanner_table
+from inspect_scout._recorder.buffer import (
+    RecorderBuffer,
+    _sanitize_component,
+    scanner_table,
+)
 from inspect_scout._scanner.result import (
     Reference,
     ReferenceTranscript,
@@ -311,7 +315,9 @@ async def test_scanner_table_keeps_columns_only_some_inputs_carry(
 
     scanner_name = "test_scanner"
     explanation = "graded C because the tests failed"
-    scanner_dir = recorder_buffer._buffer_dir / f"scanner={scanner_name}"
+    scanner_dir = (
+        recorder_buffer._buffer_dir / f"scanner={_sanitize_component(scanner_name)}"
+    )
 
     await recorder_buffer.record(
         TranscriptInfo(
@@ -394,7 +400,7 @@ async def test_scanner_table_keeps_extra_inputs_for_transcripts_not_in_buffer(
     assert scanner_table(recorder_buffer._buffer_dir, scanner_name, str(prior_path))
 
     # clear the buffer file for tid-old and write tid-new
-    sdir = recorder_buffer._buffer_dir / f"scanner={scanner_name}"
+    sdir = recorder_buffer._buffer_dir / f"scanner={_sanitize_component(scanner_name)}"
     for f in sdir.glob("*.parquet"):
         f.unlink()
     await recorder_buffer.record(
@@ -489,7 +495,7 @@ async def test_scanner_table_restores_boolean_transcript_success_from_text(
     prior_path = tmp_path / "prior.parquet"
     pq.write_table(compacted, prior_path)
 
-    sdir = recorder_buffer._buffer_dir / f"scanner={scanner_name}"
+    sdir = recorder_buffer._buffer_dir / f"scanner={_sanitize_component(scanner_name)}"
     for f in sdir.glob("*.parquet"):
         f.unlink()
     await recorder_buffer.record(
@@ -547,7 +553,7 @@ async def test_record_serializes_path_in_metadata_as_json(
 
     parquet_path = (
         recorder_buffer._buffer_dir
-        / f"scanner={scanner_name}"
+        / f"scanner={_sanitize_component(scanner_name)}"
         / "path-metadata-1.parquet"
     )
     table = pq.read_table(parquet_path.as_posix())
@@ -631,7 +637,7 @@ async def test_compaction_keeps_transcript_trust_content_from_older_buffer_files
     prior_path = tmp_path / "prior.parquet"
     assert scanner_table(recorder_buffer._buffer_dir, scanner_name, str(prior_path))
 
-    sdir = recorder_buffer._buffer_dir / f"scanner={scanner_name}"
+    sdir = recorder_buffer._buffer_dir / f"scanner={_sanitize_component(scanner_name)}"
     for f in sdir.glob("*.parquet"):
         f.unlink()
     await recorder_buffer.record(
@@ -698,7 +704,7 @@ async def test_scanner_table_promotes_null_input_to_large_string(
     large_string_table = pq.read_table(large_string_path)
     assert large_string_table.schema.field("input").type == pa.large_string()
 
-    sdir = recorder_buffer._buffer_dir / f"scanner={scanner_name}"
+    sdir = recorder_buffer._buffer_dir / f"scanner={_sanitize_component(scanner_name)}"
     for f in sdir.glob("*.parquet"):
         f.unlink()
     reference_result = ResultReport(
@@ -760,7 +766,7 @@ async def test_record_thins_oversized_transcript_metadata(
 
     parquet_path = (
         recorder_buffer._buffer_dir
-        / f"scanner={scanner_name}"
+        / f"scanner={_sanitize_component(scanner_name)}"
         / "big-metadata-1.parquet"
     )
     table = pq.read_table(parquet_path.as_posix())
@@ -805,7 +811,7 @@ async def test_thinned_metadata_keeps_unread_json_values_as_objects(
 
     parquet_path = (
         recorder_buffer._buffer_dir
-        / f"scanner={scanner_name}"
+        / f"scanner={_sanitize_component(scanner_name)}"
         / "lazy-metadata-1.parquet"
     )
     table = pq.read_table(parquet_path.as_posix())
@@ -870,7 +876,11 @@ async def test_reference_scan_records_thinned_transcript_metadata(
             await buffer.record(
                 transcript, name, [reference_result, sample_results[0]], None
             )
-            path = buffer._buffer_dir / f"scanner={name}" / "ref-1.parquet"
+            path = (
+                buffer._buffer_dir
+                / f"scanner={_sanitize_component(name)}"
+                / "ref-1.parquet"
+            )
             tables.append(pq.read_table(path.as_posix()))
         buffer.cleanup()
 

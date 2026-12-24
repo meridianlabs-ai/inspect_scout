@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -141,7 +142,7 @@ async def _scan_with_rows(location: str, scanners: list[str]) -> str:
     return recorder.scan_dir.as_posix()
 
 
-async def _record_row(recorder: FileRecorder, scanner: str) -> None:
+async def _record_row(recorder: FileRecorder, scanner: str, value: int = 1) -> None:
     await recorder.record(
         TranscriptInfo(
             transcript_id="t",
@@ -155,7 +156,7 @@ async def _record_row(recorder: FileRecorder, scanner: str) -> None:
                 input_type="message",
                 input_ids=[],
                 input=ChatMessageUser(content=""),
-                result=Result(value=1),
+                result=Result(value=value),
                 validation=None,
                 error=None,
                 events=[],
@@ -448,3 +449,238 @@ async def test_result_readers_skip_symlinked_results(
     assert (await scan_results_arrow_async(location)).scanners == ["s"]
     with await scan_results_db_async(location) as db:
         assert list(db.scanner_tables) == ["s"]
+
+
+@pytest.mark.parametrize("names", [("pkg/s", "pkg_s"), ("my scanner", "my_scanner")])
+@pytest.mark.asyncio
+async def test_scanners_whose_names_differ_in_replaced_characters_keep_their_results(
+    tmp_path: Path, scout_buffer_dir: Path, names: tuple[str, str]
+) -> None:
+    """Two names that differ only in characters unsafe in a path don't share results."""
+    recorder = FileRecorder()
+    await recorder.init(
+        ScanSpec(
+            scan_name="test",
+            scanners={name: ScannerSpec(name=name) for name in names},
+        ),
+        str(tmp_path / "scans"),
+    )
+    for value, name in enumerate(names):
+        await _record_row(recorder, name, value)
+    location = recorder.scan_dir.as_posix()
+
+    await FileRecorder.sync(location, complete=True)
+
+    results = await scan_results_df_async(location)
+    assert {name: list(results.scanners[name]["value"]) for name in names} == {
+        name: [value] for value, name in enumerate(names)
+    }
+
+
+def _older_buffer_dir(location: str, scanner: str) -> Path:
+    """Where a version before hashed dir names buffered `scanner`."""
+    readable = re.sub(r"[^a-zA-Z0-9_\-=+.,@]", "_", scanner)
+    return Path(RecorderBuffer.buffer_dir(location).as_posix()) / f"scanner={readable}"
+
+
+async def _record_as_older_version(
+    recorder: FileRecorder, scanner: str, value: int = 1
+) -> None:
+    """Record a row and move it where an older version would have buffered it."""
+    await _record_row(recorder, scanner, value)
+    location = recorder.scan_dir.as_posix()
+    current = (
+        Path(RecorderBuffer.buffer_dir(location).as_posix())
+        / f"scanner={_sanitize_component(scanner)}"
+    )
+    older = _older_buffer_dir(location, scanner)
+    older.mkdir(exist_ok=True)
+    os.replace(current / "t.parquet", older / "t.parquet")
+    current.rmdir()
+
+
+async def _older_version_scan(tmp_path: Path, names: list[str]) -> FileRecorder:
+    """A scan an older version buffered for `names`, the last name written last."""
+    recorder = FileRecorder()
+    await recorder.init(
+        ScanSpec(
+            scan_name="test",
+            scanners={name: ScannerSpec(name=name) for name in names},
+        ),
+        str(tmp_path / "scans"),
+    )
+    for value, name in enumerate(names):
+        await _record_as_older_version(recorder, name, value)
+    return recorder
+
+
+# `pkg/s` and `pkg_s` shared one older dir, so only the last writer's row is left
+_OLDER_BUFFERS = [
+    (["s", "pkg/s"], {"s": [0], "pkg/s": [1]}),
+    (["pkg/s", "pkg_s"], {"pkg/s": [], "pkg_s": [1]}),
+]
+
+
+@pytest.mark.parametrize(("names", "expected"), _OLDER_BUFFERS)
+@pytest.mark.asyncio
+async def test_complete_keeps_rows_an_older_version_buffered(
+    tmp_path: Path,
+    scout_buffer_dir: Path,
+    names: list[str],
+    expected: dict[str, list[int]],
+) -> None:
+    location = (await _older_version_scan(tmp_path, names)).scan_dir.as_posix()
+
+    await FileRecorder.sync(location, complete=True)
+
+    results = await scan_results_df_async(location)
+    assert {
+        name: list(results.scanners[name]["value"]) if name in results.scanners else []
+        for name in names
+    } == expected
+
+
+@pytest.mark.parametrize(("names", "expected"), _OLDER_BUFFERS)
+@pytest.mark.asyncio
+async def test_resume_counts_rows_an_older_version_buffered_as_recorded(
+    tmp_path: Path,
+    scout_buffer_dir: Path,
+    names: list[str],
+    expected: dict[str, list[int]],
+) -> None:
+    location = (await _older_version_scan(tmp_path, names)).scan_dir.as_posix()
+
+    resumed = FileRecorder()
+    await resumed.resume(location)
+
+    assert {name: await resumed.is_recorded("t", name) for name in names} == {
+        name: bool(values) for name, values in expected.items()
+    }
+
+
+@pytest.mark.parametrize(("older_is_newer", "expected"), [(True, 0), (False, 1)])
+@pytest.mark.asyncio
+async def test_the_newer_of_an_older_and_a_current_buffer_file_wins(
+    tmp_path: Path, scout_buffer_dir: Path, older_is_newer: bool, expected: int
+) -> None:
+    recorder = await _older_version_scan(tmp_path, ["s"])
+    await _record_row(recorder, "s", 1)
+    location = recorder.scan_dir.as_posix()
+    current = (
+        Path(RecorderBuffer.buffer_dir(location).as_posix())
+        / f"scanner={_sanitize_component('s')}"
+        / "t.parquet"
+    )
+    older_time = current.stat().st_mtime + (10 if older_is_newer else -10)
+    os.utime(_older_buffer_dir(location, "s") / "t.parquet", (older_time, older_time))
+
+    await FileRecorder.sync(location, complete=True)
+
+    results = await scan_results_df_async(location)
+    assert list(results.scanners["s"]["value"]) == [expected]
+
+
+@pytest.mark.parametrize("step", ["read", "replace"])
+@pytest.mark.asyncio
+async def test_sync_skips_an_older_buffer_file_another_process_moved_first(
+    tmp_path: Path,
+    scout_buffer_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+) -> None:
+    location = (await _older_version_scan(tmp_path, ["s"])).scan_dir.as_posix()
+    older = _older_buffer_dir(location, "s") / "t.parquet"
+    current = (
+        Path(RecorderBuffer.buffer_dir(location).as_posix())
+        / f"scanner={_sanitize_component('s')}"
+        / "t.parquet"
+    )
+    real_read_table, real_replace = pq.read_table, os.replace
+
+    def other_process_moves(path: Any, at: str) -> None:
+        if at == step and Path(path) == older and older.exists():
+            current.parent.mkdir(exist_ok=True)
+            real_replace(older, current)
+
+    def read_table(path: Any, *args: Any, **kwargs: Any) -> pa.Table:
+        other_process_moves(path, "read")
+        return real_read_table(path, *args, **kwargs)
+
+    def replace(src: Any, dst: Any) -> None:
+        other_process_moves(src, "replace")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(pq, "read_table", read_table)
+    monkeypatch.setattr(os, "replace", replace)
+
+    await FileRecorder.sync(location, complete=True)
+
+    results = await scan_results_df_async(location)
+    assert list(results.scanners["s"]["value"]) == [0]
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        b"not parquet",
+        pa.table({"transcript_id": ["t"]}),
+        pa.table({"scanner_key": pa.array([], pa.string())}),
+        pa.table({"scanner_key": pa.array([None], pa.string())}),
+        pa.table({"scanner_key": ["s", "other"]}),
+        pa.table({"scanner_key": ["other"]}),
+    ],
+    ids=[
+        "unreadable",
+        "no-scanner-key",
+        "no-rows",
+        "null-key",
+        "two-keys",
+        "not-in-scan",
+    ],
+)
+@pytest.mark.asyncio
+async def test_sync_stops_on_an_older_buffer_file_it_cannot_attribute(
+    tmp_path: Path, scout_buffer_dir: Path, contents: bytes | pa.Table
+) -> None:
+    recorder = FileRecorder()
+    await recorder.init(
+        ScanSpec(scan_name="test", scanners={"s": ScannerSpec(name="s")}),
+        str(tmp_path / "scans"),
+    )
+    location = recorder.scan_dir.as_posix()
+    older = _older_buffer_dir(location, "s") / "t.parquet"
+    older.parent.mkdir()
+    if isinstance(contents, bytes):
+        older.write_bytes(contents)
+    else:
+        pq.write_table(contents, older)
+
+    with pytest.raises(RuntimeError, match="older buffer file"):
+        await FileRecorder.sync(location, complete=True)
+
+    assert older.exists()
+
+
+@pytest.mark.parametrize("name", ["é" * 42, "a b c " * 25])
+@pytest.mark.asyncio
+async def test_sync_handles_a_name_that_expands_when_made_path_safe(
+    tmp_path: Path, scout_buffer_dir: Path, name: str
+) -> None:
+    location = await _scan_with_row(str(tmp_path / "scans"), name)
+
+    await FileRecorder.sync(location, complete=True)
+
+    assert await _result_count(location, name) == 1
+
+
+@pytest.mark.parametrize(
+    "names", [("Alpha", "alpha"), ("s.", "s"), ("s" * 300, "s" * 301)]
+)
+def test_buffer_directories_stay_distinct_where_file_systems_fold_names(
+    names: tuple[str, str],
+) -> None:
+    """Case-insensitive volumes fold case; Windows drops a trailing dot."""
+    a, b = (_sanitize_component(name) for name in names)
+    assert a.casefold() != b.casefold()
+    assert not a.endswith(".") and not b.endswith(".")
+    assert len(f"scanner={a}".encode()) <= 255

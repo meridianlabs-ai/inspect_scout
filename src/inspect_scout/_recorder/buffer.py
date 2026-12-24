@@ -6,7 +6,19 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from logging import getLogger
-from typing import Any, BinaryIO, Final, Iterable, Mapping, Sequence, Set, TypeVar, cast
+from typing import (
+    Any,
+    BinaryIO,
+    Collection,
+    Final,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+    Set,
+    TypeVar,
+    cast,
+)
 
 import anyio
 import jsonlines
@@ -30,6 +42,7 @@ from .._scanner.result import Error, ResultReport
 from .._scanspec import ScanSpec
 from .._transcript.types import TranscriptInfo
 from .._transcript.util import LazyJSONDict
+from .recorder import HEAVY_COLUMNS
 
 logger = getLogger(__name__)
 
@@ -126,6 +139,7 @@ class RecorderBuffer:
         """
         self._buffer_dir = RecorderBuffer.buffer_dir(scan_location)
         self._buffer_dir.mkdir(parents=True, exist_ok=True)
+        move_older_buffer_files(self._buffer_dir, spec.scanners)
         self._spec = spec
         self._pool_dedup = pool_dedup
 
@@ -261,6 +275,7 @@ class RecorderBuffer:
             tmp_path.as_posix(),
             compression="zstd",
             use_dictionary=True,
+            write_statistics=_statistics_columns(table.schema),
         )
         os.replace(tmp_path.as_posix(), final_path.as_posix())
 
@@ -492,10 +507,6 @@ def scanner_table(
         True if `output_file` was written, False if there was nothing to
         compact (in which case nothing is written).
     """
-    import pyarrow as pa
-    import pyarrow.dataset as ds
-    import pyarrow.parquet as pq
-
     # NOTE: this function attempts to cap memory usage at ~ 100MB for compacting
     # scanner results. It does get a bit fancy/complicated and uses a bunch of
     # pyarrow streaming primitives. If this ends up working out poorly the naive
@@ -550,12 +561,9 @@ def scanner_table(
         pa.array(buffer_tids, type=pa.string()) if buffer_tids else None
     )
 
-    # build dataset
-    dataset: ds.Dataset = ds.dataset(inputs, format="parquet")
-
-    # pyarrow infers the dataset schema from the first fragment only, which drops
-    # any column that only later files carry (a scan resumed across an upgrade).
-    # Union the field names across all inputs instead; first-seen type wins.
+    # Inputs can disagree on columns (a scan resumed across an upgrade adds
+    # columns only later files carry), so union the field names across all
+    # inputs; first-seen type wins.
     fields: dict[str, pa.Field[Any]] = {}
     try:
         for path in inputs:
@@ -620,17 +628,15 @@ def scanner_table(
         schema,
         compression="zstd",
         use_dictionary=True,
+        write_statistics=_statistics_columns(schema),
     ) as writer:
         # iterate materialized batches; to keep memory in check we use a small batch_size.
-        # We iterate fragments and manually cast to handle schema inconsistencies
-        for fragment in dataset.get_fragments():
+        # We iterate input files and manually cast to handle schema inconsistencies
+        for path in inputs:
             # batches from `extra_inputs` get filtered against buffer_tids
             # so a transcript represented in the buffer doesn't double-count
-            is_extra = fragment.path in extra_paths_set
-            for batch in fragment.to_batches(
-                batch_size=DEFAULT_BATCH_ROWS,
-                use_threads=False,
-            ):
+            is_extra = path in extra_paths_set
+            for batch in _parquet_batches(path, DEFAULT_BATCH_ROWS):
                 # Cast batch to corrected schema to handle type mismatches
                 # (e.g., null columns promoted to string, or missing columns)
                 try:
@@ -674,6 +680,21 @@ def scanner_table(
     return True
 
 
+def _statistics_columns(schema: pa.Schema) -> list[str]:
+    """Columns to keep parquet statistics for: all but `HEAVY_COLUMNS`.
+
+    A heavy cell can be a whole transcript. Its min/max is too large to store,
+    yet computing it costs several times the cell in memory at write time.
+    Point lookups filter on the small id columns, which keep their statistics.
+    """
+    return [name for name in schema.names if name not in HEAVY_COLUMNS]
+
+
+def _parquet_batches(path: str, batch_size: int) -> Iterator[pa.RecordBatch]:
+    with pq.ParquetFile(path) as parquet_file:
+        yield from parquet_file.iter_batches(batch_size=batch_size, use_threads=False)
+
+
 def _persist_scan_summary(buffer_dir: UPath, summary: Summary) -> None:
     """Atomically persist the buffer's summary file.
 
@@ -709,12 +730,56 @@ def cleanup_buffer_dir(buffer_dir: UPath) -> None:
     _invalidate_buffer_state(buffer_dir)
 
 
+def move_older_buffer_files(buffer_dir: UPath, scanners: Collection[str]) -> None:
+    """Move files an older version buffered into their scanner's current dir.
+
+    Older versions named the dir `scanner=<readable>`, which two scanners
+    could share; each file's `scanner_key` names its exact scanner. The newer
+    of two files for one transcript wins. The old dirs stay: a process still
+    running an older version may write to them. A file that is unreadable,
+    or whose rows do not name exactly one of `scanners`, raises and stays.
+    """
+    for older in buffer_dir.glob("scanner=*"):
+        if "~" in older.name:
+            continue
+        for path in older.glob("*.parquet"):
+            try:
+                keys = pq.read_table(path.as_posix(), columns=["scanner_key"])
+                keys_in_file = set(keys["scanner_key"].to_pylist())
+            except FileNotFoundError:
+                continue  # another process moved it first
+            except Exception as ex:
+                raise RuntimeError(f"Cannot read older buffer file {path}") from ex
+            scanner = next(iter(keys_in_file)) if len(keys_in_file) == 1 else None
+            if not isinstance(scanner, str) or scanner not in scanners:
+                raise RuntimeError(
+                    f"Cannot attribute older buffer file {path} to one scanner "
+                    f"of this scan (scanner_key values: {sorted(map(str, keys_in_file))})"
+                )
+            target = buffer_dir / f"scanner={_sanitize_component(scanner)}"
+            target.mkdir(exist_ok=True)
+            dest = target / path.name
+            try:
+                if dest.exists() and dest.stat().st_mtime >= path.stat().st_mtime:
+                    path.unlink()
+                else:
+                    os.replace(path.as_posix(), dest.as_posix())
+            except FileNotFoundError:
+                continue  # another process moved it first
+
+
 def _sanitize_component(name: str) -> str:
-    """Make a string safe for use as a single path component."""
+    """Make a scanner name a unique, bounded, safe path component.
+
+    The readable prefix may collide (unsafe characters become `_`, and some
+    file systems ignore case), so a hash of the exact name keeps names apart.
+    `~` never appears in the names older versions wrote, so a buffer from an
+    older version is never read as this scanner's.
+    """
     import re
 
-    # allow [A-Za-z0-9 _-+=.,@]; replace others with "_"
-    return re.sub(r"[^a-zA-Z0-9_\-=+.,@]", "_", name)
+    readable = re.sub(r"[^a-zA-Z0-9_\-=+.,@]", "_", name)[:64]
+    return f"{readable}~{mm3_hash(name)}"
 
 
 _SERIALIZED_INPUT_COLUMNS = frozenset({"input", "input_data"})

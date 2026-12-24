@@ -53,6 +53,7 @@ from .._recorder.buffer import (
     cleanup_buffer_dir,
     count_attempt,
     decode_recorded_value,
+    move_older_buffer_files,
     read_buffer_errors,
     read_scan_errors,
     read_scan_summary,
@@ -368,6 +369,10 @@ class FileRecorder(ScanRecorder):
         scan_dir = UPath(scan_location)
         scan_spec = await _read_scan_spec(scan_dir)
         scan_buffer_dir = RecorderBuffer.buffer_dir(scan_location)
+        if scan_buffer_dir.exists():
+            await anyio.to_thread.run_sync(
+                move_older_buffer_files, scan_buffer_dir, scan_spec.scanners
+            )
 
         # write each scanner's compacted parquet. when a prior sync has
         # already written one (e.g. on a multi-call eval_set lifecycle),

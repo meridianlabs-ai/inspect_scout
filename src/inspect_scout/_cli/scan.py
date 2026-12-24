@@ -66,7 +66,7 @@ class ScanGroup(click.Group):
         # logic from incorrectly consuming positional args as their values.
         optional_value_flags = {"--shuffle", "--cache", "--batch"}
 
-        def _looks_like_optional_flag_value(value: str) -> bool:
+        def _looks_like_optional_flag_value(flag: str, value: str) -> bool:
             """Check if value looks like a valid value for optional-value flags."""
             if value.startswith("-"):
                 return False
@@ -81,6 +81,10 @@ class ScanGroup(click.Group):
             # Config files for --cache and --batch
             if lower.endswith((".yaml", ".yml", ".json")):
                 return True
+            # Cache expiry such as 1h or 6M. An unknown unit is a value too, so
+            # that it is rejected rather than read as FILE.
+            if flag == "--cache" and _looks_like_duration(value):
+                return True
             return False
 
         # First pass: normalize optional-value flags by inserting "true" if needed
@@ -93,7 +97,7 @@ class ScanGroup(click.Group):
             # Check if this is an optional-value flag without an explicit value
             if arg in optional_value_flags:
                 # If no next arg, or next arg doesn't look like a valid value, insert "true"
-                if i >= len(args) or not _looks_like_optional_flag_value(args[i]):
+                if i >= len(args) or not _looks_like_optional_flag_value(arg, args[i]):
                     normalized_args.append("true")
 
         # Second pass: reorder args to put options before positional arguments
@@ -106,12 +110,11 @@ class ScanGroup(click.Group):
             if isinstance(param, click.Option) and param.is_flag
             for opt in param.opts + param.secondary_opts
         }
-        short_value_options = {
+        value_options = {
             opt
             for param in self.get_params(ctx)
             if isinstance(param, click.Option) and not param.is_flag
             for opt in param.opts
-            if len(opt) == 2
         }
         file_args: list[str] = []
         option_args = []
@@ -122,14 +125,18 @@ class ScanGroup(click.Group):
             if arg.startswith("-"):
                 option_args.append(arg)
                 i += 1
-                # For options that take values, check if next arg exists and is not a flag
+                # An option that takes a value consumes the next arg, as click does,
+                # even if it starts with - (e.g. --temperature -0.5). For an unknown
+                # option, check that the next arg is not a flag.
                 # (--opt=value and -Tvalue already carry their value)
-                if (
-                    arg not in boolean_flags
-                    and "=" not in arg
-                    and not (len(arg) > 2 and arg[:2] in short_value_options)
-                    and i < len(normalized_args)
-                    and not normalized_args[i].startswith("-")
+                if i < len(normalized_args) and (
+                    arg in value_options
+                    or (
+                        arg not in boolean_flags
+                        and "=" not in arg
+                        and arg[:2] not in value_options
+                        and not normalized_args[i].startswith("-")
+                    )
                 ):
                     option_args.append(normalized_args[i])
                     i += 1
@@ -320,7 +327,7 @@ cache_option = click.option(
     flag_value="true",
     default=None,
     callback=int_bool_or_str_flag_callback(DEFAULT_CACHE_DAYS, None),
-    help="Policy for caching of model generations. Specify --cache to cache with 7 day expiration (7D). Specify an explicit duration (e.g. (e.g. 1h, 3d, 6M) to set the expiration explicitly (durations can be expressed as s, m, h, D, W, M, or Y). Alternatively, pass the file path to a YAML or JSON config file with a full `CachePolicy` configuration.",
+    help="Policy for caching of model generations. Specify --cache to cache with 7 day expiration (7D). Specify an explicit duration (e.g. 1h, 3D, 6M) to set the expiration explicitly (durations can be expressed as s, m, h, D, W, M, or Y). Alternatively, pass the file path to a YAML or JSON config file with a full `CachePolicy` configuration.",
     envvar="SCOUT_SCAN_CACHE",
 )
 
@@ -684,7 +691,17 @@ def scan_command(
             if policy is not None:
                 cache_config = policy
             else:
-                cache_config = CachePolicy.model_validate(resolve_args(cache))
+                try:
+                    cache_config = CachePolicy.model_validate(resolve_args(cache))
+                except PrerequisiteError:
+                    if not _looks_like_duration(cache):
+                        raise
+                    # not a config file either, so report it as an expiry
+                    raise click.BadParameter(
+                        f"'{cache}' is not a valid expiry. Use a number followed by "
+                        "s, m, h, D, W, M or Y (e.g. 1h).",
+                        param_hint="'--cache'",
+                    ) from None
         case int():
             cache_config = CachePolicy(expiry=f"{cache}D")
         case _:
@@ -841,6 +858,17 @@ def scan_command(
     # didn't complete cleanly
     if common["fail_on_error"] and not status.complete:
         ctx.exit(1)
+
+
+def _looks_like_duration(value: str) -> bool:
+    """Whether value is a number followed by one letter, such as 1h or 3d."""
+    if not value[-1:].isalpha():
+        return False
+    try:
+        int(value[:-1])
+        return True
+    except ValueError:
+        return False
 
 
 def _parse_comma_separated(value: str | None) -> list[str] | None:

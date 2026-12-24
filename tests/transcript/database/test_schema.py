@@ -537,7 +537,7 @@ class TestSchemaDuckDBConsistency:
         schema = transcripts_db_schema(format="pyarrow")
 
         # Create table with schema, writing null values
-        arrays = {f.name: pa.nulls(1, type=f.type) for f in schema}
+        arrays = {f.name: pa.array([None], type=f.type) for f in schema}
         table = pa.table(arrays, schema=schema)
 
         path = tmp_path / "test.parquet"
@@ -580,7 +580,7 @@ class TestSchemaRoundTrip:
         }
         for field in schema:
             if field.name not in data:
-                data[field.name] = pa.nulls(2, type=field.type)
+                data[field.name] = pa.array([None, None], type=field.type)
 
         table = pa.table(data, schema=schema)
 

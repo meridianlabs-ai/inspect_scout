@@ -1100,7 +1100,7 @@ def test_dataframe_metadata_rewrites_only_the_log(tmp_path: Path) -> None:
 
     rewritten = _PathRewriter([(project, "/project")]).batch(batch)
 
-    assert rewritten.column("transcript_metadata").to_pylist() == [
+    assert rewritten.to_pydict()["transcript_metadata"] == [
         json.dumps(
             {"log": "/project/transcripts/a.eval", "copy": log}, separators=(",", ":")
         ),

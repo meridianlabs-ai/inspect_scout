@@ -133,7 +133,9 @@ def _run_scan(
         start_new_session=True,
     ) as process:
         try:
-            stdout, stderr = process.communicate(timeout=60)
+            # Under a loaded xdist runner a passing scenario can take ~60s;
+            # this bound only catches real hangs.
+            stdout, stderr = process.communicate(timeout=180)
         except BaseException:
             # Also bound failure cleanup when pytest itself is interrupted.
             try:

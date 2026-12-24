@@ -1,19 +1,16 @@
 """Tests for ScanJob.from_config."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
 
+import pyarrow.parquet as pq
 import pytest
 from click.testing import CliRunner, Result
-from inspect_ai import Task, eval_async
-from inspect_ai._util.error import PrerequisiteError
-from inspect_ai.dataset import Sample
-from inspect_ai.model import Model, ModelConfig, ModelOutput, ModelRoles, get_model
-from inspect_ai.solver import Generate, Solver, TaskState, solver
+from inspect_ai.model import Model, ModelRoles
 from inspect_scout import scan
 from inspect_scout._cli.main import scout
-from inspect_scout._scan import _check_model_role_args_reach_workers, scan_async
 from inspect_scout._scanjob import ScanJob, scanjob_from_config_file
 from inspect_scout._scanjob_config import ScanJobConfig
 from inspect_scout._scanresults import scan_results_df
@@ -136,35 +133,100 @@ def test_scan_job_file_with_model_config_role(
     assert grader["config"]["extra_headers"] == {"X-Api-Key": "<redacted>"}
 
 
-MARKER_SCANNER = """\
-from pathlib import Path
+CREDENTIALS_SCANNER = """\
+import hashlib
+import os
 
 from inspect_ai.model import get_model
 from inspect_scout import Result, Scanner, Transcript, scanner
 
 
+def _digest(value: object) -> str:
+    return hashlib.sha256(str(value).encode()).hexdigest()[:12]
+
+
 @scanner(messages="all")
-def marker() -> Scanner[Transcript]:
+def role_credentials() -> Scanner[Transcript]:
     async def scan(transcript: Transcript) -> Result:
-        Path("scanned").touch()
-        return Result(value=str(get_model(role="grader")))
+        model = get_model(role="grader")
+        region = model.model_args.get("aws_region")
+        return Result(
+            value=f"{model} key={_digest(model.api.api_key)} region={_digest(region)}"
+            f" pid={os.getpid()}"
+        )
 
     return scan
 """
 
+JOB_CREDENTIALS = ("job-key", "job-region")
+MULTI_PROCESS = pytest.mark.skipif(
+    os.name == "nt", reason="scans run in one process on Windows"
+)
 
-@pytest.mark.skipif(os.name == "nt", reason="scans run in one process on Windows")
+
+def _digest(value: object) -> str:
+    return hashlib.sha256(str(value).encode()).hexdigest()[:12]
+
+
+def _role_values(scan_dir: str, in_workers: bool) -> list[str]:
+    """Scanner values without their pid, after checking where the scanner ran."""
+    values = scan_results_df(scan_dir).scanners["role_credentials"]["value"].tolist()
+    reported, pids = zip(*(value.rsplit(" pid=", 1) for value in values), strict=True)
+    ran_here = [int(pid) == os.getpid() for pid in pids]
+    assert not any(ran_here) if in_workers else all(ran_here)
+    return list(reported)
+
+
+def _assert_no_job_credentials(scans: Path) -> None:
+    files = [file for file in scans.rglob("*") if file.is_file()]
+    assert any(file.name == "_scan.json" for file in files)
+    assert any(file.suffix == ".parquet" for file in files)
+    for file in files:
+        contents = file.read_bytes().decode(errors="replace")
+        if file.suffix == ".parquet":
+            # parquet pages are compressed, so read the decoded rows too
+            table = pq.read_table(file)
+            contents += f"{table.to_pylist()} {table.schema.metadata}"
+        for credential in JOB_CREDENTIALS:
+            assert credential not in contents, file.name
+
+
+def _write_credentials_job(tmp_path: Path, model: str, role_args: str) -> None:
+    (tmp_path / "scanner.py").write_text(CREDENTIALS_SCANNER)
+    (tmp_path / "job.yaml").write_text(
+        "scanners:\n  - name: role_credentials\n    file: scanner.py\n"
+        f"transcripts: {LOGS_DIR}\n"
+        f"model_roles:\n  grader:\n    model: {model}\n"
+        f"    args:\n      {role_args}\n"
+    )
+
+
+def _scan_credentials_job(*options: str) -> Result:
+    return CliRunner().invoke(
+        scout,
+        ["scan", "job.yaml", "--scans", "scans", "--display", "none", *options],
+        catch_exceptions=False,
+    )
+
+
+@pytest.mark.parametrize("max_processes", [1, pytest.param(2, marks=MULTI_PROCESS)])
 @pytest.mark.parametrize(
-    "model, role_args, named",
+    "model, role_args, key, region",
     [
-        pytest.param("openai/gpt-4o-mini", "api_key: job-key", "api_key", id="api-key"),
-        pytest.param("mockllm/model", "aws_region: job-region", "aws_region", id="aws"),
+        pytest.param(
+            "openai/gpt-4o-mini", "api_key: job-key", "job-key", None, id="api-key"
+        ),
+        pytest.param(
+            "mockllm/model", "aws_region: job-region", None, "job-region", id="aws"
+        ),
     ],
 )
-def test_multi_process_scan_refuses_role_args_workers_would_lose(
+def test_scan_job_file_role_credentials_reach_the_scanner(
     model: str,
     role_args: str,
-    named: str,
+    key: str | None,
+    region: str | None,
+    max_processes: int,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -174,74 +236,58 @@ def test_multi_process_scan_refuses_role_args_workers_would_lose(
         if name.startswith("SCOUT_"):
             monkeypatch.delenv(name)
     monkeypatch.setenv("OPENAI_API_KEY", "env-key")
-    (tmp_path / "scanner.py").write_text(MARKER_SCANNER)
-    (tmp_path / "job.yaml").write_text(
-        "scanners:\n  - name: marker\n    file: scanner.py\n"
-        f"transcripts: {LOGS_DIR}\n"
-        f"model_roles:\n  grader:\n    model: {model}\n"
-        f"    args:\n      {role_args}\n"
+    _write_credentials_job(tmp_path, model, role_args)
+
+    result = _scan_credentials_job(
+        "--limit", "2", "--max-processes", str(max_processes)
     )
-    job = scanjob_from_config_file(tmp_path / "job.yaml")
-    assert job.model_roles is not None
-    grader = job.model_roles["grader"]
-    assert isinstance(grader, Model)
-    if named == "api_key":
-        assert grader.api.api_key == "job-key"
 
-    def scan(*options: str) -> Result:
-        return CliRunner().invoke(
-            scout,
-            ["scan", "job.yaml", "--scans", "scans", "--display", "none", *options],
-        )
+    assert result.exit_code == 0, result.output
+    for credential in JOB_CREDENTIALS:
+        assert credential not in result.output
+    (scan_dir,) = (tmp_path / "scans").iterdir()
+    values = _role_values(str(scan_dir), in_workers=max_processes > 1)
+    assert values == [f"{model} key={_digest(key)} region={_digest(region)}"] * 2
+    _assert_no_job_credentials(tmp_path / "scans")
 
-    dry_run = scan("--limit", "2", "--max-processes", "2", "--dry-run")
-    assert dry_run.exit_code == 0, dry_run.output
-    assert not (tmp_path / "scanned").exists()
-    assert not (tmp_path / "scans").exists()
 
-    refused = scan("--limit", "2", "--max-processes", "2")
-    message = f"{refused.output}{refused.exception}"
-    assert refused.exit_code != 0
-    assert "Model role 'grader'" in message and named in message
-    assert "--max-processes 1" in message
-    assert "job-" not in message
-    assert not (tmp_path / "scanned").exists()
-    assert not (tmp_path / "scans").exists()
+@MULTI_PROCESS
+def test_model_role_option_replaces_a_job_role_with_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("")
+    for name in list(os.environ):
+        if name.startswith("SCOUT_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+    _write_credentials_job(tmp_path, "openai/gpt-4o-mini", "api_key: job-key")
 
-    replaced = scan(
+    result = _scan_credentials_job(
         "--limit", "2", "--max-processes", "2", "--model-role", "grader=mockllm/other"
     )
-    assert replaced.exit_code == 0, replaced.output
 
+    assert result.exit_code == 0, result.output
     (scan_dir,) = (tmp_path / "scans").iterdir()
-    values = scan_results_df(str(scan_dir)).scanners["marker"]["value"].tolist()
-    assert values == ["mockllm/other", "mockllm/other"]
-
-    one_process = scan("--limit", "2", "--max-processes", "1")
-    assert one_process.exit_code == 0, one_process.output
-    for file in (tmp_path / "scans").rglob("*"):
-        if file.is_file():
-            assert b"job-" not in file.read_bytes()
+    values = _role_values(str(scan_dir), in_workers=True)
+    assert values == [f"mockllm/other key={_digest(None)} region={_digest(None)}"] * 2
+    _assert_no_job_credentials(tmp_path / "scans")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="scans run in one process on Windows")
+@MULTI_PROCESS
 @pytest.mark.parametrize("form", ["job", "list", "tuple"])
-def test_parallel_scan_after_preview_rejects_job_key(
+def test_parallel_scan_after_preview_uses_the_job_key(
     form: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("OPENAI_API_KEY", "env-key")
-    (tmp_path / "scanner.py").write_text(MARKER_SCANNER)
-    (tmp_path / "job.yaml").write_text(
-        "scanners:\n  - name: marker\n    file: scanner.py\n"
-        f"transcripts: {LOGS_DIR}\n"
-        "model_roles:\n  grader:\n    model: openai/gpt-4o-mini\n"
-        "    args:\n      api_key: job-key\n"
-    )
+    _write_credentials_job(tmp_path, "openai/gpt-4o-mini", "api_key: job-key")
     job = scanjob_from_config_file(tmp_path / "job.yaml")
-    scan(job, scans="preview", limit=1, display="none")
-    marker = tmp_path / "scanned"
-    marker.unlink()
+    expected = f"openai/gpt-4o-mini key={_digest('job-key')} region={_digest(None)}"
+    preview = scan(job, scans="preview", limit=1, display="none")
+    assert preview.complete
+    assert _role_values(preview.location, in_workers=False) == [expected]
+    _assert_no_job_credentials(tmp_path / "preview")
 
     assert job.model_roles is not None
     grader = job.model_roles["grader"]
@@ -253,92 +299,16 @@ def test_parallel_scan_after_preview_rejects_job_key(
     elif form == "tuple":
         roles = {"grader": (grader,)}
 
-    with pytest.raises(PrerequisiteError, match="grader.*api_key") as exc:
-        scan(
-            job,
-            scans="parallel",
-            limit=4,
-            max_processes=2,
-            model_roles=roles,
-            display="none",
-        )
-    assert "job-key" not in str(exc.value)
-    assert not marker.exists()
-    assert not (tmp_path / "parallel").exists()
-
-
-def test_multi_process_scan_checks_the_role_models_in_use() -> None:
-    config = ScanJobConfig(
-        scanners={},
-        model_roles={
-            "grader": ModelConfig(model="mockllm/model", args={"api_key": "k"})
-        },
-    )
-    job = ScanJob.from_config(config)
-    if os.name == "nt":
-        _check_model_role_args_reach_workers(job, job.model_roles)
-        return
-
-    _check_model_role_args_reach_workers(job, {})
-    _check_model_role_args_reach_workers(job, {"grader": "mockllm/other"})
-    with pytest.raises(PrerequisiteError, match="grader.*api_key"):
-        _check_model_role_args_reach_workers(job, job.model_roles)
-
-    assert job.model_roles is not None
-    grader = job.model_roles["grader"]
-    assert isinstance(grader, Model)
-    replacement = get_model("mockllm/model", memoize=False)
-    with pytest.raises(PrerequisiteError, match="judge.*api_key"):
-        _check_model_role_args_reach_workers(job, {"judge": (replacement, grader)})
-
-    job._model_roles = {"grader": replacement}
-    _check_model_role_args_reach_workers(job, job.model_roles)
-
-    built = get_model("mockllm/model", memoize=False, aws_region="r")
-    with pytest.raises(PrerequisiteError, match="judge.*aws_region"):
-        _check_model_role_args_reach_workers(job, {"judge": built})
-
-    job._max_processes = 1
-    _check_model_role_args_reach_workers(job, {"judge": built})
-
-
-@pytest.mark.skipif(os.name == "nt", reason="scans run in one process on Windows")
-@pytest.mark.asyncio
-async def test_refused_parallel_scan_keeps_caller_model(tmp_path: Path) -> None:
-    def model(name: str) -> Model:
-        return get_model(
-            f"mockllm/{name}",
-            custom_outputs=[ModelOutput.from_content(name, content=name)],
-            memoize=False,
-        )
-
-    job = ScanJobConfig(
-        scanners={},
-        transcripts=str(LOGS_DIR),
-        model_roles={
-            "grader": ModelConfig(model="mockllm/grader", args={"api_key": "job-key"})
-        },
+    status = scan(
+        job,
+        scans="parallel",
+        limit=4,
+        max_processes=2,
+        model_roles=roles,
+        display="none",
     )
 
-    @solver
-    def scan_then_generate() -> Solver:
-        async def solve(state: TaskState, generate: Generate) -> TaskState:
-            with pytest.raises(PrerequisiteError, match="grader.*api_key"):
-                await scan_async(
-                    job,
-                    model=model("scan"),
-                    max_processes=2,
-                    scans=str(tmp_path / "scans"),
-                )
-            state.output = await get_model().generate("hi")
-            return state
-
-        return solve
-
-    (log,) = await eval_async(
-        Task(dataset=[Sample(input="hi")], solver=scan_then_generate()),
-        model=model("caller"),
-        log_dir=str(tmp_path / "logs"),
-    )
-    assert log.samples
-    assert log.samples[0].output.completion == "caller"
+    assert status.complete
+    values = _role_values(status.location, in_workers=True)
+    assert values == [expected] * 4
+    _assert_no_job_credentials(tmp_path / "parallel")

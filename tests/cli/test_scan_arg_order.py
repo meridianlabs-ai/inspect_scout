@@ -128,6 +128,141 @@ def test_cli_scan_dry_run_and_limit_after_file_reach_the_scan(
 
 
 @pytest.mark.parametrize(
+    "before_file, after_file, expiry",
+    [
+        pytest.param([], ["--cache", "1h"], "1h", id="after-file"),
+        pytest.param(["--cache", "1h"], [], "1h", id="before-file"),
+        pytest.param(["--cache", "30m"], [], "30m", id="minutes"),
+        pytest.param([], ["--cache", "6M"], "6M", id="months"),
+        pytest.param([], ["--cache", "+2h"], "+2h", id="plus-sign"),
+        pytest.param([], ["--cache=1h"], "1h", id="equals"),
+        pytest.param([], ["--cache", "3"], "3D", id="days"),
+        pytest.param(["--cache"], [], "7D", id="no-value-before-file"),
+        pytest.param([], ["--cache"], "7D", id="no-value-last"),
+    ],
+)
+def test_cli_scan_cache_expiry_reaches_the_scan(
+    before_file: list[str],
+    after_file: list[str],
+    expiry: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("")
+    for name in list(os.environ):
+        if name.startswith("SCOUT_"):
+            monkeypatch.delenv(name)
+
+    module = importlib.import_module("inspect_scout._cli.scan")
+    scans: list[dict[str, Any]] = []
+
+    def record_scan(*args: Any, **kwargs: Any) -> None:
+        scans.append(kwargs)
+
+    monkeypatch.setattr(module, "scan", record_scan)
+    shutil.copytree(LOGS_DIR, tmp_path / "logs")
+    result = CliRunner().invoke(
+        scout,
+        [
+            "scan",
+            *before_file,
+            str(BROKEN_SCANNER),
+            "-T",
+            "logs",
+            "--dry-run",
+            *after_file,
+        ],
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert len(scans) == 1
+    assert scans[0]["dry_run"] is True
+    assert scans[0]["model_config"].cache.expiry == expiry
+
+
+@pytest.mark.parametrize(
+    "before_file, after_file, value",
+    [
+        pytest.param([], ["--cache", "3d"], "3d", id="lowercase-d-after-file"),
+        pytest.param(["--cache", "3d"], [], "3d", id="lowercase-d-before-file"),
+        pytest.param([], ["--cache", "1x"], "1x", id="unknown-unit-after-file"),
+        pytest.param(["--cache", "1x"], [], "1x", id="unknown-unit-before-file"),
+        pytest.param([], ["--cache=3d"], "3d", id="equals"),
+    ],
+)
+def test_cli_scan_cache_invalid_expiry_is_rejected(
+    before_file: list[str],
+    after_file: list[str],
+    value: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("")
+    for name in list(os.environ):
+        if name.startswith("SCOUT_"):
+            monkeypatch.delenv(name)
+
+    module = importlib.import_module("inspect_scout._cli.scan")
+    scans: list[dict[str, Any]] = []
+
+    def record_scan(*args: Any, **kwargs: Any) -> None:
+        scans.append(kwargs)
+
+    monkeypatch.setattr(module, "scan", record_scan)
+    shutil.copytree(LOGS_DIR, tmp_path / "logs")
+    result = CliRunner().invoke(
+        scout,
+        [
+            "scan",
+            *before_file,
+            str(BROKEN_SCANNER),
+            "-T",
+            "logs",
+            "--dry-run",
+            *after_file,
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert f"Invalid value for '--cache': '{value}' is not a valid expiry" in (
+        result.output
+    )
+    assert scans == []
+
+
+def test_cli_scan_cache_config_file_named_like_an_expiry_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("")
+    for name in list(os.environ):
+        if name.startswith("SCOUT_"):
+            monkeypatch.delenv(name)
+
+    module = importlib.import_module("inspect_scout._cli.scan")
+    scans: list[dict[str, Any]] = []
+
+    def record_scan(*args: Any, **kwargs: Any) -> None:
+        scans.append(kwargs)
+
+    monkeypatch.setattr(module, "scan", record_scan)
+    shutil.copytree(LOGS_DIR, tmp_path / "logs")
+    (tmp_path / "3d").write_text("expiry: 2h\n")
+    result = CliRunner().invoke(
+        scout,
+        ["scan", str(BROKEN_SCANNER), "-T", "logs", "--dry-run", "--cache", "3d"],
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert len(scans) == 1
+    assert scans[0]["model_config"].cache.expiry == "2h"
+
+
+@pytest.mark.parametrize(
     "args, subcommand, expected_params",
     [
         pytest.param(

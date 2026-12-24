@@ -12,6 +12,7 @@ from typing import (
     Collection,
     Final,
     Iterable,
+    Iterator,
     Mapping,
     Sequence,
     Set,
@@ -504,10 +505,6 @@ def scanner_table(
         True if `output_file` was written, False if there was nothing to
         compact (in which case nothing is written).
     """
-    import pyarrow as pa
-    import pyarrow.dataset as ds
-    import pyarrow.parquet as pq
-
     # NOTE: this function attempts to cap memory usage at ~ 100MB for compacting
     # scanner results. It does get a bit fancy/complicated and uses a bunch of
     # pyarrow streaming primitives. If this ends up working out poorly the naive
@@ -562,12 +559,9 @@ def scanner_table(
         pa.array(buffer_tids, type=pa.string()) if buffer_tids else None
     )
 
-    # build dataset
-    dataset: ds.Dataset = ds.dataset(inputs, format="parquet")
-
-    # pyarrow infers the dataset schema from the first fragment only, which drops
-    # any column that only later files carry (a scan resumed across an upgrade).
-    # Union the field names across all inputs instead; first-seen type wins.
+    # Inputs can disagree on columns (a scan resumed across an upgrade adds
+    # columns only later files carry), so union the field names across all
+    # inputs; first-seen type wins.
     fields: dict[str, pa.Field[Any]] = {}
     try:
         for path in inputs:
@@ -634,15 +628,12 @@ def scanner_table(
         use_dictionary=True,
     ) as writer:
         # iterate materialized batches; to keep memory in check we use a small batch_size.
-        # We iterate fragments and manually cast to handle schema inconsistencies
-        for fragment in dataset.get_fragments():
+        # We iterate input files and manually cast to handle schema inconsistencies
+        for path in inputs:
             # batches from `extra_inputs` get filtered against buffer_tids
             # so a transcript represented in the buffer doesn't double-count
-            is_extra = fragment.path in extra_paths_set
-            for batch in fragment.to_batches(
-                batch_size=DEFAULT_BATCH_ROWS,
-                use_threads=False,
-            ):
+            is_extra = path in extra_paths_set
+            for batch in _parquet_batches(path, DEFAULT_BATCH_ROWS):
                 # Cast batch to corrected schema to handle type mismatches
                 # (e.g., null columns promoted to string, or missing columns)
                 try:
@@ -684,6 +675,11 @@ def scanner_table(
         flush_accumulated(writer)
 
     return True
+
+
+def _parquet_batches(path: str, batch_size: int) -> Iterator[pa.RecordBatch]:
+    with pq.ParquetFile(path) as parquet_file:
+        yield from parquet_file.iter_batches(batch_size=batch_size, use_threads=False)
 
 
 def _persist_scan_summary(buffer_dir: UPath, summary: Summary) -> None:

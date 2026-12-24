@@ -138,6 +138,22 @@ def _drain(
                     selector.unregister(key.fileobj)
 
 
+def _native_stack(pid: int) -> str:
+    """Return py-spy's native and Python stack of ``pid``, or why it failed."""
+    py_spy = Path(sys.executable).parent / "py-spy"
+    try:
+        result = subprocess.run(
+            [py_spy, "dump", "--native", "--pid", str(pid)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        return f"py-spy failed: {ex!r}\n"
+    return result.stdout + result.stderr
+
+
 def _dump_stacks(process: subprocess.Popen[bytes], output: _Output) -> None:
     """Ask every live process in the scenario's process group to dump stacks.
 
@@ -159,6 +175,7 @@ def _dump_stacks(process: subprocess.Popen[bytes], output: _Output) -> None:
         except psutil.Error:
             continue
         _drain(process, output, timeout=0.5)
+        _write_stderr(_native_stack(child.pid))
 
 
 def _run_scan(

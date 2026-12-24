@@ -99,19 +99,28 @@ def _write_stderr(text: str) -> None:
         sys.stderr.flush()
 
 
+def _in_process_group(candidate: psutil.Process, pgid: int) -> bool:
+    try:
+        return os.getpgid(candidate.pid) == pgid
+    except OSError:
+        return False
+
+
 def _dump_stacks(process: subprocess.Popen[str]) -> None:
-    """Ask the scenario process and its workers to dump stacks to stderr.
+    """Ask every live process in the scenario's process group to dump stacks.
 
     Each process registers faulthandler for SIGUSR1; see stack_dump/sitecustomize.
+    Select by process group, not the scenario's process tree, so workers that
+    outlive the scenario (reparented, still holding the pipes) are dumped too.
     The processes share one stderr pipe, so dump them one at a time. Keep
     draining the pipe while each dumps, or a full pipe blocks the dump. The
     drained output stays in ``process`` for the next ``communicate()``.
     """
-    try:
-        parent = psutil.Process(process.pid)
-        processes = [parent, *parent.children(recursive=True)]
-    except psutil.NoSuchProcess:
-        return
+    processes = [
+        candidate
+        for candidate in psutil.process_iter()
+        if _in_process_group(candidate, process.pid)
+    ]
     for child in processes:
         try:
             _write_stderr(f"process {child.pid}: {child.cmdline()}\n")

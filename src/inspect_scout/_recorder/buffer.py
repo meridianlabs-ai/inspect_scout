@@ -42,6 +42,7 @@ from .._scanner.result import Error, ResultReport
 from .._scanspec import ScanSpec
 from .._transcript.types import TranscriptInfo
 from .._transcript.util import LazyJSONDict
+from .recorder import HEAVY_COLUMNS
 
 logger = getLogger(__name__)
 
@@ -274,6 +275,7 @@ class RecorderBuffer:
             tmp_path.as_posix(),
             compression="zstd",
             use_dictionary=True,
+            write_statistics=_statistics_columns(table.schema),
         )
         os.replace(tmp_path.as_posix(), final_path.as_posix())
 
@@ -626,6 +628,7 @@ def scanner_table(
         schema,
         compression="zstd",
         use_dictionary=True,
+        write_statistics=_statistics_columns(schema),
     ) as writer:
         # iterate materialized batches; to keep memory in check we use a small batch_size.
         # We iterate input files and manually cast to handle schema inconsistencies
@@ -675,6 +678,16 @@ def scanner_table(
         flush_accumulated(writer)
 
     return True
+
+
+def _statistics_columns(schema: pa.Schema) -> list[str]:
+    """Columns to keep parquet statistics for: all but `HEAVY_COLUMNS`.
+
+    A heavy cell can be a whole transcript. Its min/max is too large to store,
+    yet computing it costs several times the cell in memory at write time.
+    Point lookups filter on the small id columns, which keep their statistics.
+    """
+    return [name for name in schema.names if name not in HEAVY_COLUMNS]
 
 
 def _parquet_batches(path: str, batch_size: int) -> Iterator[pa.RecordBatch]:

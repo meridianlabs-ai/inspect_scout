@@ -894,3 +894,73 @@ async def test_reference_scan_records_thinned_transcript_metadata(
                 "nested": "Key removed from summary (> 1k)",
                 "deep": "Key removed from summary (> 1k)",
             }
+
+
+@pytest.mark.asyncio
+async def test_results_keep_statistics_on_small_columns_only(
+    recorder_buffer: RecorderBuffer, tmp_path: Path
+) -> None:
+    """Heavy cells get no parquet statistics; id lookups still prune by them.
+
+    Statistics over a whole-transcript cell cost several times the cell in
+    memory to write, so they are skipped for `HEAVY_COLUMNS` only.
+    """
+    import pyarrow.dataset as ds
+    from inspect_scout._recorder.recorder import HEAVY_COLUMNS
+
+    scanner_name = "test_scanner"
+    uuids: list[str] = []
+    for i in range(3):
+        report = ResultReport(
+            input_type="message",
+            input_ids=[f"msg-{i}"],
+            input=ChatMessageUser(content="x" * 1_000_000),
+            result=Result(value=i),
+            validation=None,
+            error=None,
+            events=[],
+            model_usage={},
+        )
+        assert report.result is not None and report.result.uuid is not None
+        uuids.append(report.result.uuid)
+        await recorder_buffer.record(
+            TranscriptInfo(
+                transcript_id=f"t-{i}",
+                source_type="test",
+                source_id=f"source-{i}",
+                source_uri=f"/path/{i}.log",
+            ),
+            scanner_name,
+            [report],
+            None,
+        )
+    sdir = recorder_buffer._buffer_dir / f"scanner={_sanitize_component(scanner_name)}"
+    out_path = tmp_path / "out.parquet"
+    assert scanner_table(recorder_buffer._buffer_dir, scanner_name, str(out_path))
+
+    # Both writes: the per-transcript buffer files and the compacted file.
+    for path in [*(p.as_posix() for p in sdir.glob("*.parquet")), str(out_path)]:
+        metadata = pq.ParquetFile(path).metadata
+        for group in range(metadata.num_row_groups):
+            row_group = metadata.row_group(group)
+            columns = {
+                row_group.column(c).path_in_schema: row_group.column(c)
+                for c in range(row_group.num_columns)
+            }
+            for heavy in HEAVY_COLUMNS:
+                assert columns[heavy].statistics is None, (path, heavy)
+            for small in ("uuid", "transcript_id"):
+                statistics = columns[small].statistics
+                assert statistics is not None and statistics.has_min_max, (path, small)
+
+    # The viewer's point lookup (a dataset filter on uuid) skips row groups
+    # whose uuid range excludes the id, which needs the uuid statistics.
+    # "~" sorts after every uuid character, so it is outside the uuid range.
+    (fragment,) = ds.dataset(str(out_path), format="parquet").get_fragments()
+    assert isinstance(fragment, ds.ParquetFileFragment)
+    assert len(fragment.split_by_row_group(filter=ds.field("uuid") == uuids[1])) == 1
+    assert len(fragment.split_by_row_group(filter=ds.field("uuid") == "~")) == 0
+    looked_up = ds.dataset(str(out_path), format="parquet").to_table(
+        columns=["input_ids"], filter=ds.field("uuid") == uuids[1]
+    )
+    assert looked_up.column("input_ids").to_pylist() == ['["msg-1"]']

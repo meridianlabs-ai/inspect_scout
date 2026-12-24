@@ -4,11 +4,13 @@ import contextlib
 import json
 import os
 import re
+import selectors
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import psutil
 import pytest
@@ -106,15 +108,44 @@ def _in_process_group(candidate: psutil.Process, pgid: int) -> bool:
         return False
 
 
-def _dump_stacks(process: subprocess.Popen[str]) -> None:
+class _Output(NamedTuple):
+    stdout: bytearray
+    stderr: bytearray
+
+
+def _drain(
+    process: subprocess.Popen[bytes], output: _Output, timeout: float | None
+) -> None:
+    """Read the child's pipes into ``output`` until EOF or ``timeout``.
+
+    Unlike ``communicate()``, this never reaps the process, so the process
+    group id stays reserved for the ``killpg`` in cleanup.
+    """
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with selectors.DefaultSelector() as selector:
+        for pipe, buffer in zip((process.stdout, process.stderr), output, strict=True):
+            if pipe is not None and not pipe.closed:
+                selector.register(pipe, selectors.EVENT_READ, buffer)
+        while selector.get_map():
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return
+            for key, _ in selector.select(remaining):
+                data = os.read(key.fd, 32768)
+                if data:
+                    key.data.extend(data)
+                else:
+                    selector.unregister(key.fileobj)
+
+
+def _dump_stacks(process: subprocess.Popen[bytes], output: _Output) -> None:
     """Ask every live process in the scenario's process group to dump stacks.
 
     Each process registers faulthandler for SIGUSR1; see stack_dump/sitecustomize.
     Select by process group, not the scenario's process tree, so workers that
     outlive the scenario (reparented, still holding the pipes) are dumped too.
     The processes share one stderr pipe, so dump them one at a time. Keep
-    draining the pipe while each dumps, or a full pipe blocks the dump. The
-    drained output stays in ``process`` for the next ``communicate()``.
+    draining the pipes while each dumps, or a full pipe blocks the dump.
     """
     processes = [
         candidate
@@ -127,10 +158,7 @@ def _dump_stacks(process: subprocess.Popen[str]) -> None:
             child.send_signal(signal.SIGUSR1)
         except psutil.Error:
             continue
-        try:
-            process.communicate(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            pass
+        _drain(process, output, timeout=0.5)
 
 
 def _run_scan(
@@ -174,15 +202,15 @@ def _run_scan(
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         start_new_session=True,
     ) as process:
+        drained = _Output(bytearray(), bytearray())
         try:
             try:
-                stdout, stderr = process.communicate(timeout=60)
+                stdout_bytes, stderr_bytes = process.communicate(timeout=60)
             except subprocess.TimeoutExpired:
                 try:
-                    _dump_stacks(process)
+                    _dump_stacks(process, drained)
                 except Exception as ex:
                     _write_stderr(f"stack dump failed: {ex!r}\n")
                 raise
@@ -192,9 +220,15 @@ def _run_scan(
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            stdout, stderr = process.communicate()
+            _drain(process, drained, timeout=None)
+            stdout_bytes, stderr_bytes = process.communicate()
+            # A stack dump can land between the bytes of one character.
+            stdout = (stdout_bytes + drained.stdout).decode(errors="backslashreplace")
+            stderr = (stderr_bytes + drained.stderr).decode(errors="backslashreplace")
             _write_stderr(f"child stdout:\n{stdout}\nchild stderr:\n{stderr}\n")
             raise
+
+    stdout, stderr = stdout_bytes.decode(), stderr_bytes.decode()
 
     (tmp_path / "child-stdout.log").write_text(stdout)
     (tmp_path / "child-stderr.log").write_text(stderr)

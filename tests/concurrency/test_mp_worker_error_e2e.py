@@ -1,5 +1,6 @@
 """Issue #616: fatal SDK errors must remain useful in the parent display."""
 
+import contextlib
 import json
 import os
 import re
@@ -91,10 +92,17 @@ def _check_sync_provider_diagnostic(
     )
 
 
+def _write_stderr(text: str) -> None:
+    """Write to stderr, best effort, so a full capture file can't mask a failure."""
+    with contextlib.suppress(OSError):
+        sys.stderr.write(text)
+        sys.stderr.flush()
+
+
 def _dump_stacks(process: subprocess.Popen[str]) -> None:
     """Ask the scenario process and its workers to dump stacks to stderr.
 
-    The scenario registers faulthandler for SIGUSR1; see worker_error_scenario.
+    Each process registers faulthandler for SIGUSR1; see stack_dump/sitecustomize.
     The processes share one stderr pipe, so dump them one at a time. Keep
     draining the pipe while each dumps, or a full pipe blocks the dump. The
     drained output stays in ``process`` for the next ``communicate()``.
@@ -106,7 +114,7 @@ def _dump_stacks(process: subprocess.Popen[str]) -> None:
         return
     for child in processes:
         try:
-            sys.stderr.write(f"process {child.pid}: {child.cmdline()}\n")
+            _write_stderr(f"process {child.pid}: {child.cmdline()}\n")
             child.send_signal(signal.SIGUSR1)
         except psutil.Error:
             continue
@@ -147,7 +155,9 @@ def _run_scan(
         os.environ,
         SCOUT_DIAGNOSTICS="false",
         SCOUT_DISPLAY="plain",
-        PYTHONPATH=str(repository / "src"),
+        PYTHONPATH=os.pathsep.join(
+            [str(repository / "src"), str(Path(__file__).parent / "stack_dump")]
+        ),
     )
     with subprocess.Popen(
         command,
@@ -165,7 +175,7 @@ def _run_scan(
                 try:
                     _dump_stacks(process)
                 except Exception as ex:
-                    sys.stderr.write(f"stack dump failed: {ex!r}\n")
+                    _write_stderr(f"stack dump failed: {ex!r}\n")
                 raise
         except BaseException:
             # Also bound failure cleanup when pytest itself is interrupted.
@@ -174,7 +184,7 @@ def _run_scan(
             except ProcessLookupError:
                 pass
             stdout, stderr = process.communicate()
-            sys.stderr.write(f"child stdout:\n{stdout}\nchild stderr:\n{stderr}\n")
+            _write_stderr(f"child stdout:\n{stdout}\nchild stderr:\n{stderr}\n")
             raise
 
     (tmp_path / "child-stdout.log").write_text(stdout)

@@ -5,6 +5,7 @@ Keep runtime Transcript annotations: Scout's implicit loader uses class identity
 
 import argparse
 import asyncio
+import faulthandler
 import io
 import json
 import multiprocessing
@@ -29,6 +30,10 @@ from inspect_scout._transcript.types import Transcript
 from inspect_scout.aio import scan_async
 
 from tests.helpers import temp_active_scans_store
+
+# The e2e test sends SIGUSR1 on timeout to dump stacks. Module level so spawned
+# workers, which import this module, register too.
+faulthandler.register(signal.SIGUSR1, all_threads=True)
 
 
 def _raise_provider_error(provider: str) -> None:

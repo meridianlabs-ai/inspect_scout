@@ -6,9 +6,11 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, cast
 
+import psutil
 import pytest
 
 pytestmark = pytest.mark.skipif(
@@ -90,6 +92,26 @@ def _check_sync_provider_diagnostic(
     )
 
 
+def _signal_stack_dumps(pid: int) -> None:
+    """Ask the scenario process and its workers to dump stacks to stderr.
+
+    The scenario registers faulthandler for SIGUSR1; see worker_error_scenario.
+    The processes share one stderr pipe, so pause between them to keep dumps apart.
+    """
+    try:
+        parent = psutil.Process(pid)
+        processes = [parent, *parent.children(recursive=True)]
+    except psutil.NoSuchProcess:
+        return
+    for process in processes:
+        try:
+            sys.stderr.write(f"process {process.pid}: {process.cmdline()}\n")
+            process.send_signal(signal.SIGUSR1)
+        except psutil.Error:
+            continue
+        time.sleep(0.5)
+
+
 def _run_scan(
     tmp_path: Path,
     *,
@@ -135,12 +157,14 @@ def _run_scan(
         try:
             stdout, stderr = process.communicate(timeout=60)
         except BaseException:
+            _signal_stack_dumps(process.pid)
             # Also bound failure cleanup when pytest itself is interrupted.
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            process.communicate()
+            stdout, stderr = process.communicate()
+            sys.stderr.write(f"child stdout:\n{stdout}\nchild stderr:\n{stderr}\n")
             raise
 
     (tmp_path / "child-stdout.log").write_text(stdout)

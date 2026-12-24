@@ -79,8 +79,23 @@ def test_cli_scan_options_after_file_are_honoured(
     assert spec.options.max_transcripts == expected_max_transcripts
 
 
-def test_cli_scan_short_option_with_attached_value_before_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "before_file, temperature, seed",
+    [
+        pytest.param(["-Tlogs"], None, None, id="short-attached-value"),
+        pytest.param(["--temperature", "-0.5"], -0.5, None, id="negative-float"),
+        pytest.param(["--seed", "-1"], None, -1, id="negative-int"),
+        pytest.param(
+            ["--temperature", "-0.5", "--seed", "-1"], -0.5, -1, id="negative-values"
+        ),
+    ],
+)
+def test_cli_scan_dry_run_and_limit_after_file_reach_the_scan(
+    before_file: list[str],
+    temperature: float | None,
+    seed: int | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text("")
@@ -99,7 +114,7 @@ def test_cli_scan_short_option_with_attached_value_before_file(
     shutil.copytree(LOGS_DIR, tmp_path / "logs")
     result = CliRunner().invoke(
         scout,
-        ["scan", "-Tlogs", str(BROKEN_SCANNER), "--limit", "1", "--dry-run"],
+        ["scan", *before_file, str(BROKEN_SCANNER), "--limit", "1", "--dry-run"],
         catch_exceptions=False,
     )
 
@@ -108,6 +123,8 @@ def test_cli_scan_short_option_with_attached_value_before_file(
     assert scans[0]["dry_run"] is True
     assert scans[0]["limit"] == 1
     assert scans[0]["transcripts"] is not None
+    assert scans[0]["model_config"].temperature == temperature
+    assert scans[0]["model_config"].seed == seed
 
 
 @pytest.mark.parametrize(

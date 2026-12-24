@@ -8,8 +8,12 @@ the scan directory.
 The scanner reports a digest of each credential rather than the credential, so
 that the whole scan directory can be searched for the raw values.
 
+This runs a multi-process scan, so it lives here and not in tests/concurrency,
+where it would run next to test_mp_worker_error_e2e.py, whose scenarios are
+close to their time limit when the runner is busy.
+
 NOTE: this module intentionally does NOT use ``from __future__ import
-annotations`` (see test_mp_model_capture_e2e.py).
+annotations`` (see tests/concurrency/test_mp_model_capture_e2e.py).
 """
 
 import asyncio

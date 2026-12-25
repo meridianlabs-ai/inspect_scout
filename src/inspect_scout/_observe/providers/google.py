@@ -1,6 +1,7 @@
 """Google GenAI SDK provider for capturing LLM calls."""
 
 import logging
+from functools import cache
 from typing import Any, AsyncIterator, Iterator
 
 from inspect_ai.event import Event, ModelEvent
@@ -8,7 +9,7 @@ from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_util import tool_to_tool_info
-from pydantic import PydanticUserError, TypeAdapter, ValidationError
+from pydantic import ConfigDict, PydanticUserError, TypeAdapter
 
 from .provider import ObserveEmit
 
@@ -111,6 +112,17 @@ def _snapshot_google_contents(kwargs: dict[str, Any]) -> dict[str, Any]:
     return kwargs
 
 
+@cache
+def _google_contents_adapter() -> TypeAdapter[Any]:
+    """Validator for every form that `contents` may take."""
+    from google.genai.types import ContentListUnion
+
+    # With Pillow installed, the type includes `PIL.Image.Image`.
+    return TypeAdapter(
+        ContentListUnion, config=ConfigDict(arbitrary_types_allowed=True)
+    )
+
+
 def _normalize_google_contents(contents: Any) -> list[Any]:
     """Turn `contents`, in any form its type allows, into a list of `Content`.
 
@@ -120,6 +132,8 @@ def _normalize_google_contents(contents: Any) -> list[Any]:
 
     if contents is None:
         return []
+    # Turns dicts into `Content`, `Part` or `File`, as the SDK does.
+    contents = _google_contents_adapter().validate_python(contents)
     turns: list[Content] = []
     loose: list[Part] = []
 
@@ -130,11 +144,6 @@ def _normalize_google_contents(contents: Any) -> list[Any]:
             loose.clear()
 
     for item in contents if isinstance(contents, list) else [contents]:
-        if isinstance(item, dict):
-            try:
-                item = Content.model_validate(item)
-            except ValidationError:
-                pass  # a part, not a turn
         if isinstance(item, Content):
             flush()
             # inspect_ai reads only the first result of a `tool` turn, but every

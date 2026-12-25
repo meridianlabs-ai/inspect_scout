@@ -19,6 +19,8 @@ from inspect_ai.event import ModelEvent
 from inspect_ai.model import (
     ChatMessageAssistant,
     ChatMessageSystem,
+    ContentDocument,
+    ContentText,
     StopCategory,
     StopDetails,
 )
@@ -405,6 +407,47 @@ async def test_google_installed_wrapper_captures_image_contents(
     [message] = event.input
     assert isinstance(message.content, list)
     assert [c.type for c in message.content] == ["image", "text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True], ids=["loose", "nested_list"])
+async def test_google_installed_wrapper_captures_file_dict(
+    monkeypatch: pytest.MonkeyPatch, nested: bool
+) -> None:
+    installed = _install_google_provider(monkeypatch)
+    uri = "https://generativelanguage.googleapis.com/v1beta/files/example"
+    contents: list[Any] = [
+        "Summarize this",
+        {"uri": uri, "mime_type": "application/pdf"},
+    ]
+
+    await _call_google(installed.client, "sync", [contents] if nested else contents)
+
+    [event] = await _google_events(installed)
+    [message] = event.input
+    assert isinstance(message.content, list)
+    text, document = message.content
+    assert isinstance(text, ContentText)
+    assert text.text == "Summarize this"
+    assert isinstance(document, ContentDocument)
+    assert document.document == uri
+
+
+@pytest.mark.asyncio
+async def test_google_installed_wrapper_captures_pil_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pil_image = pytest.importorskip("PIL.Image")
+    installed = _install_google_provider(monkeypatch)
+
+    await _call_google(
+        installed.client, "sync", ["what is this?", pil_image.new("RGB", (2, 2))]
+    )
+
+    [event] = await _google_events(installed)
+    [message] = event.input
+    assert isinstance(message.content, list)
+    assert [c.type for c in message.content] == ["text", "image"]
 
 
 @pytest.mark.asyncio

@@ -464,6 +464,46 @@ class TestEdgeCases:
         assert c.operator == Operator.GT
         assert c.right == -0.5
 
+    @pytest.mark.parametrize(
+        "literal",
+        [
+            pytest.param("9223372036854775807", id="int64-max"),
+            pytest.param("9223372036854775808", id="above-int64-max"),
+            pytest.param("-9223372036854775809", id="below-int64-min"),
+            pytest.param("18446744073709551616", id="lower-word-zero"),
+            pytest.param(str(2**127 - 1), id="int128-max"),
+            pytest.param(str(2**127), id="above-int128-max"),
+            pytest.param(str(2**128 - 1), id="uint128-max"),
+        ],
+    )
+    def test_wide_integer(self, literal: str) -> None:
+        """Integers wider than 64 bits keep their exact value."""
+        c = condition_from_sql(f"count = {literal}")
+        assert isinstance(c.right, int)
+        assert c.right == int(literal)
+
+    @pytest.mark.parametrize(
+        "literal",
+        [
+            "123456789012345.678",
+            "0.1234567890123456789",
+            "12345678901234567890.5",
+            "-12345678901234567890.5",
+        ],
+    )
+    def test_long_decimal(self, literal: str) -> None:
+        """Decimals with many digits parse to the nearest float."""
+        c = condition_from_sql(f"score = {literal}")
+        assert c.right == float(literal)
+
+    def test_wide_numbers_in_list_and_between(self) -> None:
+        """Wide numbers also parse inside IN lists and BETWEEN bounds."""
+        number, text = 2**63, "0.1234567890123456789"
+        c = condition_from_sql(f"count IN ({number}, {text})")
+        assert c.right == [number, float(text)]
+        c = condition_from_sql(f"count BETWEEN {text} AND {number}")
+        assert c.right == (float(text), number)
+
     def test_not_equal_ansi(self) -> None:
         """Test parsing <> operator (ANSI SQL not equal)."""
         c = condition_from_sql("model <> 'gpt-4'")

@@ -133,7 +133,7 @@ def create_transcripts_router() -> APIRouter:
         description="Returns JSON bytes for transcript messages and events. "
         "May be compressed (check Content-Encoding or X-Content-Encoding headers). "
         "JSON may contain a top-level 'attachments' dict; strings within 'messages' "
-        "and 'events' may contain 'attachment://<32-char-hex-id>' refs that must be "
+        "and 'events' may contain 'attachment://<id>' refs that must be "
         "resolved client-side by looking up the ID in the 'attachments' dict. "
         "Use X-Accept-Raw-Encoding header to bypass server transcoding and receive "
         "bytes in the source compression format (e.g., zstd); client must decompress.",

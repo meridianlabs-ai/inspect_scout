@@ -3,7 +3,9 @@
 from typing import (
     TYPE_CHECKING,
     Any,
+    AsyncIterator,
     Callable,
+    Iterator,
     Literal,
     Protocol,
     Sequence,
@@ -11,6 +13,7 @@ from typing import (
 )
 
 from inspect_ai.event import Event
+from typing_extensions import Self
 from wrapt import ObjectProxy
 
 # wrapt's stubs (shipped since 2.2.0) make ObjectProxy generic, but subscripting
@@ -27,6 +30,189 @@ ObserveProviderName = Literal["inspect", "openai", "anthropic", "google"]
 # Callback type - provider calls this with raw captured data (always sync)
 ObserveEmit = Callable[[dict[str, Any]], None]
 """Sync function to emit raw captured data. Called by provider wrappers."""
+
+
+class StreamCaptureState:
+    """What a stream capture has recorded, and whether it still has to be emitted.
+
+    Providers subclass this with the conversion of stream items to a response.
+    The same state serves the sync and the async capture.
+    """
+
+    def __init__(self, request_kwargs: dict[str, Any], emit: ObserveEmit) -> None:
+        self.request_kwargs = request_kwargs
+        self.emit = emit
+        self.error: Exception | None = None
+        self.ended = False
+        self.has_unemitted = False
+        self.context_depth = 0
+
+    def record_item(self, item: Any) -> None:
+        """Record an item the SDK stream produced."""
+        raise NotImplementedError
+
+    def record(self, item: Any) -> None:
+        """Record an item, keeping a failure to do so away from the caller."""
+        try:
+            self.record_item(item)
+        except Exception as e:
+            self.record_error(e)
+
+    def response_data(self) -> dict[str, Any]:
+        """The response recorded so far, as entries for the emitted data."""
+        raise NotImplementedError
+
+    def record_end(self) -> None:
+        """Record that the SDK stream is exhausted, possibly without any item."""
+        if not self.ended:
+            self.ended = self.has_unemitted = True
+
+    def record_error(self, error: Exception) -> None:
+        self.error = error
+        self.has_unemitted = True
+
+    def emit_pending(self) -> None:
+        if not self.has_unemitted:
+            return
+        self.has_unemitted = False
+        data: dict[str, Any] = {"request": self.request_kwargs, **self.response_data()}
+        if self.error is not None:
+            data["error"] = self.error
+        self.emit(data)
+
+
+class StreamCapture(ObjectProxyBase):
+    """Proxy for an SDK's sync `Stream` that records the items consumed through it.
+
+    The SDK's `__enter__` returns the SDK stream, so the context manager methods
+    are overridden as well: iterating over the `as` target of a `with` statement
+    must go through this proxy. A partially consumed stream is emitted when the
+    `with` block ends. Outside of `with`, it is emitted when a loop over it stops,
+    or on `close()` if it was read with `next()`.
+    """
+
+    def __init__(self, stream: Any, state: StreamCaptureState) -> None:
+        super().__init__(stream)
+        self._self_state = state
+
+    def close(self) -> Any:
+        try:
+            return self.__wrapped__.close()
+        finally:
+            self._self_state.emit_pending()
+
+    def __enter__(self) -> Self:
+        self.__wrapped__.__enter__()
+        self._self_state.context_depth += 1
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        self._self_state.context_depth = max(0, self._self_state.context_depth - 1)
+        try:
+            return self.__wrapped__.__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            if self._self_state.context_depth == 0:
+                self._self_state.emit_pending()
+
+    def __next__(self) -> Any:
+        try:
+            item = next(self.__wrapped__)
+        except StopIteration:
+            self._self_state.record_end()
+            self._self_state.emit_pending()
+            raise
+        except Exception as e:
+            self._self_state.record_error(e)
+            self._self_state.emit_pending()
+            raise
+        self._self_state.record(item)
+        return item
+
+    def __iter__(self) -> Iterator[Any]:
+        completed = False
+        wrapped_iter = iter(self.__wrapped__)
+        try:
+            while True:
+                try:
+                    item = next(wrapped_iter)
+                except StopIteration:
+                    self._self_state.record_end()
+                    completed = True
+                    return
+                except Exception as e:
+                    self._self_state.record_error(e)
+                    completed = True
+                    raise
+                self._self_state.record(item)
+                yield item
+        finally:
+            if completed or self._self_state.context_depth == 0:
+                self._self_state.emit_pending()
+
+
+class AsyncStreamCapture(ObjectProxyBase):
+    """Async counterpart of `StreamCapture`, for an SDK's `AsyncStream`.
+
+    wrapt 1.x proxies do not forward `__aenter__` and `__aexit__` at all.
+    """
+
+    def __init__(self, stream: Any, state: StreamCaptureState) -> None:
+        super().__init__(stream)
+        self._self_state = state
+
+    async def close(self) -> Any:
+        try:
+            return await self.__wrapped__.close()
+        finally:
+            self._self_state.emit_pending()
+
+    async def __aenter__(self) -> Self:
+        await self.__wrapped__.__aenter__()
+        self._self_state.context_depth += 1
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        self._self_state.context_depth = max(0, self._self_state.context_depth - 1)
+        try:
+            return await self.__wrapped__.__aexit__(exc_type, exc_val, exc_tb)
+        finally:
+            if self._self_state.context_depth == 0:
+                self._self_state.emit_pending()
+
+    async def __anext__(self) -> Any:
+        try:
+            item = await self.__wrapped__.__anext__()
+        except StopAsyncIteration:
+            self._self_state.record_end()
+            self._self_state.emit_pending()
+            raise
+        except Exception as e:
+            self._self_state.record_error(e)
+            self._self_state.emit_pending()
+            raise
+        self._self_state.record(item)
+        return item
+
+    async def __aiter__(self) -> AsyncIterator[Any]:
+        completed = False
+        wrapped_iter = aiter(self.__wrapped__)
+        try:
+            while True:
+                try:
+                    item = await anext(wrapped_iter)
+                except StopAsyncIteration:
+                    self._self_state.record_end()
+                    completed = True
+                    return
+                except Exception as e:
+                    self._self_state.record_error(e)
+                    completed = True
+                    raise
+                self._self_state.record(item)
+                yield item
+        finally:
+            if completed or self._self_state.context_depth == 0:
+                self._self_state.emit_pending()
 
 
 @runtime_checkable

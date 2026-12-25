@@ -58,7 +58,7 @@ from ...types import (
     TranscriptMessagesAndEvents,
     TranscriptTooLargeError,
 )
-from ..database import TranscriptsDB
+from ..database import TranscriptsDB, _TranscriptRow
 from ..reader import TranscriptsViewReader
 from ..schema import CONTENT_COLUMNS, TRANSCRIPT_SCHEMA_FIELDS, reserved_columns
 from .index import (
@@ -423,6 +423,10 @@ class ParquetTranscriptsDB(TranscriptsDB):
         Yields:
             TranscriptInfo instances (metadata only, no content).
         """
+        async for row in self._select_rows(query):
+            yield row.info
+
+    async def _select_rows(self, query: Query | None) -> AsyncIterator[_TranscriptRow]:
         assert self._conn is not None
         query = query or Query()
 
@@ -535,7 +539,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
                 filename=transcript_filename,
             )
             object.__setattr__(info, "metadata", lazy_metadata)
-            yield info
+            yield _TranscriptRow(info=info, stored_score=row_dict.get("score"))
 
     @override
     async def count(self, query: Query | None = None) -> int:

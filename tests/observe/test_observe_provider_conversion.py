@@ -6,16 +6,22 @@ import json
 import logging
 import subprocess
 import sys
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import Any, NamedTuple
 
+import httpx
 import httpx2
 import openai
 import pytest
 from google import genai
 from google.genai import types as genai_types
 from inspect_ai.event import ModelEvent
-from inspect_ai.model import ChatMessageSystem, StopCategory, StopDetails
+from inspect_ai.model import (
+    ChatMessageAssistant,
+    ChatMessageSystem,
+    StopCategory,
+    StopDetails,
+)
 from inspect_ai.tool import ToolFunction
 from inspect_scout._observe.providers.google import GoogleProvider
 from inspect_scout._observe.providers.openai import (
@@ -64,6 +70,19 @@ async def _build_google_event(request_extra: dict[str, Any]) -> ModelEvent:
     return event
 
 
+def _restore_google_methods(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Undo, after the test, what GoogleProvider.install() wraps."""
+    for attr in (
+        "Models.generate_content",
+        "AsyncModels.generate_content",
+        "Models.generate_content_stream",
+        "AsyncModels.generate_content_stream",
+    ):
+        cls_name, method_name = attr.split(".")
+        cls = getattr(genai.models, cls_name)
+        monkeypatch.setattr(cls, method_name, getattr(cls, method_name))
+
+
 # --------------------------------------------------------------------------- #
 # Google: real SDK capture shape (`config=...`), tools, tool_choice, gen config
 # --------------------------------------------------------------------------- #
@@ -80,17 +99,7 @@ async def test_google_installed_wrapper_extracts_sdk_config(
     def fake_generate_content(self: Any, *args: Any, **kwargs: Any) -> Any:
         return fake_response
 
-    # Restore all four SDK methods that GoogleProvider.install() wraps.
-    for attr in (
-        "Models.generate_content",
-        "AsyncModels.generate_content",
-        "Models.generate_content_stream",
-        "AsyncModels.generate_content_stream",
-    ):
-        cls_name, method_name = attr.split(".")
-        cls = getattr(genai.models, cls_name)
-        monkeypatch.setattr(cls, method_name, getattr(cls, method_name))
-
+    _restore_google_methods(monkeypatch)
     monkeypatch.setattr(
         "google.genai.models.Models.generate_content", fake_generate_content
     )
@@ -147,6 +156,274 @@ async def test_google_installed_wrapper_extracts_sdk_config(
     assert event.config.response_schema is not None
     props = event.config.response_schema.json_schema.properties
     assert props is not None and props["name"].type == "string"
+
+
+# --------------------------------------------------------------------------- #
+# Google: `contents` (keyword-only in the SDK) becomes the event input
+# --------------------------------------------------------------------------- #
+
+
+class _InstalledGoogleProvider(NamedTuple):
+    provider: GoogleProvider
+    captures: list[dict[str, Any]]
+    client: genai.Client
+
+
+def _install_google_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    during_request: Callable[[], None] = lambda: None,
+) -> _InstalledGoogleProvider:
+    """Install the provider over the real SDK methods, with HTTP mocked."""
+    _restore_google_methods(monkeypatch)
+    provider = GoogleProvider()
+    captures: list[dict[str, Any]] = []
+    provider.install(captures.append)
+
+    body = _google_response().model_dump(mode="json", by_alias=True, exclude_none=True)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        during_request()
+        if request.url.path.endswith(":streamGenerateContent"):
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text=f"data: {json.dumps(body)}\r\n\r\n",
+            )
+        return httpx.Response(200, json=body)
+
+    transport = httpx.MockTransport(respond)
+    client = genai.Client(
+        api_key="test",
+        http_options=genai_types.HttpOptions(
+            client_args={"transport": transport},
+            async_client_args={"transport": transport},
+        ),
+    )
+    return _InstalledGoogleProvider(provider, captures, client)
+
+
+async def _google_events(installed: _InstalledGoogleProvider) -> list[ModelEvent]:
+    """Build an event from each captured call."""
+    events: list[ModelEvent] = []
+    for data in installed.captures:
+        event = await installed.provider.build_event(data)
+        assert isinstance(event, ModelEvent)
+        assert event.output.completion == "ok"
+        events.append(event)
+    return events
+
+
+async def _google_inputs(
+    installed: _InstalledGoogleProvider,
+) -> list[list[tuple[str, str]]]:
+    """Return each captured call's input as (role, text) pairs."""
+    events = await _google_events(installed)
+    return [[(m.role, m.text) for m in event.input] for event in events]
+
+
+async def _call_google(client: genai.Client, method: str, contents: Any) -> None:
+    model = "gemini-test"
+    if method == "sync":
+        client.models.generate_content(model=model, contents=contents)
+    elif method == "async":
+        await client.aio.models.generate_content(model=model, contents=contents)
+    elif method == "sync_stream":
+        list(client.models.generate_content_stream(model=model, contents=contents))
+    else:
+        stream = await client.aio.models.generate_content_stream(
+            model=model, contents=contents
+        )
+        async for _ in stream:
+            pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["sync", "async", "sync_stream", "async_stream"])
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "weather in paris",
+        ["weather in paris"],
+        [
+            genai_types.Content(
+                role="user", parts=[genai_types.Part(text="weather in paris")]
+            )
+        ],
+    ],
+    ids=["str", "list", "content"],
+)
+async def test_google_installed_wrapper_captures_contents(
+    monkeypatch: pytest.MonkeyPatch, method: str, contents: Any
+) -> None:
+    sent = list(contents) if isinstance(contents, list) else contents
+
+    def append_to_sent() -> None:
+        # Events are built later, so this must not show up in the recorded input.
+        if isinstance(sent, list):
+            sent.append("added during the call")
+
+    installed = _install_google_provider(monkeypatch, append_to_sent)
+
+    await _call_google(installed.client, method, sent)
+
+    assert await _google_inputs(installed) == [[("user", "weather in paris")]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["first", ["first"]], ids=["str", "list"])
+async def test_google_installed_wrapper_captures_chat_history(
+    monkeypatch: pytest.MonkeyPatch, message: str | list[str]
+) -> None:
+    installed = _install_google_provider(monkeypatch)
+    chat = installed.client.chats.create(model="gemini-test")
+
+    chat.send_message(message)
+    chat.send_message("second")
+
+    assert await _google_inputs(installed) == [
+        [("user", "first")],
+        [("user", "first"), ("assistant", "ok"), ("user", "second")],
+    ]
+
+
+_GOOGLE_CALL_PART = genai_types.Part(
+    function_call=genai_types.FunctionCall(name="get_weather", args={})
+)
+_GOOGLE_RESULT_PART = genai_types.Part(
+    function_response=genai_types.FunctionResponse(
+        name="get_weather", response={"sky": "clear"}
+    )
+)
+_GOOGLE_TOOL_TURNS = [
+    ("user", "weather?"),
+    ("assistant", ""),
+    ("tool", '{"sky": "clear"}'),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("contents", "expected"),
+    [
+        (genai_types.Part(text="hi"), [("user", "hi")]),
+        ({"role": "user", "parts": [{"text": "hi"}]}, [("user", "hi")]),
+        ({"parts": [{"text": "hi"}]}, [("user", "hi")]),
+        (genai_types.Content(parts=[genai_types.Part(text="hi")]), [("user", "hi")]),
+        ({"text": "hi"}, [("user", "hi")]),
+        (["one", "two"], [("user", "one\ntwo")]),
+        ([["one"], "two"], [("user", "one"), ("user", "two")]),
+        (["a", genai_types.UserContent("b")], [("user", "a"), ("user", "b")]),
+        (["a", ["b"]], [("user", "a"), ("user", "b")]),
+        (["weather?", _GOOGLE_CALL_PART, _GOOGLE_RESULT_PART], _GOOGLE_TOOL_TURNS),
+        (
+            [
+                genai_types.UserContent("weather?"),
+                genai_types.Content(parts=[_GOOGLE_CALL_PART]),
+                genai_types.Content(parts=[_GOOGLE_RESULT_PART]),
+            ],
+            _GOOGLE_TOOL_TURNS,
+        ),
+        (
+            [
+                genai_types.UserContent("weather?"),
+                genai_types.ModelContent([_GOOGLE_CALL_PART]),
+                genai_types.Content(role="user", parts=[_GOOGLE_RESULT_PART]),
+            ],
+            _GOOGLE_TOOL_TURNS,
+        ),
+    ],
+    ids=[
+        "part",
+        "dict",
+        "dict_without_role",
+        "content_without_role",
+        "part_dict",
+        "strings",
+        "nested_list",
+        "part_then_content",
+        "part_then_list",
+        "loose_tool_parts",
+        "tool_turns_without_role",
+        "tool_turns",
+    ],
+)
+async def test_google_installed_wrapper_contents_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+    contents: Any,
+    expected: list[tuple[str, str]],
+) -> None:
+    installed = _install_google_provider(monkeypatch)
+
+    await _call_google(installed.client, "sync", contents)
+
+    [event] = await _google_events(installed)
+    assert [(m.role, m.text) for m in event.input] == expected
+    assert [
+        call.function
+        for m in event.input
+        if isinstance(m, ChatMessageAssistant)
+        for call in m.tool_calls or []
+    ] == ["get_weather" for role, _ in expected if role == "assistant"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["user", "tool", "function"])
+async def test_google_installed_wrapper_captures_parallel_tool_results(
+    monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    installed = _install_google_provider(monkeypatch)
+    results = [
+        genai_types.Part(
+            function_response=genai_types.FunctionResponse(
+                name="get_weather", response={"sky": sky}
+            )
+        )
+        for sky in ("sun", "rain")
+    ]
+    contents = [
+        genai_types.UserContent("weather?"),
+        genai_types.ModelContent([_GOOGLE_CALL_PART, _GOOGLE_CALL_PART]),
+        genai_types.Content(role=role, parts=results),
+    ]
+
+    await _call_google(installed.client, "sync", contents)
+
+    [inputs] = await _google_inputs(installed)
+    assert inputs[2:] == [("tool", '{"sky": "sun"}'), ("tool", '{"sky": "rain"}')]
+
+
+@pytest.mark.asyncio
+async def test_google_installed_wrapper_captures_image_contents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    installed = _install_google_provider(monkeypatch)
+    image = genai_types.Part.from_bytes(data=b"x", mime_type="image/png")
+
+    await _call_google(installed.client, "sync", [image, "what is this?"])
+
+    [event] = await _google_events(installed)
+    [message] = event.input
+    assert isinstance(message.content, list)
+    assert [c.type for c in message.content] == ["image", "text"]
+
+
+@pytest.mark.asyncio
+async def test_google_build_event_keeps_event_when_contents_cannot_be_converted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        event = await _build_google_event(
+            {
+                "contents": genai_types.Content(
+                    role="system", parts=[genai_types.Part(text="hi")]
+                ),
+                "config": {"system_instruction": "be terse"},
+            }
+        )
+
+    assert [(m.role, m.text) for m in event.input] == [("system", "be terse")]
+    assert event.output.completion == "ok"
+    assert "Failed to extract Google contents" in caplog.text
 
 
 def test_google_provider_import_does_not_require_google_genai() -> None:

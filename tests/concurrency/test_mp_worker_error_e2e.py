@@ -1,14 +1,18 @@
 """Issue #616: fatal SDK errors must remain useful in the parent display."""
 
+import contextlib
 import json
 import os
 import re
+import selectors
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
+import psutil
 import pytest
 
 pytestmark = pytest.mark.skipif(
@@ -90,6 +94,73 @@ def _check_sync_provider_diagnostic(
     )
 
 
+def _write_stderr(text: str) -> None:
+    """Write to stderr, best effort, so a full capture file can't mask a failure."""
+    with contextlib.suppress(OSError):
+        sys.stderr.write(text)
+        sys.stderr.flush()
+
+
+def _in_process_group(candidate: psutil.Process, pgid: int) -> bool:
+    try:
+        return os.getpgid(candidate.pid) == pgid
+    except OSError:
+        return False
+
+
+class _Output(NamedTuple):
+    stdout: bytearray
+    stderr: bytearray
+
+
+def _drain(
+    process: subprocess.Popen[bytes], output: _Output, timeout: float | None
+) -> None:
+    """Read the child's pipes into ``output`` until EOF or ``timeout``.
+
+    Unlike ``communicate()``, this never reaps the process, so the process
+    group id stays reserved for the ``killpg`` in cleanup.
+    """
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with selectors.DefaultSelector() as selector:
+        for pipe, buffer in zip((process.stdout, process.stderr), output, strict=True):
+            if pipe is not None and not pipe.closed:
+                selector.register(pipe, selectors.EVENT_READ, buffer)
+        while selector.get_map():
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return
+            for key, _ in selector.select(remaining):
+                data = os.read(key.fd, 32768)
+                if data:
+                    key.data.extend(data)
+                else:
+                    selector.unregister(key.fileobj)
+
+
+def _dump_stacks(process: subprocess.Popen[bytes], output: _Output) -> None:
+    """Ask every live process in the scenario's process group to dump stacks.
+
+    Each process registers faulthandler for SIGUSR1; see stack_dump/sitecustomize.
+    Select by process group, not the scenario's process tree, so workers that
+    outlive the scenario (reparented, still holding the pipes) are dumped too.
+    The processes share one stderr pipe, so dump them one at a time. Keep
+    draining the pipes while each dumps, or a full pipe blocks the dump.
+    """
+    processes = [
+        candidate
+        for candidate in psutil.process_iter()
+        if _in_process_group(candidate, process.pid)
+    ]
+    for child in processes:
+        try:
+            _write_stderr(f"process {child.pid}: {child.cmdline()}\n")
+            child.send_signal(signal.SIGUSR1)
+        except psutil.Error:
+            continue
+        _drain(process, output, timeout=0.5)
+
+
 def _run_scan(
     tmp_path: Path,
     *,
@@ -121,7 +192,9 @@ def _run_scan(
         os.environ,
         SCOUT_DIAGNOSTICS="false",
         SCOUT_DISPLAY="plain",
-        PYTHONPATH=str(repository / "src"),
+        PYTHONPATH=os.pathsep.join(
+            [str(repository / "src"), str(Path(__file__).parent / "stack_dump")]
+        ),
     )
     with subprocess.Popen(
         command,
@@ -129,19 +202,33 @@ def _run_scan(
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         start_new_session=True,
     ) as process:
+        drained = _Output(bytearray(), bytearray())
         try:
-            stdout, stderr = process.communicate(timeout=60)
+            try:
+                stdout_bytes, stderr_bytes = process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                try:
+                    _dump_stacks(process, drained)
+                except Exception as ex:
+                    _write_stderr(f"stack dump failed: {ex!r}\n")
+                raise
         except BaseException:
             # Also bound failure cleanup when pytest itself is interrupted.
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            process.communicate()
+            _drain(process, drained, timeout=None)
+            stdout_bytes, stderr_bytes = process.communicate()
+            # A stack dump can land between the bytes of one character.
+            stdout = (stdout_bytes + drained.stdout).decode(errors="backslashreplace")
+            stderr = (stderr_bytes + drained.stderr).decode(errors="backslashreplace")
+            _write_stderr(f"child stdout:\n{stdout}\nchild stderr:\n{stderr}\n")
             raise
+
+    stdout, stderr = stdout_bytes.decode(), stderr_bytes.decode()
 
     (tmp_path / "child-stdout.log").write_text(stdout)
     (tmp_path / "child-stderr.log").write_text(stderr)

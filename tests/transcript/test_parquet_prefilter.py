@@ -4,6 +4,7 @@ Tests the query parameter that enables Parquet filter pushdown by applying
 WHERE/SHUFFLE/LIMIT during table creation rather than at query time.
 """
 
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from inspect_ai.model._chat_message import ChatMessage, ChatMessageUser
 from inspect_scout import columns as c
 from inspect_scout._query import Query
 from inspect_scout._transcript.database.parquet import ParquetTranscriptsDB
+from inspect_scout._transcript.database.parquet.types import INDEX_DIR
 from inspect_scout._transcript.types import Transcript, TranscriptContent
 from pydantic import JsonValue
 
@@ -176,6 +178,42 @@ async def test_prefilter_shuffle_deterministic(
 
     # Different seed should give different order
     assert ids3 != ids1
+
+
+async def _prefiltered_ids(location: Path, query: Query) -> list[str]:
+    db = ParquetTranscriptsDB(str(location), query=query)
+    await db.connect()
+    try:
+        return [info.transcript_id async for info in db.select(Query())]
+    finally:
+        await db.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_prefilter_shuffle_seed_zero(
+    test_location: Path, populated_db: ParquetTranscriptsDB
+) -> None:
+    """Test that a pre-filter with only shuffle seed 0 is applied."""
+    zero = await _prefiltered_ids(test_location, Query(shuffle=0))
+
+    assert zero == await _prefiltered_ids(test_location, Query(shuffle=True))
+    assert zero != await _prefiltered_ids(test_location, Query())
+
+
+@pytest.mark.asyncio
+async def test_prefilter_shuffle_seed_zero_without_index(
+    test_location: Path, populated_db: ParquetTranscriptsDB
+) -> None:
+    """Test that shuffle seed 0 draws a random subset when there is no index."""
+    shutil.rmtree(test_location / INDEX_DIR)
+
+    # the join with the parquet view does not keep order, so compare the subsets
+    zero = set(await _prefiltered_ids(test_location, Query(shuffle=0, limit=20)))
+
+    assert zero == set(
+        await _prefiltered_ids(test_location, Query(shuffle=True, limit=20))
+    )
+    assert zero != set(await _prefiltered_ids(test_location, Query(limit=20)))
 
 
 @pytest.mark.asyncio

@@ -1574,7 +1574,9 @@ class ParquetTranscriptsDB(TranscriptsDB):
 
         # Apply pre-filter query if provided (rare case)
         if self._query and (
-            self._query.where or self._query.shuffle or self._query.limit
+            self._query.where
+            or self._query.shuffle_seed is not None
+            or self._query.limit
         ):
             self._apply_query_filter_to_tables()
 
@@ -1857,7 +1859,11 @@ class ParquetTranscriptsDB(TranscriptsDB):
         def build_view_sql(exclude_clause: str, missing_clause: str) -> str:
             if self._snapshot or (
                 self._query
-                and (self._query.where or self._query.shuffle or self._query.limit)
+                and (
+                    self._query.where
+                    or self._query.shuffle_seed is not None
+                    or self._query.limit
+                )
             ):
                 # VIEW joins with pre-filtered index table
                 return f"""

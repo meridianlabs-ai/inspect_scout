@@ -1,10 +1,13 @@
 """The `shuffle` option of `scan()` treats 0 as a seed and False as off."""
 
 import asyncio
+import hashlib
 import os
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from inspect_scout import (
     Result,
@@ -34,6 +37,7 @@ def _scanned_ids(
     tmp_path: Path,
     transcripts: Transcripts,
     job_shuffle: bool | int | None = None,
+    limit: int | None = LIMIT,
     **options: Any,
 ) -> list[str]:
     seen: list[str] = []
@@ -41,7 +45,7 @@ def _scanned_ids(
         ScanJob(scanners=[order_probe(seen)], shuffle=job_shuffle),
         transcripts=transcripts,
         scans=str(tmp_path / "scans"),
-        limit=LIMIT,
+        limit=limit,
         max_transcripts=1,
         max_processes=1,
         display="none",
@@ -135,3 +139,27 @@ def test_scan_shuffle_false_overrides_shuffled_transcripts(
     ids = _scanned_ids(tmp_path, transcripts.shuffle(42), **options)
 
     assert ids == _selected_ids(transcripts)
+
+
+@pytest.mark.parametrize("limit", [None, LIMIT])
+@pytest.mark.parametrize("shuffle,seed", [(0, 0), (42, 42), (None, 0)])
+def test_scan_shuffle_parquet_without_index(
+    tmp_path: Path, shuffle: int | None, seed: int, limit: int | None
+) -> None:
+    lake = tmp_path / "lake"
+    lake.mkdir()
+    ids = [f"t{i:03d}" for i in range(30)]
+    for i in range(3):
+        part = ids[i::3]
+        messages = ['[{"role": "user", "content": "hi"}]'] * len(part)
+        pq.write_table(
+            pa.table({"transcript_id": part, "messages": messages}),
+            lake / f"part-{i}.parquet",
+        )
+    expected = sorted(
+        ids, key=lambda id: hashlib.sha256(f"{id}:{seed}".encode()).digest()
+    )
+
+    transcripts = transcripts_from(str(lake)).shuffle(shuffle)
+
+    assert _scanned_ids(tmp_path, transcripts, limit=limit) == expected[:limit]

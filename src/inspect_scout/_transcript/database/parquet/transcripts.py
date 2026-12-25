@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from logging import getLogger
 from pathlib import Path
@@ -435,6 +436,15 @@ class ParquetTranscriptsDB(TranscriptsDB):
                 shuffle=query.shuffle,
                 order_by=self._query.order_by,
             )
+        elif (
+            not query.order_by
+            and query.shuffle_seed is None
+            and self._query
+            and self._query.shuffle_seed is not None
+        ):
+            # Without index files, `transcripts` is a view that doesn't keep the
+            # shuffled order of transcript_index
+            effective_query = replace(query, shuffle=self._query.shuffle)
 
         # Build SQL suffix using Query
         suffix, params, register_shuffle = effective_query.to_sql_suffix(

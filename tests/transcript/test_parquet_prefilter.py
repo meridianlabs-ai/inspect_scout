@@ -4,16 +4,21 @@ Tests the query parameter that enables Parquet filter pushdown by applying
 WHERE/SHUFFLE/LIMIT during table creation rather than at query time.
 """
 
+import hashlib
 import shutil
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import pytest_asyncio
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageUser
 from inspect_scout import columns as c
-from inspect_scout._query import Query
+from inspect_scout import transcripts_from
+from inspect_scout._query import OrderBy, Query
 from inspect_scout._transcript.database.parquet import ParquetTranscriptsDB
+from inspect_scout._transcript.database.parquet.index import create_index
 from inspect_scout._transcript.database.parquet.types import INDEX_DIR
 from inspect_scout._transcript.types import Transcript, TranscriptContent
 from pydantic import JsonValue
@@ -214,6 +219,115 @@ async def test_prefilter_shuffle_seed_zero_without_index(
         await _prefiltered_ids(test_location, Query(shuffle=True, limit=20))
     )
     assert zero != set(await _prefiltered_ids(test_location, Query(limit=20)))
+
+
+LAKE_IDS = [f"t{i:03d}" for i in range(60)]
+
+
+@pytest.fixture
+def lake(tmp_path: Path) -> Path:
+    """User-written parquet files with no index, ids spread over the files."""
+    location = tmp_path / "lake"
+    location.mkdir()
+    for i in range(4):
+        ids = LAKE_IDS[i::4]
+        pq.write_table(
+            pa.table(
+                {
+                    "transcript_id": ids,
+                    "task_repeat": [int(id[1:]) for id in ids],
+                    "messages": ["[]"] * len(ids),
+                }
+            ),
+            location / f"part-{i}.parquet",
+        )
+    return location
+
+
+def _seeded_order(ids: list[str], seed: int) -> list[str]:
+    return sorted(ids, key=lambda id: hashlib.sha256(f"{id}:{seed}".encode()).digest())
+
+
+async def _build_index(location: Path) -> None:
+    db = ParquetTranscriptsDB(str(location))
+    await db.connect()
+    try:
+        assert db._conn is not None and db._index_storage is not None
+        assert await create_index(db._conn, db._index_storage) is not None
+    finally:
+        await db.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [None, 10])
+@pytest.mark.parametrize("shuffle,seed", [(0, 0), (42, 42), (True, 0)])
+async def test_prefilter_shuffle_order_without_index(
+    lake: Path, shuffle: bool | int, seed: int, limit: int | None
+) -> None:
+    """Test that a pre-filter shuffle orders select() with and without an index."""
+    query = Query(shuffle=shuffle, limit=limit)
+
+    without_index = await _prefiltered_ids(lake, query)
+    await _build_index(lake)
+    with_index = await _prefiltered_ids(lake, query)
+
+    assert without_index == _seeded_order(LAKE_IDS, seed)[:limit]
+    assert with_index == without_index
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indexed", [False, True])
+async def test_runtime_query_on_shuffled_prefilter(lake: Path, indexed: bool) -> None:
+    """Test runtime where/limit/shuffle/order_by on a shuffled pre-filter."""
+    if indexed:
+        await _build_index(lake)
+    drawn = _seeded_order(LAKE_IDS, 42)[:20]
+    filtered = [id for id in drawn if id < "t030"]
+    where = [c.transcript_id < "t030"]
+    order_by = [OrderBy("task_repeat", "DESC")]
+
+    db = ParquetTranscriptsDB(str(lake), query=Query(shuffle=42, limit=20))
+    await db.connect()
+
+    async def ids(query: Query) -> list[str]:
+        return [info.transcript_id async for info in db.select(query)]
+
+    try:
+        assert await ids(Query(limit=5)) == drawn[:5]
+        assert await ids(Query(where=where)) == filtered
+        assert list(await db.transcript_ids(Query(where=where))) == filtered
+        assert await db.count(Query(where=where)) == len(filtered)
+        assert await ids(Query(shuffle=0)) == _seeded_order(drawn, 0)
+        assert await ids(Query()) == drawn
+        assert await ids(Query(order_by=order_by)) == sorted(drawn, reverse=True)
+        assert (
+            await ids(Query(order_by=order_by, limit=5))
+            == sorted(drawn, reverse=True)[:5]
+        )
+    finally:
+        await db.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_prefilter_order_by_without_index(lake: Path) -> None:
+    """Test that a pre-filter order_by still orders select() without an index."""
+    query = Query(order_by=[OrderBy("task_repeat", "DESC")], limit=10)
+
+    assert await _prefiltered_ids(lake, query) == LAKE_IDS[::-1][:10]
+
+
+@pytest.mark.asyncio
+async def test_prefilter_shuffle_order_with_snapshot(lake: Path) -> None:
+    """Test that a reader opened from a snapshot keeps the shuffled order."""
+    transcripts = transcripts_from(str(lake)).shuffle(42).limit(10)
+    expected = _seeded_order(LAKE_IDS, 42)[:10]
+
+    async with transcripts.reader() as reader:
+        snapshot = await reader.snapshot()
+    assert list(snapshot.transcript_ids) == expected
+
+    async with transcripts.reader(snapshot) as reader:
+        assert [info.transcript_id async for info in reader.index()] == expected
 
 
 @pytest.mark.asyncio

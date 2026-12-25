@@ -1,5 +1,58 @@
 # Changelog
 
+## [0.7.3](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.2...0.7.3) (2026-12-25)
+
+
+### Security
+
+* npm releases publish only the viewer tarball the release checked ([#990](https://github.com/meridianlabs-ai/inspect_scout/issues/990)) ([7c1aa87](https://github.com/meridianlabs-ai/inspect_scout/commit/7c1aa877713b72543490e39c6712b677a6f81d33))
+* publish the viewer npm package only under the name, version and registry the release checked ([#984](https://github.com/meridianlabs-ai/inspect_scout/issues/984)) ([9497fc6](https://github.com/meridianlabs-ai/inspect_scout/commit/9497fc6d350e310410d4e6eb0121f9add44cca96))
+
+
+### Features
+
+* print scan results as text or JSON from the CLI ([#1003](https://github.com/meridianlabs-ai/inspect_scout/issues/1003)) ([97ed359](https://github.com/meridianlabs-ai/inspect_scout/commit/97ed359d8aac6a3382e142bda1fe134627f9be8d))
+* record_input option to store transcript references instead of copies ([65ab39e](https://github.com/meridianlabs-ai/inspect_scout/commit/65ab39ee871976ae5f15be93dac7d57a46df404a))
+* scan viewer shows inputs recorded by reference ([#740](https://github.com/meridianlabs-ai/inspect_scout/issues/740)) ([b93c7f0](https://github.com/meridianlabs-ai/inspect_scout/commit/b93c7f070dc1ca6a8a56cdf4f1f6c7ee66a1a8fd))
+
+
+### Bug Fixes
+
+* a content filter given as a bare string selects the one type it names; a filter such as "score_edit" now matches only that name, where it also matched "score" ([65ab39e](https://github.com/meridianlabs-ai/inspect_scout/commit/65ab39ee871976ae5f15be93dac7d57a46df404a))
+* a resumed scan's summary no longer counts a retried transcript's failed attempt ([#1026](https://github.com/meridianlabs-ai/inspect_scout/issues/1026)) ([c83366c](https://github.com/meridianlabs-ai/inspect_scout/commit/c83366cbe9452a8ba026f338bd2ab20dce21bae9))
+* a scanner listed twice in scout.yaml no longer runs only once ([#999](https://github.com/meridianlabs-ai/inspect_scout/issues/999)) ([7d12cb7](https://github.com/meridianlabs-ai/inspect_scout/commit/7d12cb790f9a7c75f10b827fd459fa9edb02af06))
+* custom log handlers miss records from scan worker processes ([#941](https://github.com/meridianlabs-ai/inspect_scout/issues/941)) ([ed1d2be](https://github.com/meridianlabs-ai/inspect_scout/commit/ed1d2be9442b139b9f7799d381bfffb09cfe1eb4))
+* fail instead of silently ignoring filter without transcripts in scan job config ([#1014](https://github.com/meridianlabs-ai/inspect_scout/issues/1014)) ([f688f04](https://github.com/meridianlabs-ai/inspect_scout/commit/f688f04d2f73eff76c9d3f8fde340bac62732797))
+* failed compactions no longer drop or split a transcript's messages ([#922](https://github.com/meridianlabs-ai/inspect_scout/issues/922)) ([6600dde](https://github.com/meridianlabs-ai/inspect_scout/commit/6600dded962e60f12fbfe51e98e2e6f81b0fa6f5))
+* keep project scanners from running twice on replay ([#1019](https://github.com/meridianlabs-ai/inspect_scout/issues/1019)) ([b40b48f](https://github.com/meridianlabs-ai/inspect_scout/commit/b40b48fd65d4e9a39650866629f039b0963387aa))
+* Logfire import keeps the text and images of Anthropic tool results sent as content blocks ([#1025](https://github.com/meridianlabs-ai/inspect_scout/issues/1025)) ([bed1297](https://github.com/meridianlabs-ai/inspect_scout/commit/bed1297eef3acc6b93f0ffa8eeb770f87b2f3211))
+* model roles keep api_key and aws_* args in multi-process scans ([#1041](https://github.com/meridianlabs-ai/inspect_scout/issues/1041)) ([fe20a5f](https://github.com/meridianlabs-ai/inspect_scout/commit/fe20a5fbef4062339a35d011dca441bdada2d717))
+* model_roles in scout.yaml have no effect on a scan ([#961](https://github.com/meridianlabs-ai/inspect_scout/issues/961)) ([2a24b01](https://github.com/meridianlabs-ai/inspect_scout/commit/2a24b01600af938e34800f3111e5f1a15bdf354b))
+* observe() loses the user's message on Google Gemini calls ([#1047](https://github.com/meridianlabs-ai/inspect_scout/issues/1047)) ([f6f1796](https://github.com/meridianlabs-ai/inspect_scout/commit/f6f1796aa46fcb4e990ca2faa42f7664efd4cc37))
+* record oversized transcript inputs as references instead of failing the scan ([#575](https://github.com/meridianlabs-ai/inspect_scout/issues/575)) ([d5dcc93](https://github.com/meridianlabs-ai/inspect_scout/commit/d5dcc93d04d0822b818a7761d2d1845bd9f92bd7))
+* reference-mode scans still copy full sample metadata into every row ([#739](https://github.com/meridianlabs-ai/inspect_scout/issues/739)) ([b23643b](https://github.com/meridianlabs-ai/inspect_scout/commit/b23643ba20e3802d4a9536964daf81c1bb82ac2a))
+* report relative event times in Claude Code transcripts ([#996](https://github.com/meridianlabs-ai/inspect_scout/issues/996)) ([42098fb](https://github.com/meridianlabs-ai/inspect_scout/commit/42098fbb79bbc8676cc307705a6edf743f382865))
+* SampleMetadata(transcript).target works when the sample's target is a list ([#983](https://github.com/meridianlabs-ai/inspect_scout/issues/983)) ([84f3d40](https://github.com/meridianlabs-ai/inspect_scout/commit/84f3d40deea4acf12e0426a16e3b53de85522471))
+* scanners whose names differ only in characters like "/" no longer overwrite each other's results ([#1024](https://github.com/meridianlabs-ai/inspect_scout/issues/1024)) ([c9e0f18](https://github.com/meridianlabs-ai/inspect_scout/commit/c9e0f187d9203e7028215e238aa49a9a0d02361e))
+* scanners with renamed or colliding names no longer lose results ([#998](https://github.com/meridianlabs-ai/inspect_scout/issues/998)) ([df872d6](https://github.com/meridianlabs-ai/inspect_scout/commit/df872d6005052275d650041c509344ee23503e06))
+* **scan:** scan resume no longer crashes when restoring from eval logs ([#979](https://github.com/meridianlabs-ai/inspect_scout/issues/979)) ([39015bd](https://github.com/meridianlabs-ai/inspect_scout/commit/39015bd8d35365f5bdaec8cb0af149826ff8e946))
+* scout installs on Python 3.15 and works with DuckDB 2 ([#951](https://github.com/meridianlabs-ai/inspect_scout/issues/951)) ([e409ecf](https://github.com/meridianlabs-ai/inspect_scout/commit/e409ecf22a6900b20a8a3b2c4161c5775b76b876))
+* scout scan --cache takes a duration such as 1h as its value ([#1040](https://github.com/meridianlabs-ai/inspect_scout/issues/1040)) ([6f2a06c](https://github.com/meridianlabs-ai/inspect_scout/commit/6f2a06c07670afabfae668cffd61d0ea060037cd))
+* scout scan --reasoning-summary accepts none ([#972](https://github.com/meridianlabs-ai/inspect_scout/issues/972)) ([bfb102f](https://github.com/meridianlabs-ai/inspect_scout/commit/bfb102f2b2db39a14a35c9472b408a2b4b786f87))
+* scout scan duplicates scout.yaml worklist entries and loads project scanners twice ([#1015](https://github.com/meridianlabs-ai/inspect_scout/issues/1015)) ([8012ebc](https://github.com/meridianlabs-ai/inspect_scout/commit/8012ebc4a4e92f52709b5592be5f1cc5d8b4e38a))
+* scout scan no longer ignores options after FILE when a short option has its value attached ([#1032](https://github.com/meridianlabs-ai/inspect_scout/issues/1032)) ([e1ed3d9](https://github.com/meridianlabs-ai/inspect_scout/commit/e1ed3d9ef118f7fd64cf47ba5c5999db0c3160ef))
+* scout scan no longer ignores options after FILE when an option before it has a negative value ([#1038](https://github.com/meridianlabs-ai/inspect_scout/issues/1038)) ([1caf879](https://github.com/meridianlabs-ai/inspect_scout/commit/1caf879abb677596b6e02cb44c00254a6ff139c6))
+* split structured-list scans hide findings and invert label validation ([#992](https://github.com/meridianlabs-ai/inspect_scout/issues/992)) ([dfe3f27](https://github.com/meridianlabs-ai/inspect_scout/commit/dfe3f274049ec8e6bcb4b007d44ce4deb226b06b))
+* **transcript:** opening an eval-log reader no longer kills the event loop ([#997](https://github.com/meridianlabs-ai/inspect_scout/issues/997)) ([b751736](https://github.com/meridianlabs-ai/inspect_scout/commit/b7517365c5ec09e116befa23b86e0d44b371a046))
+* transcripts_from reads a single JSON-format eval log ([65ab39e](https://github.com/meridianlabs-ai/inspect_scout/commit/65ab39ee871976ae5f15be93dac7d57a46df404a))
+* validation metrics count cases whose scan errored instead of dropping them ([#867](https://github.com/meridianlabs-ai/inspect_scout/issues/867)) ([43b73a5](https://github.com/meridianlabs-ai/inspect_scout/commit/43b73a52ab9ca672d70a74e1340f66e6224611b5))
+
+
+### Performance Improvements
+
+* a worker sends the parent a transcript's info without its content ([65ab39e](https://github.com/meridianlabs-ai/inspect_scout/commit/65ab39ee871976ae5f15be93dac7d57a46df404a))
+* recording a large transcript no longer needs several times its size in memory ([#1043](https://github.com/meridianlabs-ai/inspect_scout/issues/1043)) ([6822905](https://github.com/meridianlabs-ai/inspect_scout/commit/6822905dac69d5ee982093550aaba9237ac033be))
+
 ## [0.7.2](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.1...0.7.2) (2026-12-16)
 
 

@@ -100,6 +100,34 @@ def as_messages_preprocessor(value: object) -> MessagesPreprocessor[Any] | None:
     return MessagesPreprocessor(**value)
 
 
+def _transcript_content_from_dict(value: dict[str, Any]) -> Any:
+    """Convert a dict (as passed from scan job YAML/JSON) to a `TranscriptContent`.
+
+    Scan jobs (YAML/JSON) and programmatic callers may pass content options as a
+    dict (e.g. ``{"messages": "all"}``), which ``TranscriptContent`` does not
+    convert automatically.
+
+    Raises:
+        TypeError: If `value` is not a dict, or if unknown keys are present.
+    """
+    from inspect_scout._transcript.types import TranscriptContent
+
+    if not isinstance(value, Mapping):
+        raise TypeError(
+            f"content must be a TranscriptContent or a dict of its options "
+            f"(got {type(value).__name__})."
+        )
+    # Collect valid field names from TranscriptContent dataclass fields
+    from dataclasses import fields as dc_fields
+    valid_fields = {f.name for f in dc_fields(TranscriptContent)}
+    if unknown := set(value) - valid_fields:
+        raise TypeError(
+            f"Unknown content options {sorted(unknown)} (expected {sorted(valid_fields)})."
+        )
+    # Build TranscriptContent with provided values; unset fields use defaults
+    return TranscriptContent(**value)
+
+
 class DeprecatedArgs(TypedDict, total=False):
     as_json: bool
 

@@ -19,6 +19,7 @@ from inspect_scout._util.jinja import StrictOnUseUndefined
 
 from .._scanner.extract import (
     MessagesPreprocessor,
+    _transcript_content_from_dict,
     as_messages_preprocessor,
     check_nonce,
     message_numbering,
@@ -347,6 +348,7 @@ def llm_scanner(
 
     check_nonce(nonce)
     preprocessor = as_messages_preprocessor(preprocessor)
+    content = _transcript_content_from_dict(content) if isinstance(content, dict) else content
 
     # Resolve template form once at factory time.
     # - None or tuple: structured 2-block render with cache_prompt=True.

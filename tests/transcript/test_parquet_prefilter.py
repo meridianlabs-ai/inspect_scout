@@ -212,13 +212,10 @@ async def test_prefilter_shuffle_seed_zero_without_index(
     """Test that shuffle seed 0 draws a random subset when there is no index."""
     shutil.rmtree(test_location / INDEX_DIR)
 
-    # the join with the parquet view does not keep order, so compare the subsets
-    zero = set(await _prefiltered_ids(test_location, Query(shuffle=0, limit=20)))
+    zero = await _prefiltered_ids(test_location, Query(shuffle=0, limit=20))
 
-    assert zero == set(
-        await _prefiltered_ids(test_location, Query(shuffle=True, limit=20))
-    )
-    assert zero != set(await _prefiltered_ids(test_location, Query(limit=20)))
+    assert zero == await _prefiltered_ids(test_location, Query(shuffle=True, limit=20))
+    assert set(zero) != set(await _prefiltered_ids(test_location, Query(limit=20)))
 
 
 LAKE_IDS = [f"t{i:03d}" for i in range(60)]
@@ -314,6 +311,32 @@ async def test_prefilter_order_by_without_index(lake: Path) -> None:
     query = Query(order_by=[OrderBy("task_repeat", "DESC")], limit=10)
 
     assert await _prefiltered_ids(lake, query) == LAKE_IDS[::-1][:10]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indexed", [False, True])
+async def test_runtime_query_on_ordered_prefilter(lake: Path, indexed: bool) -> None:
+    """Test runtime shuffle/order_by on a pre-filter that has an order_by."""
+    if indexed:
+        await _build_index(lake)
+    query = Query(order_by=[OrderBy("task_repeat", "DESC")], limit=20)
+    drawn = LAKE_IDS[::-1][:20]
+
+    db = ParquetTranscriptsDB(str(lake), query=query)
+    await db.connect()
+
+    async def ids(query: Query) -> list[str]:
+        return [info.transcript_id async for info in db.select(query)]
+
+    try:
+        assert await ids(Query()) == drawn
+        assert await ids(Query(shuffle=0)) == _seeded_order(drawn, 0)
+        assert await ids(Query(shuffle=42, limit=5)) == _seeded_order(drawn, 42)[:5]
+        assert await ids(Query(order_by=[OrderBy("task_repeat", "ASC")])) == sorted(
+            drawn
+        )
+    finally:
+        await db.disconnect()
 
 
 @pytest.mark.asyncio

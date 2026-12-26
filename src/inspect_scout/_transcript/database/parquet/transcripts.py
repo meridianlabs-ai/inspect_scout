@@ -427,24 +427,13 @@ class ParquetTranscriptsDB(TranscriptsDB):
         assert self._conn is not None
         query = query or Query()
 
-        # Merge order_by from init query if not in runtime query
+        # Without a runtime order, keep the order of the init query. The un-indexed
+        # `transcripts` view does not preserve the row order of transcript_index.
         effective_query = query
-        if not query.order_by and self._query and self._query.order_by:
-            effective_query = Query(
-                where=query.where,
-                limit=query.limit,
-                shuffle=query.shuffle,
-                order_by=self._query.order_by,
+        if self._query and not query.order_by and query.shuffle_seed is None:
+            effective_query = replace(
+                query, shuffle=self._query.shuffle, order_by=self._query.order_by
             )
-        elif (
-            not query.order_by
-            and query.shuffle_seed is None
-            and self._query
-            and self._query.shuffle_seed is not None
-        ):
-            # Without index files, `transcripts` is a view that doesn't keep the
-            # shuffled order of transcript_index
-            effective_query = replace(query, shuffle=self._query.shuffle)
 
         # Build SQL suffix using Query
         suffix, params, register_shuffle = effective_query.to_sql_suffix(

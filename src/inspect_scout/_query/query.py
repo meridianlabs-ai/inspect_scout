@@ -27,7 +27,7 @@ class Query:
 
     Shuffle is implemented as ORDER BY shuffle_hash(col), ensuring it happens
     before limit—critical for random sampling (otherwise limit would select
-    the same N rows, then shuffle them). Cannot be combined with order_by.
+    the same N rows, then shuffle them). Takes precedence over order_by.
     """
 
     order_by: list[OrderBy] = field(default_factory=list)
@@ -82,9 +82,6 @@ class Query:
         if seed is not None:
             assert shuffle_column is not None, (
                 "shuffle_column required when shuffle is set"
-            )
-            assert not self.order_by, (
-                "order_by is not meaningful when shuffle is enabled"
             )
             order_by_clauses.append(f"shuffle_hash({quote_identifier(shuffle_column)})")
             register_shuffle = _make_shuffle_registrar(dialect, seed)

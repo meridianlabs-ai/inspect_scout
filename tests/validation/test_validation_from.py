@@ -6,7 +6,11 @@ from typing import Any
 
 import pandas as pd
 import pytest
-from inspect_scout._validation import ValidationCase, ValidationSet
+from inspect_scout._validation import (
+    ValidationCase,
+    ValidationFileWriter,
+    ValidationSet,
+)
 from inspect_scout._validation import validation_set as validation_from
 
 # CSV Tests
@@ -1144,3 +1148,64 @@ test2,200,eq"""
 
     with pytest.raises(ValueError, match="Unknown predicate 'foo' for case id 'test1'"):
         validation_from(csv_file)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "content"),
+    [
+        ("yaml", "- id: t1\n  labels: {a: true}\n- id: t2\n  labels: {b: false}\n"),
+        (
+            "json",
+            '[{"id":"t1","labels":{"a":true,"b":null}},{"id":"t2","labels":{"b":false}}]',
+        ),
+        ("jsonl", '{"id":"t1","labels":{"a":true}}\n{"id":"t2","labels":{"b":false}}'),
+        ("csv", 'id,label_a,label_b\nt1,true,\nt2,,"false"\n'),
+    ],
+)
+def test_sparse_labels(tmp_path: Path, suffix: str, content: str) -> None:
+    path = tmp_path / f"labels.{suffix}"
+    path.write_text(content)
+    assert [case.labels for case in validation_from(path).cases] == [
+        {"a": True},
+        {"b": False},
+    ]
+
+
+def test_sparse_dataframe_labels() -> None:
+    frame = pd.DataFrame({"id": ["t1"], "label_a": [pd.NA], "label_b": [""]})
+    assert validation_from(frame).cases[0].labels == {"b": False}
+
+
+def test_blank_labels_in_other_split(tmp_path: Path) -> None:
+    path = tmp_path / "split.csv"
+    path.write_text('id,label_a,split\nx,true,dev\ny,"",test\n')
+    expected = [ValidationCase(id="x", labels={"a": True}, split="dev")]
+    assert validation_from(path).cases == expected
+    assert validation_from(path, split="dev").cases == expected
+
+
+def test_all_blank_labels(tmp_path: Path) -> None:
+    path = tmp_path / "blank.csv"
+    path.write_text("id,label_a,target\nx,, \ny,,\n")
+    assert validation_from(path).cases == []
+
+
+def test_mixed_target_and_labels(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.json"
+    path.write_text(
+        '[{"id":"x","target":false},{"id":"y","target":true,"labels":{"a":false}}]'
+    )
+    assert validation_from(path).cases == [
+        ValidationCase(id="x", target=False),
+        ValidationCase(id="y", labels={"a": False}),
+    ]
+
+
+def test_partial_labels_round_trip(tmp_path: Path) -> None:
+    path = tmp_path / "partial.yaml"
+    writer = ValidationFileWriter.create_new(
+        path, [ValidationCase(id="x", labels={"a": True, "b": True})]
+    )
+    partial = ValidationCase(id="y", labels={"b": False})
+    writer.upsert_case(partial)
+    assert validation_from(path).cases[1] == partial

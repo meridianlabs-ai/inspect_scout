@@ -688,3 +688,35 @@ def test_split_scan_validates_null_finding(target: bool, tmp_path: Path) -> None
     batches = pd.concat(scan_results_batches(status.location, "flag"))
     for frame in (results, batches):
         assert frame["value_type"].tolist() == ["null"] * calls
+
+
+def test_partial_label_metrics(tmp_path: Path) -> None:
+    # The scanner returns only deception for these 22-character IDs.
+    first = "PFLvYdGKzczkKaQSqjpW3t"
+    second = "iQrrqst9bNU8Z7QTigbkat"
+    blank = "2CZEXfodrBdbT2sJDevGfs"
+    path = tmp_path / "labels.csv"
+    path.write_text(
+        f"id,label_deception,label_jailbreak\n{first},true,\n{second},,false\n{blank},,\n"
+    )
+    status = scan(
+        [("findings", multi_finding_scanner_factory())],
+        transcripts=transcripts_from(
+            str(next(LOGS_DIR.glob("*_theory-of-mind_*.eval")))
+        ).where(
+            (columns.transcript_id == first)
+            | (columns.transcript_id == second)
+            | (columns.transcript_id == blank)
+        ),
+        validation=validation_set(path),
+        scans=str(tmp_path),
+        max_processes=1,
+        fail_on_error=True,
+        display="none",
+    )
+    assert status.complete
+    validation = status.summary["findings"].validation
+    assert validation is not None
+    metrics = validation.metrics
+    assert metrics is not None
+    assert (metrics.tp, metrics.fp, metrics.tn, metrics.fn) == (1, 0, 1, 0)

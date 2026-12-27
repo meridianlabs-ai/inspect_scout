@@ -68,6 +68,9 @@ from .types import (
 
 logger = getLogger(__name__)
 
+# Unlike "./lake/", this prefix cannot come from a normalized folder name.
+RELATIVE_PATH_PREFIX = ".//"
+
 # Parquet key-value metadata of a manifest: JSON list of the index file names
 # it replaces (the files its writer listed before writing it).
 _REPLACES_KEY = "inspect_scout.replaces"
@@ -616,9 +619,15 @@ def _make_filenames_relative(table: pa.Table, storage: IndexStorage) -> pa.Table
     location_prefix = location.rstrip("/") + "/"
 
     filenames = table.column("filename")
+    relative = pc.utf8_slice_codeunits(filenames, start=len(location_prefix))
+    if not storage.is_remote():
+        # Any subdirectory could match the location after moving the database.
+        relative = pc.replace_substring_regex(
+            relative, pattern=r"^([^/]+/)", replacement=RELATIVE_PATH_PREFIX + r"\1"
+        )
     relative_filenames = pc.if_else(
         pc.starts_with(filenames, pattern=location_prefix),
-        pc.utf8_slice_codeunits(filenames, start=len(location_prefix)),
+        relative,
         filenames,
     )
 

@@ -1,5 +1,6 @@
 """Tests for parquet_index module."""
 
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -65,14 +66,17 @@ def create_sample_index_table(
     return pa.table(data)
 
 
-def create_sample_data_file(path: Path, transcript_ids: list[str]) -> None:
+def create_sample_data_file(
+    path: Path, transcript_ids: list[str], message: str = "test"
+) -> None:
     """Create a sample parquet data file with messages/events."""
     table = pa.table(
         {
             "transcript_id": transcript_ids,
             "task": ["test_task"] * len(transcript_ids),
             "model": ["test_model"] * len(transcript_ids),
-            "messages": ['[{"role": "user", "content": "test"}]'] * len(transcript_ids),
+            "messages": [json.dumps([{"role": "user", "content": message}])]
+            * len(transcript_ids),
             "events": ["[]"] * len(transcript_ids),
         }
     )
@@ -526,7 +530,7 @@ class TestCreateIndex:
             )
 
         # Verify expected relative paths
-        assert "task_set=test/agent=foo/data1.parquet" in filenames
+        assert ".//task_set=test/agent=foo/data1.parquet" in filenames
         assert "data2.parquet" in filenames
 
     @pytest.mark.asyncio
@@ -623,7 +627,7 @@ class TestCreateIndex:
 
         await create_index(conn, IndexStorage(location=location))
 
-        assert indexed_filenames(lake) == ["a.parquet", "sub/b.parquet"]
+        assert indexed_filenames(lake) == [".//sub/b.parquet", "a.parquet"]
         assert await read_message_text(location) == {"t1": "test", "t2": "test"}
         assert "Index is stale" not in caplog.text
 
@@ -644,7 +648,7 @@ class TestCreateIndex:
 
         await create_index(conn, IndexStorage(location="lake"))
 
-        assert indexed_filenames(lake) == ["a.parquet", "y/lake/b.parquet"]
+        assert indexed_filenames(lake) == [".//y/lake/b.parquet", "a.parquet"]
         assert await read_message_text("lake") == {"t1": "test", "t2": "test"}
 
     def test_make_filenames_relative_ignores_later_match(self, tmp_path: Path) -> None:
@@ -663,7 +667,7 @@ class TestCreateIndex:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("read_only", [True, False])
-    @pytest.mark.parametrize("opened_as", ["./lake", "{tmp_path}/lake"])
+    @pytest.mark.parametrize("opened_as", ["lake", "./lake", "{tmp_path}/lake"])
     @pytest.mark.parametrize("indexed_as", ["lake", "./lake"])
     async def test_subfolder_named_like_location_is_readable(
         self,
@@ -677,17 +681,19 @@ class TestCreateIndex:
         """A relative filename that starts with the location is still relative."""
         inner = tmp_path / "lake" / "lake"
         inner.mkdir(parents=True)
-        create_sample_data_file(inner / "a.parquet", ["t1"])
-        create_sample_data_file(inner.parent / "a.parquet", ["t2"])
+        create_sample_data_file(inner / "a.parquet", ["inner", "shared"], "inside")
+        create_sample_data_file(
+            inner.parent / "a.parquet", ["outer", "shared"], "outside"
+        )
         monkeypatch.chdir(tmp_path)
         location = opened_as.format(tmp_path=tmp_path)
 
         await create_index(conn, IndexStorage(location=indexed_as))
 
-        assert indexed_filenames(inner.parent) == ["a.parquet", "lake/a.parquet"]
         assert await read_message_text(location, read_only) == {
-            "t1": "test",
-            "t2": "test",
+            "inner": "inside",
+            "shared": "inside",
+            "outer": "outside",
         }
 
     @pytest.mark.asyncio
@@ -707,6 +713,30 @@ class TestCreateIndex:
         )
 
         assert await read_message_text("lake", read_only) == {"t1": "test"}
+
+    @pytest.mark.asyncio
+    async def test_rebuild_index_with_location_prefix(
+        self,
+        tmp_path: Path,
+        conn: duckdb.DuckDBPyConnection,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The old index selects the outer file and a rebuild selects the inner one."""
+        lake = tmp_path / "lake"
+        (lake / "lake").mkdir(parents=True)
+        create_sample_data_file(lake / "a.parquet", ["shared"], "outside")
+        create_sample_data_file(lake / "lake" / "a.parquet", ["shared"], "inside")
+        monkeypatch.chdir(tmp_path)
+        storage = IndexStorage(location="lake")
+        await append_index(
+            create_sample_index_table(["shared"], ["lake/a.parquet"]),
+            storage,
+            "_manifest_20250101T100000_abc12345.idx",
+        )
+
+        assert await read_message_text("lake") == {"shared": "outside"}
+        await create_index(conn, storage)
+        assert await read_message_text("lake") == {"shared": "inside"}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("stored", ["a.parquet", "lake/a.parquet"])

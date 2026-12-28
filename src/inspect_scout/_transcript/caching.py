@@ -11,9 +11,10 @@ from pathlib import Path
 import pandas as pd
 from inspect_ai._util._async import run_coroutine, tg_collect
 from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.constants import ALL_LOG_FORMATS
 from inspect_ai._util.file import FileInfo, filesystem
 from inspect_ai._util.kvstore import KVStore, inspect_kvstore
-from inspect_ai.log._file import EvalLogInfo, log_files_from_ls
+from inspect_ai.log._file import EvalLogInfo, is_log_file
 
 from .types import LogPaths
 
@@ -249,9 +250,14 @@ def _log_paths(logs: LogPaths) -> list[str]:
 
 def _resolved_logs(file_infos: list[FileInfo]) -> list[tuple[str, str]]:
     """Expanded logs as (path, etag) pairs, etag falling back to mtime:size."""
-    etag_map = {fi.name: fi.etag or f"{fi.mtime}:{fi.size}" for fi in file_infos}
-    eval_log_infos = log_files_from_ls(file_infos, sort=False)
-    return [(log_file.name, etag_map[log_file.name]) for log_file in eval_log_infos]
+    # Parsing a renamed log's filename can trigger a synchronous header read.
+    # Only the path and version are needed for the cache.
+    extensions = [f".{fmt}" for fmt in ALL_LOG_FORMATS]
+    return [
+        (fi.name, fi.etag or f"{fi.mtime}:{fi.size}")
+        for fi in file_infos
+        if fi.type == "file" and is_log_file(fi.name, extensions)
+    ]
 
 
 async def _expand_logs(paths: list[str]) -> list[FileInfo]:

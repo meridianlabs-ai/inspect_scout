@@ -548,10 +548,6 @@
     }
   },
   "tests/test_scan_results_batches.py": {
-    "type: ignore[abstract]": {
-      "count": 1,
-      "undescribed": 1
-    },
     "type: ignore[import-untyped]": {
       "count": 1,
       "undescribed": 1

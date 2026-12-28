@@ -16,69 +16,20 @@ jobs:
     permissions:
       contents: write # requested by the reusable workflow
       pull-requests: write # requested by the reusable workflow
-    # A commit on main rather than v1: v1's reusables call their own actions by
-    # tag. The release_created and tag_name outputs are set only for a release
-    # that passed the workflow's release checks, and every publish job below
-    # is gated on them.
-    uses: meridianlabs-ai/actions/.github/workflows/release-please-python.yml@e7aaa5e159df5bc5a4841c9bbe976e448068d8d1 # main
+    # The release_created and tag_name outputs are set only for a release that
+    # passed the workflow's release checks, and every job below is gated on
+    # them. Keep the three shared release workflows on one commit. To recover
+    # a failed release, see "Publishing in the release run" in the README of
+    # meridianlabs-ai/actions.
+    uses: meridianlabs-ai/actions/.github/workflows/release-please-python.yml@888b8de00efe3afd755b66d88f6933635ce56e64 # main
     with:
-      # The PyPI and npm publishes each post their own approval ping, below,
-      # after their own checks.
-      approval-ping: false
+      approvers: "jjallaire dragonstyle epatey"
     # Only the secrets the reusable workflow uses, not `secrets: inherit`: the
-    # rest of this repo's secrets stay out of an external workflow. Its
-    # optional SLACK_APPROVALS_WEBHOOK_URL is used only when approval-ping is
-    # true, so it is not passed.
+    # rest of this repo's secrets stay out of an external workflow.
     secrets:
       RELEASE_PLEASE_APP_ID: ${{ secrets.RELEASE_PLEASE_APP_ID }}
       RELEASE_PLEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
-
-  # Both builds check out this run's commit, so the release tag must point at
-  # it. It does when this run was started by the merge of the release PR. A
-  # release created by another run fails here, and a maintainer publishes it
-  # by hand. The PyPI jobs and the docs run only for a tag on main; a release
-  # from a maintenance branch goes to PyPI by hand.
-  check-tag:
-    name: Check release tag
-    needs: release-please
-    if: ${{ needs.release-please.outputs.release_created }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    outputs:
-      on-main: ${{ steps.tag.outputs.on-main }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # all tags, including the one Release Please just created
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Check release tag
-        id: tag
-        env:
-          TAG: ${{ needs.release-please.outputs.tag_name }}
-        run: |
-          fail() { echo "::error::$1"; exit 1; }
-          [[ "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-            fail "Tag '$TAG' is not a release version (X.Y.Z)"
-          TAGGED=$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}") ||
-            fail "Tag $TAG is not in the checkout"
-          [ "$TAGGED" = "$GITHUB_SHA" ] ||
-            fail "Tag $TAG points at $TAGGED, not this run's commit $GITHUB_SHA; publish it by hand"
-          # Exit 1 means not an ancestor; anything else is a git error.
-          ANCESTOR=0
-          git merge-base --is-ancestor HEAD origin/main || ANCESTOR=$?
-          case "$ANCESTOR" in
-            0) echo "on-main=true" >> "$GITHUB_OUTPUT" ;;
-            1)
-              echo "::warning::Tag $TAG is not on main; not publishing it to PyPI. Publish it by hand."
-              # The run can still finish green after the npm publish.
-              echo "Publish the verified PyPI distributions for $TAG by hand. This run skips the docs." >> "$GITHUB_STEP_SUMMARY"
-              ;;
-            *) fail "Could not check whether tag $TAG is on main (git exit $ANCESTOR)" ;;
-          esac
+      SLACK_APPROVALS_WEBHOOK_URL: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
 
   # The build runs in the shared workflow, in a job with no publishing
   # credential. It uses the hashed scripts/build-dist/requirements.txt, which
@@ -87,12 +38,13 @@ jobs:
   #     --python-platform x86_64-unknown-linux-gnu --exclude-newer "7 days" \
   #     --only-binary :all: --upgrade requirements.in -o requirements.txt
   build:
-    needs: [release-please, check-tag]
-    if: ${{ needs.release-please.outputs.release_created && needs.check-tag.outputs.on-main == 'true' }}
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}
     permissions:
       contents: read
-    uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
+    uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@888b8de00efe3afd755b66d88f6933635ce56e64 # main
     with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
       python-version: "3.11"
       # the built viewer (src/inspect_scout/_view/dist) is in Git LFS
       lfs: true
@@ -102,7 +54,7 @@ jobs:
   verify:
     name: Verify distributions
     needs: [release-please, build]
-    if: ${{ needs.release-please.outputs.release_created }}
+    if: ${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -124,28 +76,11 @@ jobs:
           TAG: ${{ needs.release-please.outputs.tag_name }}
         run: python3 -I scripts/verify_dist.py "$TAG"
 
-  # Post the "awaiting approval" Slack ping, un-gated, in this run, so it
-  # deep-links to the run whose publish job is paused on the pypi environment.
-  # After the verify job, so it is sent only for a checked dist that the
-  # publish job will wait to upload.
-  pypi-approval-ping:
-    needs: [release-please, verify]
-    if: ${{ needs.release-please.outputs.release_created }}
-    runs-on: ubuntu-latest
-    permissions: {}
-    steps:
-      - uses: meridianlabs-ai/actions/slack-approval-ping@91fe6b994ae387f2d1002c8aee193e198bda33a7 # v1
-        with:
-          webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
-          approvers: "jjallaire dragonstyle epatey"
-          message: ":rocket: *${{ github.repository }}* ${{ needs.release-please.outputs.tag_name }} — PyPI publish is *awaiting approval*."
-          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-
   # PyPI's trusted publisher names this workflow file and the pypi environment.
   publish:
     name: Publish to PyPI
     needs: [release-please, build, verify]
-    if: ${{ needs.release-please.outputs.release_created }}
+    if: ${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -184,24 +119,23 @@ jobs:
   # run's ref is main, so the shared workflow renders the tag passed here.
   docs:
     needs: [release-please, publish]
-    if: ${{ needs.release-please.outputs.release_created }}
+    if: ${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}
     permissions:
       contents: read
       pages: write
       id-token: write
-    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@5cfe113c2d58ced653e4e56d36dc054c4ec7e17b # main
+    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@888b8de00efe3afd755b66d88f6933635ce56e64 # main
     with:
       tag: ${{ needs.release-please.outputs.tag_name }}
       python-version: "3.11"
       extras: doc
 
-  # Post the "awaiting approval" Slack ping, un-gated, in this run, so it
-  # deep-links to the run whose npm-publish job is paused on the npm
-  # environment. After the npm-build job, so it is sent only for a package
-  # that the npm-publish job will wait to upload.
+  # The release-please job's approval ping names only the PyPI publish, so
+  # this one asks for the npm approval. After the npm-build job, so it is sent
+  # only for a package that the npm-publish job will wait to upload.
   npm-approval-ping:
     needs: [release-please, npm-build]
-    if: ${{ needs.release-please.outputs.release_created }}
+    if: ${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -217,8 +151,8 @@ jobs:
   # uploads the packed tarball.
   npm-build:
     name: Build npm package
-    needs: [release-please, check-tag]
-    if: ${{ needs.release-please.outputs.release_created }}
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -229,6 +163,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The release's commit, which need not be this run's. The release is
+          # immutable, so its tag cannot move.
+          ref: refs/tags/${{ needs.release-please.outputs.tag_name }}
           submodules: true
           persist-credentials: false
 
@@ -291,7 +228,7 @@ jobs:
   npm-publish:
     name: Publish to NPM
     needs: [release-please, npm-build]
-    if: ${{ needs.release-please.outputs.release_created }}
+    if: ${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}
     runs-on: ubuntu-latest
     environment: npm
     permissions:

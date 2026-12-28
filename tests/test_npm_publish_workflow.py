@@ -85,7 +85,7 @@ def test_only_the_publish_job_holds_the_id_token() -> None:
 
     build = job("npm-build")
     assert build["permissions"] == {"contents": "read"}
-    assert build["needs"] == ["release-please", "check-tag"]
+    assert build["needs"] == "release-please"
     assert "environment" not in build
 
     publish = job("npm-publish")
@@ -95,13 +95,15 @@ def test_only_the_publish_job_holds_the_id_token() -> None:
     assert publish["environment"] == "npm"
 
 
-def test_build_checkout_does_not_persist_credentials() -> None:
+def test_build_checks_out_the_release_tag_without_credentials() -> None:
     checkout = next(
         s
         for s in job_steps("npm-build")
         if s.get("uses", "").startswith("actions/checkout@")
     )
     assert checkout["with"]["persist-credentials"] is False
+    # The run's commit need not be the release's.
+    assert checkout["with"]["ref"] == f"refs/tags/{TAG}"
 
 
 def test_no_dependency_cache() -> None:

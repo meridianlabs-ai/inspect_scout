@@ -14,7 +14,6 @@ import yaml
 WORKFLOWS = Path(__file__).parents[1] / ".github" / "workflows"
 CREDENTIAL_JOBS = [
     ("release.yaml", "publish"),
-    ("release.yaml", "pypi-approval-ping"),
     ("release.yaml", "npm-approval-ping"),
 ]
 

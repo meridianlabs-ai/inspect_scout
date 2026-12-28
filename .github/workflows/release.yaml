@@ -10,8 +10,9 @@ permissions: {}
 jobs:
   release-please:
     # Forks with Actions enabled would otherwise run Release Please on every
-    # push to their main.
-    if: github.repository == 'meridianlabs-ai/inspect_scout'
+    # push to their main. Releases run only from main, so a run dispatched on
+    # another branch or a tag skips every job.
+    if: github.repository == 'meridianlabs-ai/inspect_scout' && github.ref == 'refs/heads/main'
     # Release Please itself runs with the App token.
     permissions:
       contents: write # requested by the reusable workflow
@@ -62,6 +63,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ needs.release-please.outputs.tag_name }}
           sparse-checkout: scripts/verify_dist.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
@@ -94,6 +96,7 @@ jobs:
       # the job that holds the publish token.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ needs.release-please.outputs.tag_name }}
           sparse-checkout: scripts/verify_dist.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
@@ -139,7 +142,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - uses: meridianlabs-ai/actions/slack-approval-ping@91fe6b994ae387f2d1002c8aee193e198bda33a7 # v1
+      # A Slack error must not fail a run whose uploads succeed.
+      - continue-on-error: true
+        timeout-minutes: 2
+        uses: meridianlabs-ai/actions/slack-approval-ping@91fe6b994ae387f2d1002c8aee193e198bda33a7 # v1
         with:
           webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
           approvers: "jjallaire dragonstyle epatey"
@@ -159,6 +165,8 @@ jobs:
         working-directory: src/inspect_scout/_view/ts-mono/apps/scout
     permissions:
       contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -216,7 +224,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/npm-package"
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/npm-package"
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-package
           path: ${{ runner.temp }}/npm-package/
@@ -253,9 +262,17 @@ jobs:
           echo "$RUNNER_TEMP/npm-upgrade/node_modules/.bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/npm-upgrade/node_modules/.bin/npm" --version
 
+      # Download by ID, so a same-named artifact from another job is never
+      # used. With an empty ID the download step would fetch every artifact.
+      - name: Require the artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.npm-build.outputs.artifact-id }}
+        run: |
+          [ -n "$ARTIFACT_ID" ] || { echo "::error::The npm-build job reported no artifact ID"; exit 1; }
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: npm-package
+          artifact-ids: ${{ needs.npm-build.outputs.artifact-id }}
           path: npm-package/
 
       # The npm-build job chose the name and version; publish only the

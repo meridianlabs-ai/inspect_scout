@@ -95,6 +95,58 @@ def test_only_the_publish_job_holds_the_id_token() -> None:
     assert publish["environment"] == "npm"
 
 
+def test_npm_approval_ping_cannot_fail_the_release() -> None:
+    (step,) = job_steps("npm-approval-ping")
+    assert step["continue-on-error"] is True
+    assert step["timeout-minutes"] == 2
+    inputs = step["with"]
+    assert inputs["webhook"] == "${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}"
+    assert TAG in inputs["message"]
+    assert inputs["run-url"] == (
+        "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+    )
+
+
+def test_publish_job_downloads_the_artifact_that_npm_build_uploaded() -> None:
+    # A re-run of npm-build uploads under a new ID and hands on that one.
+    upload = job_steps("npm-build")[-1]
+    assert upload["uses"].startswith("actions/upload-artifact@")
+    assert job("npm-build")["outputs"] == {
+        "artifact-id": f"${{{{ steps.{upload['id']}.outputs.artifact-id }}}}"
+    }
+    artifact_id = "${{ needs.npm-build.outputs.artifact-id }}"
+    steps = job_steps("npm-publish")
+    i = next(
+        i
+        for i, s in enumerate(steps)
+        if s.get("uses", "").startswith("actions/download-artifact@")
+    )
+    assert steps[i]["with"] == {"artifact-ids": artifact_id, "path": "npm-package/"}
+    assert steps[i - 1]["name"] == "Require the artifact ID"
+    assert steps[i - 1]["env"] == {"ARTIFACT_ID": artifact_id}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell")
+@pytest.mark.parametrize("artifact_id,ok", [("123", True), ("", False)])
+def test_publish_job_refuses_an_empty_artifact_id(artifact_id: str, ok: bool) -> None:
+    script = next(
+        s
+        for s in job_steps("npm-publish")
+        if s.get("name") == "Require the artifact ID"
+    )["run"]
+    result = subprocess.run(
+        ["bash", "-e", "-c", script],
+        env={**os.environ, "ARTIFACT_ID": artifact_id},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (result.returncode == 0) is ok, result.stdout
+    assert ("::error::The npm-build job reported no artifact ID" in result.stdout) is (
+        not ok
+    )
+
+
 def test_build_checks_out_the_release_tag_without_credentials() -> None:
     checkout = next(
         s

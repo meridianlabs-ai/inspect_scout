@@ -116,6 +116,14 @@ def test_every_publish_job_needs_a_checked_release() -> None:
         assert job["if"] == RELEASE_CREATED, name
 
 
+def test_releases_run_only_from_main() -> None:
+    # Every other job needs release-please's outputs, so this skips them all.
+    assert _jobs()["release-please"]["if"] == (
+        "github.repository == 'meridianlabs-ai/inspect_scout'"
+        " && github.ref == 'refs/heads/main'"
+    )
+
+
 def test_shared_release_workflows_are_pinned_to_one_commit() -> None:
     # The release check behind the outputs, the build's tag input and the docs'
     # branch rule work together.
@@ -179,7 +187,9 @@ def test_dist_jobs_verify_the_build_artifact_and_build_nothing(
     ]
     assert steps[2]["env"] == {"TAG": TAG}
     checkout, download = steps[0]["with"], steps[1]["with"]
+    # the release's own check script, not that of the run's commit
     assert checkout == {
+        "ref": f"refs/tags/{TAG}",
         "sparse-checkout": VERIFY_DIST,
         "sparse-checkout-cone-mode": False,
         "persist-credentials": False,

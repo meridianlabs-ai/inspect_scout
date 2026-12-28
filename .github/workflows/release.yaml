@@ -10,8 +10,9 @@ permissions: {}
 jobs:
   release-please:
     # Forks with Actions enabled would otherwise run Release Please on every
-    # push to their main. Releases run only from main, so a run dispatched on
-    # another branch or a tag skips every job.
+    # push to their main. Run releases only from main. Manual dispatch uses the
+    # workflow at the selected ref, so older revisions can still start Release
+    # Please.
     if: github.repository == 'meridianlabs-ai/inspect_scout' && github.ref == 'refs/heads/main'
     # Release Please itself runs with the App token.
     permissions:
@@ -19,9 +20,9 @@ jobs:
       pull-requests: write # requested by the reusable workflow
     # The release_created and tag_name outputs are set only for a release that
     # passed the workflow's release checks, and every job below is gated on
-    # them. Keep the three shared release workflows on one commit. To recover
-    # a failed release, see "Publishing in the release run" in the README of
-    # meridianlabs-ai/actions.
+    # them. Keep the three shared release workflows on one commit. If a build,
+    # publish or docs job fails, see "Publishing in the release run" in the
+    # README of meridianlabs-ai/actions.
     uses: meridianlabs-ai/actions/.github/workflows/release-please-python.yml@888b8de00efe3afd755b66d88f6933635ce56e64 # main
     with:
       approvers: "jjallaire dragonstyle epatey"
@@ -68,6 +69,13 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
+      # With an empty ID the download step would fetch every artifact.
+      - name: Require the artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+        run: |
+          [ -n "$ARTIFACT_ID" ] || { echo "::error::The build job reported no artifact ID"; exit 1; }
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.build.outputs.artifact-id }}
@@ -100,6 +108,13 @@ jobs:
           sparse-checkout: scripts/verify_dist.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
+
+      # With an empty ID the download step would fetch every artifact.
+      - name: Require the artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+        run: |
+          [ -n "$ARTIFACT_ID" ] || { echo "::error::The build job reported no artifact ID"; exit 1; }
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

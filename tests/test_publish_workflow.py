@@ -6,6 +6,7 @@ run on fabricated distributions).
 """
 
 import io
+import os
 import re
 import subprocess
 import sys
@@ -179,14 +180,16 @@ def test_dist_jobs_verify_the_build_artifact_and_build_nothing(
     job: str, last: list[str]
 ) -> None:
     steps = _jobs()[job]["steps"]
-    assert [s.get("uses", "").split("@")[0] or s["run"] for s in steps] == [
+    assert [s.get("uses", "").split("@")[0] or s["name"] for s in steps] == [
         "actions/checkout",
+        "Require the artifact ID",
         "actions/download-artifact",
-        f'python3 -I {VERIFY_DIST} "$TAG"',
+        "Verify distributions",
         *last,
     ]
-    assert steps[2]["env"] == {"TAG": TAG}
-    checkout, download = steps[0]["with"], steps[1]["with"]
+    assert steps[3]["run"] == f'python3 -I {VERIFY_DIST} "$TAG"'
+    assert steps[3]["env"] == {"TAG": TAG}
+    checkout, download = steps[0]["with"], steps[2]["with"]
     # the release's own check script, not that of the run's commit
     assert checkout == {
         "ref": f"refs/tags/{TAG}",
@@ -199,6 +202,29 @@ def test_dist_jobs_verify_the_build_artifact_and_build_nothing(
         "artifact-ids": "${{ needs.build.outputs.artifact-id }}",
         "path": "dist/",
     }
+    assert steps[1]["env"] == {"ARTIFACT_ID": download["artifact-ids"]}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell")
+@pytest.mark.parametrize("job", ["verify", "publish"])
+@pytest.mark.parametrize("artifact_id,ok", [("123", True), ("", False)])
+def test_dist_jobs_refuse_an_empty_artifact_id(
+    job: str, artifact_id: str, ok: bool
+) -> None:
+    script = next(
+        s for s in _jobs()[job]["steps"] if s.get("name") == "Require the artifact ID"
+    )["run"]
+    result = subprocess.run(
+        ["bash", "-e", "-c", script],
+        env={**os.environ, "ARTIFACT_ID": artifact_id},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (result.returncode == 0) is ok, result.stdout
+    assert ("::error::The build job reported no artifact ID" in result.stdout) is (
+        not ok
+    )
 
 
 def test_build_job_builds_the_release_tag_with_lfs() -> None:

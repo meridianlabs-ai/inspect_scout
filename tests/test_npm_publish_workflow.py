@@ -96,8 +96,9 @@ def test_only_the_publish_job_holds_the_id_token() -> None:
 
 
 def test_npm_approval_ping_cannot_fail_the_release() -> None:
+    # On the job: a step's setting does not cover a failed action download.
+    assert job("npm-approval-ping")["continue-on-error"] is True
     (step,) = job_steps("npm-approval-ping")
-    assert step["continue-on-error"] is True
     assert step["timeout-minutes"] == 2
     inputs = step["with"]
     assert inputs["webhook"] == "${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}"
@@ -169,6 +170,15 @@ def test_no_dependency_cache() -> None:
             assert "cache" not in inputs, (name, uses)
             if uses.startswith("actions/setup-node@"):
                 assert inputs["package-manager-cache"] is False, name
+
+
+def test_release_jobs_cannot_write_the_cache_that_ci_restores() -> None:
+    # The run's ref is main, so its caches would be in main's scope.
+    config = workflow()
+    assert config["cache-mode"] == "none"
+    # A job's own setting would override the workflow's.
+    for name, release_job in config["jobs"].items():
+        assert "cache-mode" not in release_job, name
 
 
 def test_publish_job_runs_nothing_from_the_repository() -> None:

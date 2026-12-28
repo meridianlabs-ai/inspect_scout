@@ -7,6 +7,10 @@ on:
 
 permissions: {}
 
+# The npm build runs third-party code on main, so without this it could save
+# cache entries that CI restores. No job here needs a cache.
+cache-mode: none
+
 jobs:
   release-please:
     # Forks with Actions enabled would otherwise run Release Please on every
@@ -155,11 +159,12 @@ jobs:
     needs: [release-please, npm-build]
     if: ${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}
     runs-on: ubuntu-latest
+    # A failed ping must not fail a run whose uploads succeed. On the job, so
+    # it also covers a failure to download the action.
+    continue-on-error: true
     permissions: {}
     steps:
-      # A Slack error must not fail a run whose uploads succeed.
-      - continue-on-error: true
-        timeout-minutes: 2
+      - timeout-minutes: 2
         uses: meridianlabs-ai/actions/slack-approval-ping@91fe6b994ae387f2d1002c8aee193e198bda33a7 # v1
         with:
           webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}

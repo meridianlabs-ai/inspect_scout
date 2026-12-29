@@ -19,6 +19,7 @@ from inspect_scout._scanner.scanner import SCANNER_METRICS
 from inspect_scout._transcript.factory import transcripts_from
 from inspect_scout._transcript.types import Transcript
 from inspect_scout._util.throttle import throttle
+from pydantic import JsonValue
 
 # Test data location
 LOGS_DIR = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
@@ -209,6 +210,56 @@ def test_metrics_accumulator_dict_with_non_numeric_values() -> None:
     assert "dim2" in metrics
     assert metrics["dim1"]["mean"] == 6.0  # (5+7)/2
     assert metrics["dim2"]["mean"] == 6.0  # (3+9)/2
+
+
+@pytest.mark.parametrize("missing_first", [True, False])
+def test_dict_metrics_preserve_unscored_keys(missing_first: bool) -> None:
+    accumulator = MetricsAccumulator(
+        scanner="test", metrics={"a": [mean()], "b": [mean()]}
+    )
+    values: list[JsonValue] = [{"a": 1, "b": None}, {"a": 1, "b": 0}]
+    if not missing_first:
+        values.reverse()
+    for value in values:
+        accumulator.add_result(value)
+
+    assert accumulator.compute_metrics() == {"a": {"mean": 1.0}, "b": {"mean": 0.0}}
+
+
+@pytest.mark.parametrize("missing_first", [True, False])
+def test_wildcard_metrics_ignore_optional_text(missing_first: bool) -> None:
+    accumulator = MetricsAccumulator(scanner="test", metrics=[{"*": [mean()]}])
+    values: list[JsonValue] = [
+        {"score": 1, "count": None, "summary": None},
+        {"score": 0, "count": 2, "summary": "text"},
+    ]
+    if not missing_first:
+        values.reverse()
+    accumulator.add_result(values[0])
+    partial = accumulator.compute_metrics()
+    accumulator.add_result(values[1])
+    metrics = accumulator.compute_metrics()
+
+    assert metrics["score"] == {"mean": 0.5}
+    assert metrics["count"] == {"mean": 2.0}
+    assert "summary" not in metrics
+    assert "summary" not in partial
+
+
+def test_whole_score_and_per_key_metrics_handle_nulls_independently() -> None:
+    field_count = mean(
+        to_float=lambda value: float(len(value)) if isinstance(value, dict) else 0.0
+    )
+    accumulator = MetricsAccumulator(
+        scanner="test", metrics=[field_count, {"b": [mean()]}]
+    )
+    accumulator.add_result({"a": 1, "b": None})
+    accumulator.add_result({"a": 1, "b": 2})
+
+    metrics = accumulator.compute_metrics()
+
+    assert metrics["test"] == {"mean": 1.5}
+    assert metrics["b"] == {"mean": 2.0}
 
 
 def test_metrics_accumulator_add_result_numeric() -> None:
@@ -505,6 +556,40 @@ def test_scan_metrics_values_are_correct() -> None:
         metrics = status.summary.scanners["predictable_scanner"].metrics
         assert metrics is not None
         assert metrics["predictable_scanner"]["mean"] == 5.0
+
+
+@pytest.mark.parametrize("wildcard", [True, False])
+def test_scan_resultset_metrics(tmp_path: Path, wildcard: bool) -> None:
+    metrics = (
+        {"*": [mean()]}
+        if wildcard
+        else {"deception": [mean()], "misconfiguration": [mean()]}
+    )
+
+    @scanner(name="resultset_metrics", messages="all", metrics=[metrics])
+    def resultset_scanner() -> Scanner[Transcript]:
+        async def scan_transcript(transcript: Transcript) -> list[Result]:
+            return [
+                Result(label="deception", value=1),
+                Result(label="misconfiguration", value=0),
+                Result(label="deception", value=9),
+            ]
+
+        return scan_transcript
+
+    status = scan(
+        scanners=[resultset_scanner()],
+        transcripts=transcripts_from(LOGS_DIR),
+        scans=str(tmp_path),
+        limit=2,
+        display="none",
+    )
+
+    assert status.complete
+    computed = status.summary.scanners["resultset_metrics"].metrics
+    assert computed is not None
+    assert computed["deception"] == {"mean": 1.0}
+    assert computed["misconfiguration"] == {"mean": 0.0}
 
 
 def test_scan_metrics_with_multiple_metrics() -> None:

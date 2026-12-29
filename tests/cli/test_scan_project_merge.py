@@ -488,3 +488,19 @@ def test_api_scan_accepts_model_args_file_path(
     assert status.complete
     assert status.spec.model is not None
     assert status.spec.model.args == {"custom_arg": "value"}
+
+
+@pytest.mark.parametrize("source", ["flag", "env"])
+def test_cli_shuffle_zero_means_no_shuffle(
+    source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On the command line 0 is the same as `false`, not a seed."""
+    _setup_project_dir(tmp_path, monkeypatch, f"transcripts: {LOGS_DIR}\n")
+    args = [str(BROKEN_SCANNER)]
+    if source == "flag":
+        args.extend(["--shuffle", "0"])
+    else:
+        monkeypatch.setenv("SCOUT_SCAN_SHUFFLE", "0")
+
+    status = _run_cli_dry_run(args, tmp_path, monkeypatch)
+    assert status.spec.options.shuffle is None

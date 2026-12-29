@@ -1142,8 +1142,8 @@ TranscriptColumns: list[Column] = (
         SampleColumn("message_count", path="message_count", default=None),
         SampleColumn("total_time", path="total_time"),
         SampleColumn("working_time", path="working_time"),
-        SampleColumn("error", path="error", default=""),
-        SampleColumn("limit", path="limit", default=""),
+        SampleColumn("error", path="error"),
+        SampleColumn("limit", path="limit"),
         EvalColumn("trust_content", path="eval.viewer.trust_content"),
     ]
 )

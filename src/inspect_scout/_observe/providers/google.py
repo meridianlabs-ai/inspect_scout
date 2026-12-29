@@ -1,6 +1,7 @@
 """Google GenAI SDK provider for capturing LLM calls."""
 
 import logging
+from functools import cache
 from typing import Any, AsyncIterator, Iterator
 
 from inspect_ai.event import Event, ModelEvent
@@ -8,7 +9,7 @@ from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_util import tool_to_tool_info
-from pydantic import PydanticUserError, TypeAdapter
+from pydantic import ConfigDict, PydanticUserError, TypeAdapter
 
 from .provider import ObserveEmit
 
@@ -101,6 +102,66 @@ def _normalize_google_tool_dict(tool: dict[str, Any]) -> dict[str, Any]:
                 normalized_decls.append(_normalize_google_func_decl(dumped))
             normalized[decl_key] = normalized_decls
     return normalized
+
+
+def _snapshot_google_contents(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Copy the caller's `contents` list, as events are built when observe() exits."""
+    contents = kwargs.get("contents")
+    if isinstance(contents, list):
+        return {**kwargs, "contents": list(contents)}
+    return kwargs
+
+
+@cache
+def _google_contents_adapter() -> TypeAdapter[Any]:
+    """Validator for every form that `contents` may take."""
+    from google.genai.types import ContentListUnion
+
+    # With Pillow installed, the type includes `PIL.Image.Image`.
+    return TypeAdapter(
+        ContentListUnion, config=ConfigDict(arbitrary_types_allowed=True)
+    )
+
+
+def _normalize_google_contents(contents: Any) -> list[Any]:
+    """Turn `contents`, in any form its type allows, into a list of `Content`.
+
+    Groups loose strings and parts into turns as google-genai does before sending.
+    """
+    from google.genai.types import Content, ModelContent, Part, UserContent
+
+    if contents is None:
+        return []
+    # Turns dicts into `Content`, `Part` or `File`, as the SDK does.
+    contents = _google_contents_adapter().validate_python(contents)
+    turns: list[Content] = []
+    loose: list[Part] = []
+
+    def flush() -> None:
+        if loose:
+            turn = ModelContent if loose[0].function_call else UserContent
+            turns.append(turn(parts=list(loose)))
+            loose.clear()
+
+    for item in contents if isinstance(contents, list) else [contents]:
+        if isinstance(item, Content):
+            flush()
+            # inspect_ai reads only the first result of a `tool` turn, but every
+            # result of a `user` turn.
+            if item.role in (None, "", "tool", "function"):
+                has_call = any(part.function_call for part in item.parts or [])
+                item = item.model_copy(update={"role": "model" if has_call else "user"})
+            turns.append(item)
+        elif isinstance(item, list):
+            flush()
+            turns.append(UserContent(parts=item))
+        else:
+            part = UserContent(parts=item).parts[0]
+            if loose and bool(loose[0].function_call) != bool(part.function_call):
+                flush()
+            loose.append(part)
+    flush()
+    return turns
 
 
 def _extract_google_system_instruction(value: Any) -> str | None:
@@ -242,31 +303,15 @@ class GoogleProvider:
         def sync_generate_wrapper(
             wrapped: Any, instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
         ) -> Any:
-            response = wrapped(*args, **kwargs)
             model = _extract_model(instance, kwargs)
+            request = {"model": model, **_snapshot_google_contents(kwargs)}
+            response = wrapped(*args, **kwargs)
 
             # Check if streaming
             if is_sync_stream(response):
-                return GoogleStreamCapture(
-                    response,
-                    {
-                        "model": model,
-                        **kwargs,
-                        "contents": args[0] if args else [],
-                    },
-                    emit,
-                )
+                return GoogleStreamCapture(response, request, emit)
 
-            emit(
-                {
-                    "request": {
-                        "model": model,
-                        **kwargs,
-                        "contents": args[0] if args else [],
-                    },
-                    "response": response,
-                }
-            )
+            emit({"request": request, "response": response})
             return response
 
         # Async wrapper for AsyncModels.generate_content
@@ -276,30 +321,14 @@ class GoogleProvider:
             model = _extract_model(instance, kwargs)
 
             async def _async_wrapper() -> Any:
+                request = {"model": model, **_snapshot_google_contents(kwargs)}
                 response = await wrapped(*args, **kwargs)
 
                 # Check if streaming
                 if is_async_stream(response):
-                    return GoogleAsyncStreamCapture(
-                        response,
-                        {
-                            "model": model,
-                            **kwargs,
-                            "contents": args[0] if args else [],
-                        },
-                        emit,
-                    )
+                    return GoogleAsyncStreamCapture(response, request, emit)
 
-                emit(
-                    {
-                        "request": {
-                            "model": model,
-                            **kwargs,
-                            "contents": args[0] if args else [],
-                        },
-                        "response": response,
-                    }
-                )
+                emit({"request": request, "response": response})
                 return response
 
             return _async_wrapper()
@@ -308,14 +337,11 @@ class GoogleProvider:
         def sync_stream_wrapper(
             wrapped: Any, instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
         ) -> Any:
-            response = wrapped(*args, **kwargs)
             model = _extract_model(instance, kwargs)
+            request = {"model": model, **_snapshot_google_contents(kwargs)}
+            response = wrapped(*args, **kwargs)
 
-            return GoogleStreamCapture(
-                response,
-                {"model": model, **kwargs, "contents": args[0] if args else []},
-                emit,
-            )
+            return GoogleStreamCapture(response, request, emit)
 
         # Async wrapper for streaming
         def async_stream_wrapper(
@@ -324,16 +350,9 @@ class GoogleProvider:
             model = _extract_model(instance, kwargs)
 
             async def _async_wrapper() -> Any:
+                request = {"model": model, **_snapshot_google_contents(kwargs)}
                 response = await wrapped(*args, **kwargs)
-                return GoogleAsyncStreamCapture(
-                    response,
-                    {
-                        "model": model,
-                        **kwargs,
-                        "contents": args[0] if args else [],
-                    },
-                    emit,
-                )
+                return GoogleAsyncStreamCapture(response, request, emit)
 
             return _async_wrapper()
 
@@ -546,14 +565,19 @@ class GoogleProvider:
             raw_system_instruction = config_dict.get("system_instruction")
         system_instruction = _extract_google_system_instruction(raw_system_instruction)
 
-        contents = request.get("contents", [])
         model_name = request.get("model", "unknown")
 
-        input_messages = await messages_from_google(
-            contents,
-            system_instruction=system_instruction,
-            model=model_name,
-        )
+        try:
+            input_messages = await messages_from_google(
+                _normalize_google_contents(request.get("contents")),
+                system_instruction=system_instruction,
+                model=model_name,
+            )
+        except (ValueError, TypeError, KeyError) as e:
+            logger.warning(f"Failed to extract Google contents from request: {e}")
+            input_messages = await messages_from_google(
+                [], system_instruction=system_instruction, model=model_name
+            )
 
         # For streaming, we need to construct a response with merged parts
         # following the pattern from inspect_ai's _stream_generate_content

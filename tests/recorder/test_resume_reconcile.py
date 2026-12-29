@@ -377,7 +377,7 @@ async def test_resume_reads_only_needed_columns_through_fsspec(
         assert await resumed.is_recorded("t1", SCANNER)
         values = [
             v
-            async for v in resumed.recorded_values(
+            async for v, _ in resumed.recorded_values(
                 SCANNER, [f"t{i}" for i in range(rows)]
             )
         ]

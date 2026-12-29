@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from logging import getLogger
 from pathlib import Path
@@ -426,14 +427,12 @@ class ParquetTranscriptsDB(TranscriptsDB):
         assert self._conn is not None
         query = query or Query()
 
-        # Merge order_by from init query if not in runtime query
+        # Without a runtime order, keep the order of the init query. The un-indexed
+        # `transcripts` view does not preserve the row order of transcript_index.
         effective_query = query
-        if not query.order_by and self._query and self._query.order_by:
-            effective_query = Query(
-                where=query.where,
-                limit=query.limit,
-                shuffle=query.shuffle,
-                order_by=self._query.order_by,
+        if self._query and not query.order_by and query.shuffle_seed is None:
+            effective_query = replace(
+                query, shuffle=self._query.shuffle, order_by=self._query.order_by
             )
 
         # Build SQL suffix using Query
@@ -1574,7 +1573,9 @@ class ParquetTranscriptsDB(TranscriptsDB):
 
         # Apply pre-filter query if provided (rare case)
         if self._query and (
-            self._query.where or self._query.shuffle or self._query.limit
+            self._query.where
+            or self._query.shuffle_seed is not None
+            or self._query.limit
         ):
             self._apply_query_filter_to_tables()
 
@@ -1857,7 +1858,11 @@ class ParquetTranscriptsDB(TranscriptsDB):
         def build_view_sql(exclude_clause: str, missing_clause: str) -> str:
             if self._snapshot or (
                 self._query
-                and (self._query.where or self._query.shuffle or self._query.limit)
+                and (
+                    self._query.where
+                    or self._query.shuffle_seed is not None
+                    or self._query.limit
+                )
             ):
                 # VIEW joins with pre-filtered index table
                 return f"""

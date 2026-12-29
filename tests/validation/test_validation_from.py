@@ -1186,19 +1186,8 @@ def test_blank_labels_in_other_split(tmp_path: Path) -> None:
 
 def test_all_blank_labels(tmp_path: Path) -> None:
     path = tmp_path / "blank.csv"
-    path.write_text("id,label_a,target\nx,, \ny,,\n")
+    path.write_text("id,label_a,target\nx,,true\ny,,\n")
     assert validation_from(path).cases == []
-
-
-def test_mixed_target_and_labels(tmp_path: Path) -> None:
-    path = tmp_path / "mixed.json"
-    path.write_text(
-        '[{"id":"x","target":false},{"id":"y","target":true,"labels":{"a":false}}]'
-    )
-    assert validation_from(path).cases == [
-        ValidationCase(id="x", target=False),
-        ValidationCase(id="y", labels={"a": False}),
-    ]
 
 
 def test_partial_labels_round_trip(tmp_path: Path) -> None:

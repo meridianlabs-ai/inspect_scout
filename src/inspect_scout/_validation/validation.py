@@ -426,17 +426,12 @@ def _create_cases_with_labels(
                 continue
             labels[col[6:]] = value
 
-        target = None if labels else row.get("target")
-        if not labels and (
-            (pd.api.types.is_scalar(target) and pd.isna(target))
-            or (isinstance(target, str) and not target.strip())
-        ):
+        if not labels:
             continue
 
         case = ValidationCase(
             id=row["id"],
-            target=target,
-            labels=labels or None,
+            labels=labels,
             predicate=_get_predicate_value(row, df),
             split=_get_split_value(row, df),
         )
@@ -444,5 +439,5 @@ def _create_cases_with_labels(
 
     skipped = len(df) - len(cases)
     if skipped:
-        logger.debug(f"Skipped {skipped} validation rows without labels or a target.")
+        logger.debug(f"Skipped {skipped} validation rows without labels.")
     return cases

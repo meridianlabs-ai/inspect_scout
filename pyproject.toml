@@ -121,6 +121,11 @@ exclude-newer = "7 days"
 # orjson has unpatched CVEs; only langsmith (dev extra) pulls it in, and
 # langsmith falls back to the stdlib json without it.
 exclude-dependencies = ["orjson"]
+# Lock-only. Newer litellm (dev extra, via harbor) caps importlib-metadata<9,
+# tokenizers<1 and cachetools<8, so without this each Dependabot run flips
+# the lock between new litellm and new versions of those three. Inert once
+# litellm lifts the cap.
+constraint-dependencies = ["importlib-metadata>=9"]
 
 # 6 hours only for direct dependencies that are a model provider SDK. Inspect
 # packages are ours, so they have no cooldown (false); see CONTRIBUTING.md.

@@ -37,6 +37,7 @@ inspect-swe = false
 openai = { timestamp = "0001-01-01T00:00:00Z", span = "PT6H" }
 
 [manifest]
+constraints = [{ name = "importlib-metadata", specifier = ">=9" }]
 excludes = ["orjson"]
 
 [[package]]

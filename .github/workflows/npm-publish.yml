@@ -33,7 +33,7 @@ jobs:
       - uses: meridianlabs-ai/actions/slack-approval-ping@91fe6b994ae387f2d1002c8aee193e198bda33a7 # v1
         with:
           webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
-          approvers: "jjallaire dragonstyle epatey"
+          approvers: "dragonstyle epatey"
           message: ":package: *${{ github.repository }}* ${{ github.event.release.tag_name }} — npm viewer-lib publish is *awaiting approval*."
           run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 

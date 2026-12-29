@@ -121,11 +121,12 @@ exclude-newer = "7 days"
 # orjson has unpatched CVEs; only langsmith (dev extra) pulls it in, and
 # langsmith falls back to the stdlib json without it.
 exclude-dependencies = ["orjson"]
-# Lock-only. Holds harbor (dev extra, for the atif source) at the release users
-# install. Every litellm since 1.83.9 caps importlib-metadata<9, and harbor
-# 0.30 and later need litellm>=1.92, so without a floor Dependabot flips the
-# lock between new harbor and new importlib-metadata.
-constraint-dependencies = ["harbor>=0.31"]
+# Lock-only. Every litellm since 1.83.1 caps importlib-metadata, 1.114 also
+# caps tokenizers<1 and cachetools<8, and harbor 0.21 and later (dev extra, for
+# the atif source) need litellm>=1.92. Without this floor Dependabot flips the
+# lock between new harbor and litellm and new versions of those three. It keeps
+# the atif source tested against the harbor users install.
+constraint-dependencies = ["litellm>=1.114"]
 
 # 6 hours only for direct dependencies that are a model provider SDK. Inspect
 # packages are ours, so they have no cooldown (false); see CONTRIBUTING.md.

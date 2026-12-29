@@ -37,7 +37,7 @@ inspect-swe = false
 openai = { timestamp = "0001-01-01T00:00:00Z", span = "PT6H" }
 
 [manifest]
-constraints = [{ name = "harbor", specifier = ">=0.31" }]
+constraints = [{ name = "litellm", specifier = ">=1.114" }]
 excludes = ["orjson"]
 
 [[package]]

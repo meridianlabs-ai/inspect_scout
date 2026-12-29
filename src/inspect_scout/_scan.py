@@ -1178,7 +1178,8 @@ def _transcripts_for_scan_options(scan: ScanContext) -> Transcripts:
         transcripts = transcripts.limit(scan.spec.options.limit)
     shuffle = scan.spec.options.shuffle
     if shuffle is not None:
-        transcripts = transcripts.shuffle(int(shuffle))
+        # keep False as is: int(False) would shuffle with seed 0
+        transcripts = transcripts.shuffle(shuffle if shuffle is False else int(shuffle))
     return transcripts
 
 

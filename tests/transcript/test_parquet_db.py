@@ -9,8 +9,8 @@ import pytest
 import pytest_asyncio
 from inspect_ai.event._event import Event
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageUser
+from inspect_scout import Transcripts, transcripts_db, transcripts_from
 from inspect_scout import columns as c
-from inspect_scout import transcripts_db, transcripts_from
 from inspect_scout._query import Query
 from inspect_scout._query.order_by import OrderBy
 from inspect_scout._transcript.database.parquet import (
@@ -770,6 +770,23 @@ async def test_shuffle_method(test_location: Path) -> None:
 
     # Should be same order
     assert results1 == results2
+
+
+@pytest.mark.asyncio
+async def test_shuffle_method_seed_zero(test_location: Path) -> None:
+    """Test .shuffle(0) gives the same order as .shuffle()."""
+    async with transcripts_db(str(test_location)) as db:
+        await db.insert(create_test_transcripts(10))
+    transcripts = transcripts_from(str(test_location))
+
+    async def ids(source: Transcripts) -> list[str]:
+        async with source.reader() as reader:
+            return [info.transcript_id async for info in reader.index()]
+
+    unshuffled = await ids(transcripts)
+    assert await ids(transcripts.shuffle(0)) == await ids(transcripts.shuffle())
+    assert await ids(transcripts.shuffle(0)) != unshuffled
+    assert await ids(transcripts.shuffle(False)) == unshuffled
 
 
 # Edge Cases & Error Handling

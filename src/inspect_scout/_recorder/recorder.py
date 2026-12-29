@@ -308,8 +308,8 @@ class ScanRecorder(abc.ABC):
     @abc.abstractmethod
     def recorded_values(
         self, scanner: str, transcript_ids: Sequence[str]
-    ) -> AsyncIterator[JsonValue]:
-        """Values of transcripts that `is_recorded` will skip on resume."""
+    ) -> AsyncIterator[tuple[JsonValue, str | None]]:
+        """Values and type labels of transcripts that `is_recorded` will skip on resume."""
         ...
 
     @abc.abstractmethod

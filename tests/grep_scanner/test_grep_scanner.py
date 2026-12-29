@@ -15,6 +15,7 @@ from inspect_ai.log import EvalError
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
+    ChatMessageSystem,
     ChatMessageUser,
     ModelOutput,
 )
@@ -39,7 +40,9 @@ def make_transcript(
     chat_messages: list[ChatMessage] = []
     for i, (role, content) in enumerate(messages):
         msg_id = f"msg-{i}"
-        if role == "user":
+        if role == "system":
+            chat_messages.append(ChatMessageSystem(content=content, id=msg_id))
+        elif role == "user":
             chat_messages.append(ChatMessageUser(content=content, id=msg_id))
         elif role == "assistant":
             chat_messages.append(ChatMessageAssistant(content=content, id=msg_id))
@@ -54,6 +57,20 @@ def make_transcript(
 
 class TestSinglePattern:
     """Tests for single pattern matching."""
+
+    @pytest.mark.asyncio
+    async def test_system_message(self) -> None:
+        transcript = make_transcript(
+            [("system", "Answer in French."), ("user", "Hello")]
+        )
+        result = await grep_scanner("French")(transcript)
+
+        assert isinstance(result, Result)
+        assert result.value == 1
+        assert result.explanation == "[M1]: SYSTEM: Answer in **French**. "
+        assert [(ref.type, ref.cite, ref.id) for ref in result.references] == [
+            ("message", "[M1]", "msg-0")
+        ]
 
     @pytest.mark.asyncio
     async def test_simple_match(self) -> None:

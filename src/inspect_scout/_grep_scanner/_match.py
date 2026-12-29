@@ -5,7 +5,7 @@ from typing import Iterator, Literal
 from inspect_ai.event import Event
 from inspect_ai.model import ChatMessage
 
-from .._scanner.extract import message_as_str
+from .._scanner.extract import MessageFormatOptions, message_as_str
 from .._scanner.util import _event_id, _message_id
 from ._event import event_as_str
 
@@ -69,8 +69,9 @@ def find_matches_in_messages(
     patterns: list[re.Pattern[str]],
 ) -> Iterator[Match]:
     """Find all matches across all messages for any of the patterns."""
+    options = MessageFormatOptions(exclude_system=False)
     for index, message in enumerate(messages, start=1):
-        text = message_as_str(message) or ""
+        text = message_as_str(message, options) or ""
         msg_id = _message_id(message)
 
         for compiled in patterns:

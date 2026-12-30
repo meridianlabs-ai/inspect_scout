@@ -761,6 +761,17 @@ async def test_select_with_shuffle(db: EvalLogTranscriptsView) -> None:
 
 
 @pytest.mark.asyncio
+async def test_select_with_shuffle_seed_zero(db: EvalLogTranscriptsView) -> None:
+    """Seed 0 shuffles, with the same order as an unseeded shuffle."""
+    unshuffled = [r.transcript_id async for r in db.select(Query())]
+    default = [r.transcript_id async for r in db.select(Query(shuffle=True))]
+    zero = [r.transcript_id async for r in db.select(Query(shuffle=0))]
+
+    assert zero == default
+    assert zero != unshuffled
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "column,direction,extractor,reverse",
     [

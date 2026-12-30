@@ -410,12 +410,15 @@ class RecorderBuffer:
 
     async def recorded_values(
         self, transcript_id: str, scanner: str
-    ) -> list[JsonValue]:
-        def read() -> list[JsonValue]:
+    ) -> list[tuple[JsonValue, str | None]]:
+        def read() -> list[tuple[JsonValue, str | None]]:
             path = self._transcript_file(transcript_id, scanner)
             table = pq.read_table(path.as_posix(), columns=["value", "value_type"])
             return [
-                decode_recorded_value(row["value"], row["value_type"])
+                (
+                    decode_recorded_value(row["value"], row["value_type"]),
+                    row["value_type"],
+                )
                 for row in table.to_pylist()
             ]
 

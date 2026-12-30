@@ -27,9 +27,9 @@ jobs:
     # them. Keep the three shared release workflows on one commit. If a build,
     # publish or docs job fails, see "Publishing in the release run" in the
     # README of meridianlabs-ai/actions.
-    uses: meridianlabs-ai/actions/.github/workflows/release-please-python.yml@888b8de00efe3afd755b66d88f6933635ce56e64 # main
+    uses: meridianlabs-ai/actions/.github/workflows/release-please-python.yml@6c218ba4f92f9ffd78a32e64aebf6dc2a6854d15 # main
     with:
-      approvers: "jjallaire dragonstyle epatey"
+      approvers: "dragonstyle epatey"
     # Only the secrets the reusable workflow uses, not `secrets: inherit`: the
     # rest of this repo's secrets stay out of an external workflow.
     secrets:
@@ -48,7 +48,7 @@ jobs:
     if: ${{ needs.release-please.outputs.release_created && needs.release-please.outputs.tag_name != '' }}
     permissions:
       contents: read
-    uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@888b8de00efe3afd755b66d88f6933635ce56e64 # main
+    uses: meridianlabs-ai/actions/.github/workflows/build-python-dist.yml@6c218ba4f92f9ffd78a32e64aebf6dc2a6854d15 # main
     with:
       tag: ${{ needs.release-please.outputs.tag_name }}
       python-version: "3.11"
@@ -146,7 +146,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
-    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@888b8de00efe3afd755b66d88f6933635ce56e64 # main
+    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@6c218ba4f92f9ffd78a32e64aebf6dc2a6854d15 # main
     with:
       tag: ${{ needs.release-please.outputs.tag_name }}
       python-version: "3.11"
@@ -168,7 +168,7 @@ jobs:
         uses: meridianlabs-ai/actions/slack-approval-ping@91fe6b994ae387f2d1002c8aee193e198bda33a7 # v1
         with:
           webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
-          approvers: "jjallaire dragonstyle epatey"
+          approvers: "dragonstyle epatey"
           message: ":package: *${{ github.repository }}* ${{ needs.release-please.outputs.tag_name }} — npm viewer-lib publish is *awaiting approval*."
           run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 

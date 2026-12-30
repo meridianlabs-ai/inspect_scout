@@ -265,7 +265,7 @@ class FileRecorder(ScanRecorder):
     @override
     async def recorded_values(
         self, scanner: str, transcript_ids: Sequence[str]
-    ) -> AsyncIterator[JsonValue]:
+    ) -> AsyncIterator[tuple[JsonValue, str | None]]:
         synced: list[str] = []
         for transcript_id in transcript_ids:
             if self._recorded is None or self._scan_buffer.is_buffered(
@@ -968,7 +968,7 @@ def _synced_batches(
 
 def _synced_values(
     scan_dir: UPath, scanner: str, transcript_ids: Sequence[str]
-) -> Generator[list[JsonValue], None, None]:
+) -> Generator[list[tuple[JsonValue, str | None]], None, None]:
     """Synced values for `transcript_ids`, a batch at a time."""
     with _open_synced_parquet(scan_dir, scanner) as parquet:
         if parquet is None:
@@ -977,7 +977,11 @@ def _synced_values(
             parquet, ["transcript_id", "value", "value_type"], include=transcript_ids
         ):
             yield [
-                decode_recorded_value(row["value"], row["value_type"]) for row in batch
+                (
+                    decode_recorded_value(row["value"], row["value_type"]),
+                    row["value_type"],
+                )
+                for row in batch
             ]
 
 

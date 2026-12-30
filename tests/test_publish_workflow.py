@@ -143,7 +143,7 @@ def test_shared_release_workflows_are_pinned_to_one_commit() -> None:
 
 def test_release_please_posts_the_pypi_approval_ping() -> None:
     release_please = _jobs()["release-please"]
-    assert release_please["with"] == {"approvers": "jjallaire dragonstyle epatey"}
+    assert release_please["with"] == {"approvers": "dragonstyle epatey"}
     assert "SLACK_APPROVALS_WEBHOOK_URL" in release_please["secrets"]
 
 

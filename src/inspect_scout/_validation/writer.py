@@ -29,6 +29,25 @@ def _has_nested_split_format(data: list[Any]) -> bool:
     return "split" in first_item and "cases" in first_item and "id" not in first_item
 
 
+def _check_records(data: list[Any], file_path: Path) -> None:
+    """Check that every case is an object and every split group holds a list.
+
+    Raises:
+        ValueError: If the data has anything else, which a rewrite would lose.
+    """
+    for item in data:
+        if _has_nested_split_format([item]):
+            cases = item["cases"]
+            # A split with nothing after "cases:" in YAML is empty.
+            records = [] if cases is None else cases
+        else:
+            records = [item]
+        if not isinstance(records, list) or not all(
+            isinstance(record, dict) for record in records
+        ):
+            raise ValueError(f"Expected validation cases to be objects in {file_path}")
+
+
 def _has_valid_columns(columns: list[str]) -> bool:
     """Check if columns contain required validation file structure."""
     if "id" not in columns:
@@ -37,6 +56,11 @@ def _has_valid_columns(columns: list[str]) -> bool:
     has_target_cols = any(c.startswith("target_") for c in columns)
     has_label_cols = any(c.startswith("label_") for c in columns)
     return has_target or has_target_cols or has_label_cols
+
+
+def _has_valid_case(cases: list[dict[str, Any]]) -> bool:
+    """Check if any case has the required fields, as other cases may omit them."""
+    return any(_has_valid_columns(list(case)) for case in cases)
 
 
 def _load_raw_data(
@@ -75,35 +99,35 @@ def _load_raw_data(
             data = yaml.safe_load(f)
         if not isinstance(data, list):
             raise ValueError(f"Expected list in {file_path}")
+        _check_records(data, file_path)
         has_nested = _has_nested_split_format(data)
         data = _flatten_splits_in_data(data)
         data = _flatten_labels_in_data(data)
         if not data:
             return data, has_nested, False
-        columns = list(data[0].keys()) if isinstance(data[0], dict) else []
-        return data, has_nested, _has_valid_columns(columns)
+        return data, has_nested, _has_valid_case(data)
 
     elif suffix == ".json":
         with open(file_path, "r") as f:
             data = json.load(f)
         if not isinstance(data, list):
             raise ValueError(f"Expected list in {file_path}")
+        _check_records(data, file_path)
         has_nested = _has_nested_split_format(data)
         data = _flatten_splits_in_data(data)
         data = _flatten_labels_in_data(data)
         if not data:
             return data, has_nested, False
-        columns = list(data[0].keys()) if isinstance(data[0], dict) else []
-        return data, has_nested, _has_valid_columns(columns)
+        return data, has_nested, _has_valid_case(data)
 
     elif suffix == ".jsonl":
         with open(file_path, "r") as f:
             data = [json.loads(line) for line in f if line.strip()]
+        _check_records(data, file_path)
         data = _flatten_labels_in_data(data)
         if not data:
             return data, False, False
-        columns = list(data[0].keys()) if isinstance(data[0], dict) else []
-        return data, False, _has_valid_columns(columns)
+        return data, False, _has_valid_case(data)
 
     else:
         raise ValueError(f"Unsupported file format: {suffix}")

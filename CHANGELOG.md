@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.6](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.5...0.7.6) (2026-12-30)
+
+
+### Security
+
+* **release:** publish to PyPI and npm only for releases the release workflow checked ([#989](https://github.com/meridianlabs-ai/inspect_scout/issues/989)) ([2534982](https://github.com/meridianlabs-ai/inspect_scout/commit/2534982cf981777c967d6de7fff38d677c75a615))
+
 ## [0.7.5](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.4...0.7.5) (2026-12-30)
 
 

@@ -603,18 +603,13 @@ def _build_filter_sql(condition: Condition) -> str:
             if len(sql_parts) == 1:
                 return sql_parts[0]
             return f"({' AND '.join(sql_parts)})"
-        elif condition.operator == Operator.BETWEEN:
-            if isinstance(condition.right, tuple) and len(condition.right) >= 2:
-                low = format_sql_value(condition.right[0])
-                high = format_sql_value(condition.right[1])
-                return f"{column} BETWEEN {low} AND {high}"
-            return f"{column} BETWEEN NULL AND NULL"
-        elif condition.operator == Operator.NOT_BETWEEN:
-            if isinstance(condition.right, tuple) and len(condition.right) >= 2:
-                low = format_sql_value(condition.right[0])
-                high = format_sql_value(condition.right[1])
-                return f"{column} NOT BETWEEN {low} AND {high}"
-            return f"{column} NOT BETWEEN NULL AND NULL"
+        elif condition.operator in (Operator.BETWEEN, Operator.NOT_BETWEEN):
+            bounds = condition.params
+            if len(bounds) == 2:
+                low = format_sql_value(bounds[0])
+                high = format_sql_value(bounds[1])
+                return f"{column} {condition.operator.value} {low} AND {high}"
+            return f"{column} {condition.operator.value} NULL AND NULL"
         elif condition.operator == Operator.LIKE:
             return f"{column} LIKE {format_sql_value(condition.right)}"
         elif condition.operator == Operator.NOT_LIKE:

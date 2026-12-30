@@ -404,7 +404,9 @@ async def scan_async(
 
     # derive max_connections if not specified
     if scanjob._generate_config.max_connections is None:
-        scanjob._generate_config.max_connections = scanjob._max_transcripts
+        scanjob._generate_config = scanjob._generate_config.model_copy(
+            update={"max_connections": scanjob._max_transcripts}
+        )
 
     # initialize runtime context; the effective roles are local to this call
     with scan_model_context(

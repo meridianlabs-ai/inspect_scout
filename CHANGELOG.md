@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.4](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.3...0.7.4) (2026-12-30)
+
+
+### Bug Fixes
+
+* releases publish to PyPI again (0.7.3 was not published) ([#1071](https://github.com/meridianlabs-ai/inspect_scout/issues/1071)) ([428ab29](https://github.com/meridianlabs-ai/inspect_scout/commit/428ab2995d441a04d3360afad506ba945e96d924))
+
 ## [0.7.3](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.2...0.7.3) (2026-12-29)
 
 

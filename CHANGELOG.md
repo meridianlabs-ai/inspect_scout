@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.5](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.4...0.7.5) (2026-12-30)
+
+
+### Bug Fixes
+
+* scout view only edits, renames or deletes files that are validation sets ([#1082](https://github.com/meridianlabs-ai/inspect_scout/issues/1082)) ([18280bb](https://github.com/meridianlabs-ai/inspect_scout/commit/18280bb011be70c1e866a81ea7aa89537b889120))
+
 ## [0.7.4](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.3...0.7.4) (2026-12-30)
 
 

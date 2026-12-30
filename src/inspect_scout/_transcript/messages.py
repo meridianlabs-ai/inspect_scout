@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Literal, overload
+from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never, overload
 
 import anyio
 from inspect_ai._util._async import tg_collect
@@ -576,6 +576,62 @@ class SpanConversation:
     """The model events whose input and output `messages` is taken from, in order."""
 
 
+class _FullSegment(NamedTuple):
+    """Emit the full input and output of ``event``."""
+
+    event: ModelEvent
+
+
+class _TrimPrefix(NamedTuple):
+    """Emit the trimmed prefix dropped between ``pre`` and ``post``."""
+
+    pre: ModelEvent
+    post: ModelEvent
+
+
+_CompactionStep = _FullSegment | _TrimPrefix
+
+
+def _plan_span_compaction(
+    events: list[Event],
+    compaction: Literal["all", "last"] | int = "all",
+) -> list[_CompactionStep]:
+    """Plan the compaction merge steps for a span's direct events."""
+    sliced = _compaction_regions(events, compaction, split=False)
+    if sliced is None:
+        return []
+
+    steps: list[_CompactionStep] = []
+    current: list[ModelEvent] = []
+    pending_trim_pre: ModelEvent | None = None
+
+    for event in sliced:
+        if isinstance(event, ModelEvent):
+            if pending_trim_pre is not None:
+                steps.append(_TrimPrefix(pre=pending_trim_pre, post=event))
+                pending_trim_pre = None
+            current.append(event)
+        elif isinstance(event, CompactionEvent):
+            match event.type:
+                case "summary":
+                    if current:
+                        steps.append(_FullSegment(event=current[-1]))
+                    current = []
+                case "trim":
+                    if current:
+                        pending_trim_pre = current[-1]
+                    current = []
+                case "edit":
+                    pass
+                case _:
+                    assert_never(event.type)
+
+    if current:
+        steps.append(_FullSegment(event=current[-1]))
+
+    return steps
+
+
 def span_conversation(
     source: Timeline | TimelineSpan | list[Event],
     *,
@@ -587,50 +643,21 @@ def span_conversation(
     `compaction`), also returning the model events whose input and output
     the messages were taken from.
     """
-    events = _compaction_regions(_span_events(source), compaction, split=False)
-    if events is None:
-        return SpanConversation(messages=[], model_events=[])
-
     merged: list[ChatMessage] = []
     sources: list[ModelEvent] = []
-    current_model_events_merge: list[ModelEvent] = []
-    pending_trim_pre_event: ModelEvent | None = None
 
-    for event in events:
-        if isinstance(event, ModelEvent):
-            # If we have a pending trim, compute prefix now that we have
-            # the first post-compaction ModelEvent
-            if pending_trim_pre_event is not None:
-                prefix = _trim_prefix(
-                    list(pending_trim_pre_event.input), list(event.input)
-                )
+    for step in _plan_span_compaction(_span_events(source), compaction):
+        match step:
+            case _TrimPrefix(pre=pre, post=post):
+                prefix = _trim_prefix(list(pre.input), list(post.input))
                 if prefix:
                     merged.extend(prefix)
-                    sources.append(pending_trim_pre_event)
-                pending_trim_pre_event = None
-
-            current_model_events_merge.append(event)
-
-        elif isinstance(event, CompactionEvent):
-            if event.type == "summary":
-                # Graft pre-compaction messages onto the merged list
-                if current_model_events_merge:
-                    merged.extend(_segment_messages(current_model_events_merge[-1]))
-                    sources.append(current_model_events_merge[-1])
-                current_model_events_merge = []
-
-            elif event.type == "trim":
-                # Save pre-compaction input for prefix extraction
-                if current_model_events_merge:
-                    pending_trim_pre_event = current_model_events_merge[-1]
-                current_model_events_merge = []
-
-            # Edit: no action, continue accumulating
-
-    # Append final segment
-    if current_model_events_merge:
-        merged.extend(_segment_messages(current_model_events_merge[-1]))
-        sources.append(current_model_events_merge[-1])
+                    sources.append(pre)
+            case _FullSegment(event=event):
+                merged.extend(_segment_messages(event))
+                sources.append(event)
+            case _:
+                assert_never(step)
 
     return SpanConversation(messages=merged, model_events=sources)
 

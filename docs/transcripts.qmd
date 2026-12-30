@@ -124,7 +124,7 @@ from inspect_scout import transcripts_from, log_columns as c
 
 transcripts = (
     transcripts_from("./logs")
-    .where(c.sample_metadata.category == "accounting")
+    .where(c["sample_metadata.category"] == "accounting")
 )
 ```
 

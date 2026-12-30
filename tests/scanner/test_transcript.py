@@ -176,13 +176,13 @@ def test_like_operator() -> None:
     """Test LIKE and NOT LIKE operators."""
     condition = c.error_message.like("%timeout%")
     sql, params = condition_as_sql(condition, "sqlite")
-    assert sql == '"error_message" LIKE ?'
-    assert params == ["%timeout%"]
+    assert sql == '"error_message" GLOB ?'
+    assert params == ["*timeout*"]
 
     condition = c.log.not_like("/tmp/%")
     sql, params = condition_as_sql(condition, "sqlite")
-    assert sql == '"log" NOT LIKE ?'
-    assert params == ["/tmp/%"]
+    assert sql == '"log" NOT GLOB ?'
+    assert params == ["/tmp/*"]
 
 
 def test_ilike_operator() -> None:

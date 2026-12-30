@@ -226,14 +226,14 @@ def test_sql_generation_like_operators() -> None:
     # LIKE
     condition = lc.task_set.like("math%")
     sql, params = condition_as_sql(condition, "sqlite")
-    assert sql == '"task_set" LIKE ?'
-    assert params == ["math%"]
+    assert sql == '"task_set" GLOB ?'
+    assert params == ["math*"]
 
     # NOT LIKE
     condition = lc.log.not_like("/tmp/%")
     sql, params = condition_as_sql(condition, "sqlite")
-    assert sql == '"log" NOT LIKE ?'
-    assert params == ["/tmp/%"]
+    assert sql == '"log" NOT GLOB ?'
+    assert params == ["/tmp/*"]
 
     # ILIKE (case-insensitive)
     condition = lc.model.ilike("%GPT%")
@@ -589,8 +589,8 @@ def test_all_operators_with_typed_properties() -> None:
         (lc.epoch <= 2, '"epoch" <= ?', [2]),
         (lc.model.in_(["a", "b"]), '"model" IN (?, ?)', ["a", "b"]),
         (lc.model.not_in(["a", "b"]), '"model" NOT IN (?, ?)', ["a", "b"]),
-        (lc.task_set.like("math%"), '"task_set" LIKE ?', ["math%"]),
-        (lc.task_set.not_like("code%"), '"task_set" NOT LIKE ?', ["code%"]),
+        (lc.task_set.like("math%"), '"task_set" GLOB ?', ["math*"]),
+        (lc.task_set.not_like("code%"), '"task_set" NOT GLOB ?', ["code*"]),
         (lc.limit.is_null(), '"limit" IS NULL', []),
         (lc.limit.is_not_null(), '"limit" IS NOT NULL', []),
         (lc.epoch.between(1, 3), '"epoch" BETWEEN ? AND ?', [1, 3]),

@@ -93,16 +93,16 @@ def test_like_operator() -> None:
     """Test LIKE operator."""
     filter = c.message.like("%error%")
     sql, params = condition_as_sql(filter, "sqlite")
-    assert sql == '"message" LIKE ?'
-    assert params == ["%error%"]
+    assert sql == '"message" GLOB ?'
+    assert params == ["*error*"]
 
 
 def test_not_like_operator() -> None:
     """Test NOT LIKE operator."""
     filter = c.message.not_like("%success%")
     sql, params = condition_as_sql(filter, "sqlite")
-    assert sql == '"message" NOT LIKE ?'
-    assert params == ["%success%"]
+    assert sql == '"message" NOT GLOB ?'
+    assert params == ["*success*"]
 
 
 def test_is_null() -> None:

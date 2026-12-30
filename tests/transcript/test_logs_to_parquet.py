@@ -11,7 +11,7 @@ from inspect_ai.dataset import Sample
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.util import LimitExceededError
 from inspect_scout import columns as c
-from inspect_scout import transcripts_db, transcripts_from
+from inspect_scout import log_columns, transcripts_db, transcripts_from
 from inspect_scout._query.condition import Condition
 from inspect_scout._transcript.database.parquet import ParquetTranscriptsDB
 from inspect_scout._transcript.transcripts import Transcripts
@@ -83,7 +83,9 @@ def outcomes_log_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     eval(
         Task(
             dataset=[
-                Sample(input="hi", id=id) for id in ("clean", "crashed", "limited")
+                Sample(input="AI[*?]é", id="clean"),
+                Sample(input="ai[*?]é", id="crashed"),
+                Sample(input="AIxé", id="limited"),
             ],
             solver=outcome_from_sample_id(),
         ),
@@ -219,6 +221,32 @@ async def test_query_in_operator(
     assert len(log_ids) > 0, "Should find transcripts matching tasks"
     # Sort for platform-independent comparison (file system ordering differs)
     assert sorted(log_ids) == sorted(parquet_ids), "Should return same IDs"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "condition,expected",
+    [
+        (log_columns.input.like("%A_[*?]%"), ["clean"]),
+        (log_columns.input.not_like("%A_[*?]%"), ["crashed", "limited"]),
+        (log_columns.input.ilike("%A_[*?]%"), ["clean", "crashed"]),
+        (log_columns.input.not_ilike("%A_[*?]%"), ["limited"]),
+        ("input LIKE '%AI%'", ["clean", "limited"]),
+    ],
+)
+async def test_query_like(
+    outcomes_log_dir: Path,
+    test_db_location: Path,
+    condition: Condition | str,
+    expected: list[str],
+) -> None:
+    logs = transcripts_from(str(outcomes_log_dir))
+    async with transcripts_db(str(test_db_location)) as db:
+        await db.insert(logs)
+
+    for source in (transcripts_from(str(test_db_location)), logs):
+        async with source.where(condition).reader() as reader:
+            assert sorted([str(t.task_id) async for t in reader.index()]) == expected
 
 
 @pytest.mark.asyncio

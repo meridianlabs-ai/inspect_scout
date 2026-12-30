@@ -338,6 +338,7 @@ class TestOpenAIProvider:
                 full = await db.read(transcripts[0], content)
                 model_events = [e for e in full.events if e.event == "model"]
                 assert len(model_events) >= 1
+                assert [e.error for e in model_events if e.error is not None] == []
             finally:
                 await db.disconnect()
 
@@ -374,6 +375,7 @@ class TestOpenAIProvider:
                 full = await db.read(transcripts[0], content)
                 model_events = [e for e in full.events if e.event == "model"]
                 assert len(model_events) >= 1
+                assert [e.error for e in model_events if e.error is not None] == []
             finally:
                 await db.disconnect()
 
@@ -414,6 +416,7 @@ class TestOpenAIProvider:
                 full = await db.read(transcripts[0], content)
                 model_events = [e for e in full.events if e.event == "model"]
                 assert len(model_events) >= 1
+                assert [e.error for e in model_events if e.error is not None] == []
             finally:
                 await db.disconnect()
 
@@ -454,6 +457,7 @@ class TestOpenAIProvider:
                 full = await db.read(transcripts[0], content)
                 model_events = [e for e in full.events if e.event == "model"]
                 assert len(model_events) >= 1
+                assert [e.error for e in model_events if e.error is not None] == []
             finally:
                 await db.disconnect()
 
@@ -506,6 +510,7 @@ class TestOpenAIProvider:
                 full = await db.read(transcripts[0], content)
                 model_events = [e for e in full.events if e.event == "model"]
                 assert len(model_events) >= 1
+                assert [e.error for e in model_events if e.error is not None] == []
                 assert len(model_events[0].tools) > 0
             finally:
                 await db.disconnect()

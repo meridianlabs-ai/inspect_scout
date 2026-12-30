@@ -152,7 +152,7 @@ The merge follows these rules:
 
 - The input transcripts (`transcripts`, `filter`) are treated as an atomic unit. A scan job can fully override project transcripts but not e.g. add clauses to the `filter`.
 
-- The model configuration (`model`, `model_base_url`, `model_args`, `generate_config`) are also treated as an atomic unit. If the scan job specifies a model, all model-related configuration comes from the scan job. Otherwise, all model configuration comes from the project.
+- If the scan job specifies a `model`, all model configuration (`model`, `model_base_url`, `model_args`, `generate_config`) comes from the scan job. Otherwise, when the project specifies a `model`, `model`, `model_base_url`, and `model_args` come from the project, and `generate_config` merges project defaults under the scan job's `generate_config` (any field set on the scan job takes precedence; a `model_config` passed to `scan()` overrides the fields it specifies).
 
 - For collection fields like `tags`, `metadata`, `scanners`, `worklist`, and `validation`, values from both the project and scan job are combined. If there are key conflicts, the scan job value takes precedence.
 

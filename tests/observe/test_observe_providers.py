@@ -46,6 +46,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 t = transcripts[0]
                 assert t.task_set == "openai_test"
@@ -91,6 +92,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -131,6 +133,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -172,6 +175,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -227,6 +231,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -289,6 +294,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -326,6 +332,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -361,6 +368,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -400,6 +408,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -439,6 +448,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -490,6 +500,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -545,6 +556,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -593,6 +605,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 t = transcripts[0]
 
@@ -634,6 +647,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -673,6 +687,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -713,6 +728,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -750,6 +766,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -803,6 +820,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -859,6 +877,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -899,6 +918,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -941,6 +961,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -984,6 +1005,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1038,6 +1060,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1085,6 +1108,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 t = transcripts[0]
                 assert t.model is not None and "gemini" in t.model.lower()
@@ -1123,6 +1147,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1161,6 +1186,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1199,6 +1225,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1263,6 +1290,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1325,6 +1353,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1363,6 +1392,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1404,6 +1434,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1456,6 +1487,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)

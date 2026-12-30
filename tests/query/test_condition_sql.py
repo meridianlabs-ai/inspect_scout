@@ -99,6 +99,21 @@ class TestConditionAsSql:
         c = Column("score").not_between(0.0, 1.0)
         assert condition_as_sql(c, "filter") == "score NOT BETWEEN 0.0 AND 1.0"
 
+    @pytest.mark.parametrize(
+        ("operator", "expected"),
+        [
+            (Operator.BETWEEN, "score BETWEEN 0.0 AND 1.0"),
+            (Operator.NOT_BETWEEN, "score NOT BETWEEN 0.0 AND 1.0"),
+        ],
+    )
+    def test_between_json_roundtrip(self, operator: Operator, expected: str) -> None:
+        # JSON deserialization decodes [low, high] into a list rather than a tuple
+        # (used by /api/v2/code and legacy ScanTranscripts migration).
+        tuple_cond = Condition(left="score", operator=operator, right=(0.0, 1.0))
+        roundtripped = Condition.model_validate_json(tuple_cond.model_dump_json())
+        assert isinstance(roundtripped.right, list)
+        assert condition_as_sql(roundtripped, "filter") == expected
+
     def test_and_compound(self) -> None:
         c = (Column("model") == "gpt-4") & (Column("score") > 0.5)
         assert condition_as_sql(c, "filter") == "(model = 'gpt-4' AND score > 0.5)"

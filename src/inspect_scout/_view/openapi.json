@@ -3376,6 +3376,17 @@
             ],
             "title": "Max Tool Output"
           },
+          "max_transient_retries": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Transient Retries"
+          },
           "modalities": {
             "anyOf": [
               {
@@ -3901,6 +3912,17 @@
               }
             ],
             "title": "Max Tool Output"
+          },
+          "max_transient_retries": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Transient Retries"
           },
           "modalities": {
             "anyOf": [

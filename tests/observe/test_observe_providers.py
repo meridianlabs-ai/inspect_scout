@@ -1350,7 +1350,7 @@ class TestGoogleProvider:
             ):
                 client = genai.Client()
                 response = await client.aio.models.generate_content(
-                    model="gemini-3.5-flash",
+                    model="gemini-3.6-flash",
                     contents="What is 2+2?",
                     config={
                         "max_output_tokens": 1000,
@@ -1388,7 +1388,7 @@ class TestGoogleProvider:
             ):
                 client = genai.Client()
                 stream = await client.aio.models.generate_content_stream(
-                    model="gemini-3.5-flash",
+                    model="gemini-3.6-flash",
                     contents="What is 2+2?",
                     config={
                         "max_output_tokens": 1000,

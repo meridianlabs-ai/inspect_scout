@@ -11,7 +11,7 @@ from inspect_ai.event._event import Event
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageUser
 from inspect_scout import Transcripts, transcripts_db, transcripts_from
 from inspect_scout import columns as c
-from inspect_scout._query import Query
+from inspect_scout._query import Condition, Query
 from inspect_scout._query.order_by import OrderBy
 from inspect_scout._transcript.database.parquet import (
     PARQUET_TRANSCRIPTS_GLOB,
@@ -683,6 +683,74 @@ async def test_arbitrary_metadata(parquet_db: ParquetTranscriptsDB) -> None:
     ]
     assert len(results) == 1
     assert results[0].transcript_id == "complex-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "condition,expected",
+    [
+        pytest.param(c["scores.value"] < 1, {"0.4", "0.886"}, id="lt"),
+        pytest.param(c["scores.value"] <= 1, {"0.4", "0.886", "1"}, id="le"),
+        pytest.param(c["scores.value"] > 1, {"1.2"}, id="gt"),
+        pytest.param(c["scores.value"] >= 1, {"1", "1.2"}, id="ge"),
+        pytest.param(c["scores.value"] == 1, {"1"}, id="eq"),
+        pytest.param(c["scores.value"] != 1, {"0.4", "0.886", "1.2"}, id="ne"),
+        pytest.param(c["scores.value"].in_([0, 1]), {"1"}, id="in"),
+        pytest.param(c["scores.value"].in_([1, 0.4]), {"0.4", "1"}, id="in-mixed"),
+        pytest.param(
+            c["scores.value"].not_in([0, 1]), {"0.4", "0.886", "1.2"}, id="not-in"
+        ),
+        pytest.param(
+            c["scores.value"].between(0, 1), {"0.4", "0.886", "1"}, id="between"
+        ),
+        pytest.param(
+            c["scores.value"].between(1, 1.5), {"1", "1.2"}, id="between-mixed"
+        ),
+        pytest.param(c["scores.value"].not_between(0, 1), {"1.2"}, id="not-between"),
+        pytest.param(
+            c["scores.value"].not_between(1, 1.5),
+            {"0.4", "0.886"},
+            id="not-between-mixed",
+        ),
+    ],
+)
+async def test_integer_filter_on_decimal_json_field(
+    parquet_db: ParquetTranscriptsDB, condition: Condition, expected: set[str]
+) -> None:
+    """Whole-number filters compare with the stored decimal, not a rounded copy."""
+    await parquet_db.insert(
+        [
+            create_sample_transcript(id=str(v), metadata={"scores": {"value": v}})
+            for v in (0.4, 0.886, 1, 1.2)
+        ]
+    )
+
+    results = [info async for info in parquet_db.select(Query(where=[condition]))]
+
+    assert {info.transcript_id for info in results} == expected
+
+
+@pytest.mark.asyncio
+async def test_large_integer_json_filter_is_exact(
+    parquet_db: ParquetTranscriptsDB,
+) -> None:
+    """Neighbouring integers beyond 2**53 share a DOUBLE and must stay distinct."""
+    values = [2**53 - 1, 2**53, 2**53 + 1]
+    await parquet_db.insert(
+        [
+            create_sample_transcript(id=str(v), metadata={"run": {"seed": v}})
+            for v in values
+        ]
+    )
+
+    async def ids(condition: Condition) -> set[str]:
+        query = Query(where=[condition])
+        return {info.transcript_id async for info in parquet_db.select(query)}
+
+    for value in values:
+        assert await ids(c["run.seed"] == value) == {str(value)}
+    assert await ids(c["run.seed"] > 2**53) == {str(2**53 + 1)}
+    assert await ids(c["run.seed"].in_([1, 2**53 + 1])) == {str(2**53 + 1)}
 
 
 @pytest.mark.asyncio

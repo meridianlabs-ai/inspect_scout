@@ -109,7 +109,7 @@ def pooled_passthrough(
 
         def emit_bytes(data: bytes | memoryview) -> None:
             attachment_ids.update(
-                match.decode("ascii")
+                match.decode("utf-8")
                 for match in ATTACHMENT_REF_JSON_BYTES.findall(data)
             )
             envelope.write(data)
@@ -212,7 +212,7 @@ def _emit_input_data(
         def emit(text: str) -> None:
             data = text.encode("utf-8")
             attachment_ids.update(
-                match.decode("ascii")
+                match.decode("utf-8")
                 for match in ATTACHMENT_REF_JSON_BYTES.findall(data)
             )
             spool.write(data)

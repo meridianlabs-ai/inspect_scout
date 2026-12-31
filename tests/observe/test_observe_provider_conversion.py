@@ -2276,3 +2276,76 @@ async def test_openai_responses_next_and_anext_exhaustion_and_error(
         assert event.error is not None
         assert "bio_policy" in event.error
         assert event.output.choices[0].stop_reason == "content_filter"
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_instructions_prepended_to_event_input() -> None:
+    """OpenAI Responses `instructions` become a leading system message on success and error."""
+    rule = "Reply only with the airport code."
+    user = {"role": "user", "content": "Toronto Pearson"}
+    response = Response.model_validate(
+        {
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 1700000000,
+            "model": "gpt-5",
+            "instructions": rule,
+            "status": "completed",
+            "tools": [],
+            "tool_choice": "auto",
+            "parallel_tool_calls": False,
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "YYZ",
+                            "annotations": [],
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+
+    provider = OpenAIProvider()
+
+    for input_val in ([user], "Toronto Pearson"):
+        event = await provider.build_event(
+            {
+                "api": "responses",
+                "request": {"model": "gpt-5", "instructions": rule, "input": input_val},
+                "response": response,
+            }
+        )
+        assert isinstance(event, ModelEvent)
+        assert [m.role for m in event.input] == ["system", "user"]
+        assert isinstance(event.input[0], ChatMessageSystem)
+        assert event.input[0].text == rule
+        assert event.config.system_message == rule
+
+    bad_req = openai.BadRequestError(
+        message="Invalid request",
+        response=httpx.Response(
+            400,
+            request=httpx.Request("POST", "https://api.openai.com/v1/responses"),
+        ),
+        body={"error": {"message": "Invalid request", "type": "invalid_request_error"}},
+    )
+    err_event = await provider.build_event(
+        {
+            "api": "responses",
+            "request": {"model": "gpt-5", "instructions": rule, "input": [user]},
+            "response": None,
+            "error": bad_req,
+        }
+    )
+    assert isinstance(err_event, ModelEvent)
+    assert [m.role for m in err_event.input] == ["system", "user"]
+    assert isinstance(err_event.input[0], ChatMessageSystem)
+    assert err_event.input[0].text == rule
+    assert err_event.config.system_message == rule

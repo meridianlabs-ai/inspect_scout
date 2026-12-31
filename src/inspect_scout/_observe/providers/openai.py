@@ -3,7 +3,7 @@
 from typing import Any, AsyncIterator, Iterator
 
 from inspect_ai.event import Event, ModelEvent
-from inspect_ai.model import ModelOutput
+from inspect_ai.model import ChatMessageSystem, ModelOutput
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.tool._tool_choice import ToolChoice
 from inspect_ai.tool._tool_info import ToolInfo
@@ -334,13 +334,28 @@ class OpenAIProvider:
         )
 
         model = request.get("model", "unknown")
+        config: GenerateConfig = GenerateConfig()
         if api == "responses":
+            from inspect_ai.agent._bridge.responses_impl import (
+                generate_config_from_openai_responses,
+            )
+
             input_param = request.get("input", [])
             if isinstance(input_param, str):
                 input_param = [{"role": "user", "content": input_param}]
             input_messages = await messages_from_openai_responses(
                 input_param, model=model
             )
+            instructions = request.get("instructions")
+            if isinstance(instructions, str) and instructions:
+                input_messages = [
+                    ChatMessageSystem(content=instructions),
+                    *input_messages,
+                ]
+            try:
+                config = generate_config_from_openai_responses(request)
+            except Exception:
+                pass
         else:
             input_messages = await messages_from_openai(
                 request.get("messages", []), model=model
@@ -363,7 +378,7 @@ class OpenAIProvider:
             input=input_messages,
             tools=[],
             tool_choice="auto",
-            config=GenerateConfig(),
+            config=config,
             output=output,
         )
 
@@ -450,6 +465,12 @@ class OpenAIProvider:
             input_param,
             model=request.get("model"),
         )
+        instructions = request.get("instructions")
+        if isinstance(instructions, str) and instructions:
+            input_messages = [
+                ChatMessageSystem(content=instructions),
+                *input_messages,
+            ]
         output = await model_output_from_openai_responses(response)
 
         tools: list[ToolInfo] = []

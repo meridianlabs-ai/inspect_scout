@@ -729,9 +729,10 @@ class _LabelOnlyFinding(BaseModel):
     reason: str = Field(alias="explanation", description="Reason.")
 
 
+@pytest.mark.parametrize("expected", [True, False])
 @pytest.mark.parametrize("context_window", [None, 600])
 def test_finding_with_only_label_and_explanation_counts(
-    context_window: int | None, tmp_path: Path
+    context_window: int | None, expected: bool, tmp_path: Path
 ) -> None:
     calls = 0
 
@@ -762,7 +763,7 @@ def test_finding_with_only_label_and_explanation_counts(
             cases=[
                 ValidationCase(
                     id=transcript_id,
-                    labels={"tool_error": True, "misconfiguration": False},
+                    labels={"tool_error": expected, "misconfiguration": False},
                 )
             ]
         ),
@@ -778,4 +779,5 @@ def test_finding_with_only_label_and_explanation_counts(
     assert summary.validation is not None
     metrics = summary.validation.metrics
     assert metrics is not None
-    assert (metrics.tp, metrics.fp, metrics.tn, metrics.fn) == (1, 0, 1, 0)
+    assert (metrics.tp, metrics.fp) == ((1, 0) if expected else (0, 1))
+    assert (metrics.tn, metrics.fn) == (1, 0)

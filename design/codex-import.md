@@ -2,7 +2,7 @@
 
 > **Status**: implemented. The parsing library lives in inspect_swe
 > (`_codex_cli/_events/rollout_models.py`, `rollout_extraction.py`,
-> `rollout.py`, from inspect-swe 0.3.7 on); the scout source is
+> `rollout.py`, from inspect-swe 0.3.6 on); the scout source is
 > `sources/_codex/` with tests in `tests/sources/codex_source/`. The scout
 > source imports from `inspect_swe._codex_cli._events`. Sections 1–3 are the research as
 > of August 2026, and section 1 describes the Claude Code importer as it
@@ -546,14 +546,27 @@ Decisions made after the proposal:
     codex's own `thread_token_usage`, including a thread with three
     compactions.
 
-The system prompt is `session_meta.base_instructions`. Codex from 0.165
-also writes it as a developer message of kind `model.base_instructions`,
-and that message is the first system message of the model calls that hold
-it. A model call whose input has no such message starts with the text from
-`session_meta`, under an id that changes with each compaction.
+The system prompt is `session_meta.base_instructions`. For a model that
+takes its tools incrementally, codex also writes it as a developer message
+of kind `model.base_instructions` (on by default from codex 0.164), and
+that message is the first system message of the model calls that hold it.
+A model call whose input has no such message starts with the text from
+`session_meta`, under an id that changes with each compaction. When
+`session_meta` has no `base_instructions.text` either, as in the oldest
+sessions, the model calls have no system prompt.
 
 A hosted `web_search_call` has no output item. It is server tool use
 (`ContentToolUse`) in its response's content, with no `ToolEvent`.
+
+A response that kept no item the importer reads and still has a usage
+record is a model call with that usage and no output message. One a user
+message cut off is such a response, and so is one made only of the unread
+items below. This holds for a paginated thread, where usage comes from
+usage records. In a legacy thread, where usage comes from `token_count`
+events, such a response has no model event and its tokens are missing
+from the total.
+
+These three behaviors need inspect-swe 0.3.7.
 
 Not read yet:
 
@@ -567,10 +580,7 @@ Not read yet:
   it, through every generation of a fork of a fork. A child loaded for its
   parent's transcript does not.
 - `tool_search_call`, `tool_search_output` and `image_generation_call`
-  items. A response made only of them has no model event, so its tokens
-  are missing from the total. No local rollout has one. A response that
-  kept no item at all and still has a usage record, such as one a user
-  message cut off, is a model call with that usage and no output message.
+  items. No local rollout has one.
 - A tool call left unanswered when codex exited, in a thread resumed
   later. Its `aborted` answer comes at the end of the thread and not
   before the resumed request. After an interrupt the answer comes where

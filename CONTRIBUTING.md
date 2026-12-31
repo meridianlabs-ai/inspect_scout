@@ -135,7 +135,7 @@ The documentation exception covers the root `README.md`, Quarto pages under `doc
 
 ## Development setup
 
-Install [uv](https://docs.astral.sh/uv/) 0.13.4 or later, then clone the repository and create the environment:
+Install [uv](https://docs.astral.sh/uv/) 0.13.4 or later. The development environment needs CPython 3.11.5 or later (`environments` in `pyproject.toml`); if `uv sync` picks an older Python and fails, add `--python '>=3.11.5'` to it. Then clone the repository and create the environment:
 
 ```bash
 git clone https://github.com/meridianlabs-ai/inspect_scout

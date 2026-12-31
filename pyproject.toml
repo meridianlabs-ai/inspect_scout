@@ -118,6 +118,14 @@ allow-direct-references = true
 required-version = ">=0.13.4"
 # Only resolve releases at least 7 days old (see CONTRIBUTING.md).
 exclude-newer = "7 days"
+# The dev lock covers CPython 3.11.5+ only, not Pyodide: patched soupsieve
+# needs 3.11.5, and a <3.11.5 fork would keep a vulnerable soupsieve. With
+# `environments` set, uv skips versions with no wheel or sdist for a fork, so
+# Pyodide (no logfire-cli wheel) and PyPy on Windows (no pywin32 wheel) would
+# pull old logfire and harbor stacks into the lock. requires-python stays >=3.11.
+environments = [
+    "python_full_version >= '3.11.5' and platform_python_implementation == 'CPython' and sys_platform != 'emscripten'",
+]
 # orjson has unpatched CVEs; only langsmith (dev extra) pulls it in, and
 # langsmith falls back to the stdlib json without it.
 exclude-dependencies = ["orjson"]

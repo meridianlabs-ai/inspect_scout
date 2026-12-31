@@ -353,7 +353,7 @@ async def scan_async(
     # worklist union, scanners union, validation union, tags union, metadata union,
     # generate_config merge)
     if not premerged:
-        merge_project_into_scanjob(project, scanjob)
+        merge_project_into_scanjob(project, scanjob, model=model)
 
     # Apply function parameter overrides on top of merged values
     if worklist is not None:

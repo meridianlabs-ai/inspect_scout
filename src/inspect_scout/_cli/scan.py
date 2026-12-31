@@ -623,7 +623,10 @@ def scan_command(
 
     # need to resolve project against scanjob here so it can override env vars
     project = read_project()
-    merge_project_into_scanjob(project, scanjob)
+    explicit_model = ctx.get_parameter_source("model") == ParameterSource.COMMANDLINE
+    merge_project_into_scanjob(
+        project, scanjob, model=model if explicit_model else None
+    )
 
     # resolve transcripts from cli/env
     tx = transcripts_from(transcripts) if len(transcripts) > 0 else None

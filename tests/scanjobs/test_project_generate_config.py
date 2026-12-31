@@ -194,11 +194,61 @@ def test_project_generate_config_merges_under_job_config(
     assert status.spec.generate_config.top_p == case.expected_top_p
 
 
+@pytest.mark.parametrize(
+    "model, job_overrides, expected_source, expected_temperature",
+    [
+        pytest.param("mockllm/other", False, None, None, id="different-model"),
+        pytest.param("mockllm/project", False, "project", 0.9, id="same-model"),
+        pytest.param("mockllm/other", True, "job", None, id="different-model-job-args"),
+        pytest.param(None, True, "job", 0.9, id="inherited-model-job-args"),
+    ],
+)
+def test_project_model_defaults(
+    model: str | None,
+    job_overrides: bool,
+    expected_source: str | None,
+    expected_temperature: float | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_project_env(tmp_path, monkeypatch)
+    (tmp_path / "scout.yaml").write_text(
+        "model: mockllm/project\n"
+        "model_base_url: https://project.invalid/v1\n"
+        "model_args: {region: project}\n"
+        "generate_config: {temperature: 0.9}\n"
+    )
+    job = ScanJob(
+        scanners=[noop_proj_cfg()],
+        model_base_url="https://job.invalid/v1" if job_overrides else None,
+        model_args={"region": "job"} if job_overrides else None,
+        generate_config=GenerateConfig(max_connections=7),
+    )
+    spec = scan(
+        job,
+        transcripts=transcripts_from(LOGS_DIR),
+        model=model,
+        dry_run=True,
+        display="none",
+    ).spec
+
+    assert spec.model is not None
+    assert spec.model.model == (model or "mockllm/project")
+    assert spec.model.base_url == (
+        f"https://{expected_source}.invalid/v1" if expected_source else None
+    )
+    assert spec.model.args == ({"region": expected_source} if expected_source else {})
+    assert spec.generate_config is not None
+    assert spec.generate_config.temperature == expected_temperature
+    assert spec.generate_config.max_connections == 7
+
+
 def test_cli_scan_merges_project_generate_config_under_scanjob_yaml(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`scout scan scan.yaml` persists merged project + job generate_config."""
     _isolate_project_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("SCOUT_SCAN_MODEL", "mockllm/from-env")
     (tmp_path / "scout.yaml").write_text(
         f"transcripts: {LOGS_DIR}\n"
         "model: mockllm/model\n"
@@ -239,6 +289,7 @@ def test_cli_scan_merges_project_generate_config_under_scanjob_yaml(
     assert len(scan_dirs) == 1
     persisted = scan_status(str(scan_dirs[0]))
     assert persisted.spec.model is not None
+    assert persisted.spec.model.model == "mockllm/model"
     assert persisted.spec.generate_config is not None
     assert persisted.spec.model.config.max_connections == 7
     assert persisted.spec.model.config.temperature == 0.9

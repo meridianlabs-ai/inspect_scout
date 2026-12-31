@@ -675,7 +675,9 @@ def copy_scanjob(scanjob: ScanJob) -> ScanJob:
     return cloned
 
 
-def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:
+def merge_project_into_scanjob(
+    proj: "ProjectConfig", scanjob: ScanJob, *, model: str | Model | None = None
+) -> None:
     """Merge project defaults into a ScanJob (mutates scanjob in place).
 
     - Simple fields: project value used as fallback when scanjob value is None
@@ -685,6 +687,7 @@ def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     Args:
         proj: The project configuration providing defaults.
         scanjob: The ScanJob to merge into (modified in place).
+        model: Explicit model override from scan() or the command line.
     """
     _apply_simple_fallbacks(proj, scanjob)
     _merge_name(proj, scanjob)
@@ -692,7 +695,7 @@ def merge_project_into_scanjob(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     _merge_worklist(proj, scanjob)
     _merge_scanners(proj, scanjob)
     _merge_validation(proj, scanjob)
-    _merge_model(proj, scanjob)
+    _merge_model(proj, scanjob, model)
     _merge_tags(proj, scanjob)
     _merge_metadata(proj, scanjob)
 
@@ -702,21 +705,26 @@ def _merge_name(proj: "ProjectConfig", scanjob: ScanJob) -> None:
         scanjob._name = proj.name or Path.cwd().name
 
 
-def _merge_model(proj: "ProjectConfig", scanjob: ScanJob) -> None:
-    if scanjob._model is None and proj.model is not None:
-        scanjob._model_base_url = proj.model_base_url
-        scanjob._model_args = (
-            resolve_args(proj.model_args)
-            if isinstance(proj.model_args, str)
-            else proj.model_args
-        )
-        if proj.generate_config is not None:
-            scanjob._generate_config = proj.generate_config.merge(
-                scanjob._generate_config or GenerateConfig()
-            )
-        elif scanjob._generate_config is not None:
-            scanjob._generate_config = scanjob._generate_config.model_copy(deep=True)
+def _merge_model(
+    proj: "ProjectConfig", scanjob: ScanJob, model: str | Model | None
+) -> None:
+    if scanjob._model is not None or proj.model is None:
+        return
+    if model is not None and str(model) != proj.model:
+        return
 
+    if scanjob._model_base_url is None:
+        scanjob._model_base_url = proj.model_base_url
+    args = scanjob._model_args if scanjob._model_args is not None else proj.model_args
+    scanjob._model_args = resolve_args(args) if args is not None else None
+    if proj.generate_config is not None:
+        scanjob._generate_config = proj.generate_config.merge(
+            scanjob._generate_config or GenerateConfig()
+        )
+    elif scanjob._generate_config is not None:
+        scanjob._generate_config = scanjob._generate_config.model_copy(deep=True)
+
+    if model is None:
         scanjob._model = get_model(
             proj.model,
             config=scanjob._generate_config or GenerateConfig(),
@@ -745,9 +753,7 @@ def _apply_simple_fallbacks(proj: "ProjectConfig", scanjob: ScanJob) -> None:
     if scanjob._scans is None and proj.scans is not None:
         scanjob._scans = proj.scans
 
-    # Note: Model fields are handled by _merge_model(), which adopts model,
-    # model_base_url, and model_args from the project when the job omits model
-    # and merges project generate_config as defaults under the job's config.
+    # Model defaults depend on which model will run (see _merge_model).
 
     # Numeric/bool fields
     if scanjob._max_transcripts is None and proj.max_transcripts is not None:

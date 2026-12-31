@@ -499,7 +499,7 @@ def test_deep_nested_paths() -> None:
     sql, params = condition_as_sql(condition, "duckdb")
     assert (
         sql
-        == "(json_extract_string(\"metadata\", '$.level1.level2.level3.value'))::BIGINT > ?"
+        == "(json_extract_string(\"metadata\", '$.level1.level2.level3.value'))::DOUBLE > ?"
     )
     assert params == [10]
 

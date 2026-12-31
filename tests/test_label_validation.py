@@ -3,7 +3,7 @@
 import json
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 import pytest
@@ -720,3 +720,64 @@ def test_partial_label_metrics(tmp_path: Path) -> None:
     metrics = validation.metrics
     assert metrics is not None
     assert (metrics.tp, metrics.fp, metrics.tn, metrics.fn) == (1, 0, 1, 0)
+
+
+class _LabelOnlyFinding(BaseModel):
+    category: Literal["misconfiguration", "tool_error"] = Field(
+        alias="label", description="Category."
+    )
+    reason: str = Field(alias="explanation", description="Reason.")
+
+
+@pytest.mark.parametrize("expected", [True, False])
+@pytest.mark.parametrize("context_window", [None, 600])
+def test_finding_with_only_label_and_explanation_counts(
+    context_window: int | None, expected: bool, tmp_path: Path
+) -> None:
+    calls = 0
+
+    def reply(*args: object) -> ModelOutput:
+        nonlocal calls
+        calls += 1
+        return ModelOutput.for_tool_call(
+            "mockllm/model",
+            "answer",
+            {"results": [{"category": "tool_error", "reason": "It failed."}]},
+        )
+
+    transcript_id = "2CZEXfodrBdbT2sJDevGfs"  # long enough to split at 600
+    status = scan(
+        [
+            llm_scanner(
+                question="Report any issues.",
+                answer=AnswerStructured(type=list[_LabelOnlyFinding]),
+                name="lint",
+                model=get_model("mockllm/model", custom_outputs=reply, memoize=False),
+                context_window=context_window,
+            )
+        ],
+        transcripts=transcripts_from(
+            str(next(LOGS_DIR.glob("*_theory-of-mind_*.eval")))
+        ).where(columns.transcript_id == transcript_id),
+        validation=ValidationSet(
+            cases=[
+                ValidationCase(
+                    id=transcript_id,
+                    labels={"tool_error": expected, "misconfiguration": False},
+                )
+            ]
+        ),
+        scans=str(tmp_path),
+        display="none",
+        max_processes=1,
+        fail_on_error=True,
+    )
+
+    assert status.complete
+    summary = status.summary.scanners["lint"]
+    assert summary.results == calls
+    assert summary.validation is not None
+    metrics = summary.validation.metrics
+    assert metrics is not None
+    assert (metrics.tp, metrics.fp) == ((1, 0) if expected else (0, 1))
+    assert (metrics.tn, metrics.fn) == (1, 0)

@@ -348,7 +348,7 @@ The value passed to `value_to_float` depends on the answer type:
 | string | The answer text (str) |
 | label (single) | The letter selected (e.g., `"A"`, `"B"`) |
 | label (multiple) | Not supported. |
-| `AnswerStructured` | The field with `alias="value"`, or the full object if no value field |
+| `AnswerStructured` | The field with `alias="value"`, or the full object if no value field (`True` for a list item that has only a label and an explanation) |
 
 : {tbl-colwidths=\[35,65\]}
 

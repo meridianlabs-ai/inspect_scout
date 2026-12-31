@@ -24,7 +24,6 @@ from .hydrate import hydrate_nested_tool_events
 from .reducer import (
     ATTACHMENT_PREFIX,
     ATTACHMENT_PREFIX_LEN,
-    ATTACHMENT_REF_LEN,
     ATTACHMENTS_PREFIX,
     CALL_POOL_ITEM_PREFIX,
     EVENTS_DATA_CALLS_ITEM_PREFIX,
@@ -557,7 +556,7 @@ def _resolve_attachments(
         field, and inspect_ai reads refs back with `startswith`. Substituting
         one found mid-string would rewrite author-written text.
         """
-        if len(text) != ATTACHMENT_REF_LEN or not text.startswith(ATTACHMENT_PREFIX):
+        if not text.startswith(ATTACHMENT_PREFIX):
             return text
         return attachments.get(text[ATTACHMENT_PREFIX_LEN:], text)
 

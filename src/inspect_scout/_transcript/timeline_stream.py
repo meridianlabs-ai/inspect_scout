@@ -37,10 +37,9 @@ transient -- never serialized into results or sent to the viewer.
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING, AsyncIterator, Literal
+from typing import TYPE_CHECKING, AsyncIterator, Literal, assert_never
 
 from inspect_ai.event import (
-    CompactionEvent,
     Event,
     ModelEvent,
     TimelineEvent,
@@ -59,7 +58,11 @@ from inspect_ai.model import (
     Model,
 )
 
-from inspect_scout._transcript.messages import _compaction_failed, _region_boundary
+from inspect_scout._transcript.messages import (
+    _FullSegment,
+    _plan_span_compaction,
+    _TrimPrefix,
+)
 from inspect_scout._transcript.timeline import (
     TimelineMessages,
     _walk_spans,
@@ -275,10 +278,9 @@ def _needed_uuids_for_span(
 ) -> set[str]:
     """Select the ModelEvents whose content `span_messages` reads for one span.
 
-    Mirrors `span_messages` (`_transcript/messages.py`) in merge mode, so the
-    returned set is exactly the ModelEvents whose ``input``/``output`` that
-    function touches for ``compaction``. Any change to `span_messages`' kept-
-    region logic must be mirrored here.
+    Consumes `_plan_span_compaction` (`_transcript/messages.py`) directly so
+    the returned set matches the ModelEvents whose ``input``/``output``
+    `span_conversation` touches for ``compaction``.
 
     Args:
         span_events: A span's DIRECT events, in order (non-Model/Compaction
@@ -289,67 +291,16 @@ def _needed_uuids_for_span(
         The set of selected ModelEvent uuids. Raises
         ``_StubSkeletonUnsupported`` if any selected ModelEvent lacks a uuid.
     """
-    model_events = [e for e in span_events if isinstance(e, ModelEvent)]
-    if not model_events:
-        return set()
-
-    n: int | None
-    if compaction == "last":
-        n = 1
-    elif compaction == "all":
-        n = None
-    else:
-        n = compaction
-
-    if n == 1:
-        return {_require_uuid(model_events[-1])}
-
-    # Slice to the last n regions. The CompactionEvent at cut_index is
-    # INCLUDED in the slice, matching span_messages.
-    events = [
-        event
-        for event in span_events
-        if not (isinstance(event, CompactionEvent) and _compaction_failed(event))
-    ]
-    if n is not None:
-        compaction_indices = [
-            i for i, event in enumerate(events) if _region_boundary(event, split=False)
-        ]
-        num_regions = len(compaction_indices) + 1
-        if n < num_regions:
-            cut_index = compaction_indices[-(n)]
-            events = events[cut_index:]
-
-    # Replay the merge loop, collecting the ModelEvents whose content is read.
     needed: set[str] = set()
-    current: list[ModelEvent] = []
-    pending_trim_pre: ModelEvent | None = None
-
-    for event in events:
-        if isinstance(event, ModelEvent):
-            if pending_trim_pre is not None:
-                # `_trim_prefix` reads both the pre-trim event's and this first
-                # post-trim event's input at this consumption point.
-                needed.add(_require_uuid(pending_trim_pre))
+    for step in _plan_span_compaction(span_events, compaction):
+        match step:
+            case _TrimPrefix(pre=pre, post=post):
+                needed.add(_require_uuid(pre))
+                needed.add(_require_uuid(post))
+            case _FullSegment(event=event):
                 needed.add(_require_uuid(event))
-                pending_trim_pre = None
-            current.append(event)
-        elif isinstance(event, CompactionEvent):
-            if event.type == "summary":
-                if current:
-                    needed.add(_require_uuid(current[-1]))
-                current = []
-            elif event.type == "trim":
-                if current:
-                    # Needed only if a later ModelEvent consumes it (mirrors
-                    # span_messages' pending_trim_pre_input logic).
-                    pending_trim_pre = current[-1]
-                current = []
-            # edit: transparent, keep accumulating.
-
-    if current:
-        needed.add(_require_uuid(current[-1]))
-
+            case _:
+                assert_never(step)
     return needed
 
 
@@ -362,8 +313,8 @@ def needed_model_event_uuids(
 ) -> set[str]:
     """Select every ModelEvent whose content the scanning path reads.
 
-    Walks scannable spans like ``timeline_messages`` and, per span, mirrors
-    ``span_messages``' kept-region logic over the span's direct events. The
+    Walks scannable spans like ``timeline_messages`` and, per span, runs
+    ``_plan_span_compaction`` over the span's direct events. The
     union across spans is the set of events whose full content pass 2 must
     substitute back into the stub skeleton.
 

@@ -872,6 +872,21 @@ def _overflow_events() -> list[Event]:
     ]
 
 
+def _no_choices_before_trim_events() -> list[Event]:
+    """The last model call before the trim has an output with no choices."""
+    m1 = _make_calling_event([_sys, _user1], "c1", uuid="m1")
+    conversation = [*m1.input, m1.output.message, _make_result_message("c1")]
+    empty = _make_model_event(conversation, uuid="m2")
+    empty.output = ModelOutput(model="test")
+    return [
+        m1,
+        _make_result_event("c1"),
+        empty,
+        _make_compaction_event("trim"),
+        _make_model_event(conversation, uuid="m3", output_id="out-m3"),
+    ]
+
+
 def _memory_kept_by_two_trims_events() -> list[Event]:
     """The first trim clears a `memory` call, and the second trim keeps it."""
     m1 = _make_calling_event([_sys, _user1], "c1", uuid="m1")
@@ -1017,6 +1032,15 @@ def _memory_kept_by_two_trims_events() -> list[Event]:
             "all",
             ["sys-1", "u-1", "out-m1", "msg-c1", "good"],
             id="output_discarded_on_overflow",
+        ),
+        *(
+            pytest.param(
+                _no_choices_before_trim_events(),
+                compaction,
+                ["sys-1", "u-1", "out-m1", "msg-c1", "out-m3"],
+                id=f"no_choices_before_trim_{compaction}",
+            )
+            for compaction in ("all", 2)
         ),
     ],
 )

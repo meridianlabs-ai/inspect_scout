@@ -722,7 +722,7 @@ def _conversation(segment: _FullSegment) -> list[ChatMessage]:
     event = segment.event
     messages = (
         list(event.input)
-        if event.output.stop_reason == "model_length"
+        if event.output.choices and event.output.stop_reason == "model_length"
         else _segment_messages(event)
     )
     answers = _later_answers(event, messages, segment.tool_events)

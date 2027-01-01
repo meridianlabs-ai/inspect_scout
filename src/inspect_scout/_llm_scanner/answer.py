@@ -117,11 +117,37 @@ class Answer(Protocol):
         ...
 
 
+def _answer_from_dict(answer: dict[str, Any]) -> Answer:
+    """Convert a dict answer (as passed from scan job YAML/JSON) to an Answer object.
+
+    Handles ``{"labels": ["a", "b"]}`` (with optional ``"allow_none": bool``) for
+    multi-label answers.
+
+    Raises:
+        TypeError: If the dict format is not recognised.
+    """
+    valid_keys = {"labels", "allow_none"}
+    unknown = set(answer) - valid_keys
+    labels = answer.get("labels")
+    allow_none = answer.get("allow_none", False)
+    if unknown or not isinstance(labels, list) or not isinstance(allow_none, bool):
+        raise TypeError(
+            f"Unrecognised answer dict format: {answer!r}. "
+            'Expected {"labels": [...]} (with optional "allow_none": bool).'
+        )
+    return _LabelsAnswer(
+        labels=labels,
+        multi_classification=True,
+        allow_none=allow_none,
+    )
+
+
 def answer_from_argument(
     answer: Literal["boolean", "numeric", "string"]
     | list[str]
     | AnswerMultiLabel
-    | AnswerStructured[Any],
+    | AnswerStructured[Any]
+    | dict[str, Any],
 ) -> Answer:
     match answer:
         case "boolean":
@@ -138,6 +164,8 @@ def answer_from_argument(
                 multi_classification=True,
                 allow_none=answer.allow_none,
             )
+        case dict():
+            return _answer_from_dict(answer)
         case _:
             return _StructuredAnswer(answer)
 

@@ -647,3 +647,50 @@ def test_parse_references() -> None:
     assert len(result.references) == 2
     assert result.references[0].cite == "[M1]"
     assert result.references[1].cite == "[M3]"
+
+
+# ---------------------------------------------------------------------------
+# _answer_from_dict / _transcript_content_from_dict tests
+# ---------------------------------------------------------------------------
+
+
+def test_answer_from_argument_dict_labels() -> None:
+    from inspect_scout._llm_scanner.answer import _LabelsAnswer, answer_from_argument
+
+    result = answer_from_argument({"labels": ["billing", "bug report"]})
+    assert isinstance(result, _LabelsAnswer)
+    assert result.labels == ["billing", "bug report"]
+    assert result.multi_classification is True
+    assert result.allow_none is False
+
+
+def test_answer_from_argument_dict_labels_allow_none() -> None:
+    from inspect_scout._llm_scanner.answer import _LabelsAnswer, answer_from_argument
+
+    result = answer_from_argument({"labels": ["billing", "bug report"], "allow_none": True})
+    assert isinstance(result, _LabelsAnswer)
+    assert result.allow_none is True
+
+
+def test_answer_from_argument_dict_unrecognized_raises() -> None:
+    from inspect_scout._llm_scanner.answer import answer_from_argument
+
+    with pytest.raises(TypeError, match="Unrecognised answer dict format"):
+        answer_from_argument({"unknown_key": "value"})
+    with pytest.raises(TypeError, match="Unrecognised answer dict format"):
+        answer_from_argument({"labels": ["a"], "extra": 1})
+    with pytest.raises(TypeError, match="Unrecognised answer dict format"):
+        answer_from_argument({"boolean": True})
+
+
+def test_transcript_content_from_dict_valid_and_unknown() -> None:
+    from inspect_scout._scanner.extract import _transcript_content_from_dict
+    from inspect_scout._transcript.types import TranscriptContent
+
+    result = _transcript_content_from_dict({"messages": "all"})
+    assert isinstance(result, TranscriptContent)
+    assert result.messages == "all"
+    assert result.events is None
+
+    with pytest.raises(TypeError, match="Unknown content options"):
+        _transcript_content_from_dict({"unknown_key": "value"})

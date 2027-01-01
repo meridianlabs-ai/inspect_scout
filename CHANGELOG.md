@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.7.7](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.6...0.7.7) (2027-01-01)
+
+
+### Bug Fixes
+
+* a scout.yaml model no longer discards the scan job's generate_config ([#1085](https://github.com/meridianlabs-ai/inspect_scout/issues/1085)) ([4182136](https://github.com/meridianlabs-ai/inspect_scout/commit/4182136b2618bf185b91480fe19dfc5f9a007a5b))
+* attachment refs stay unresolved when their id is not 32 hex characters ([#950](https://github.com/meridianlabs-ai/inspect_scout/issues/950)) ([2cc9c74](https://github.com/meridianlabs-ai/inspect_scout/commit/2cc9c7492b9bb80e5610e606848236de76e6f401))
+* avoid reusing the project model’s URL and arguments when switching models ([#1091](https://github.com/meridianlabs-ai/inspect_scout/issues/1091)) ([46ef98e](https://github.com/meridianlabs-ai/inspect_scout/commit/46ef98efb74851793003669deae014d06d4e3d7b))
+* compare JSON fields with whole-number filters without rounding ([#1095](https://github.com/meridianlabs-ai/inspect_scout/issues/1095)) ([7ee1f7d](https://github.com/meridianlabs-ai/inspect_scout/commit/7ee1f7da6b1ce1a6222b80c13aeea72afd3860e4))
+* count list findings that only have a label and an explanation ([#1099](https://github.com/meridianlabs-ai/inspect_scout/issues/1099)) ([c755907](https://github.com/meridianlabs-ai/inspect_scout/commit/c755907a821249acbd2a931933b94f089d8e7ab1))
+* keep tool results that no later model call saw ([#1103](https://github.com/meridianlabs-ai/inspect_scout/issues/1103)) ([c059562](https://github.com/meridianlabs-ai/inspect_scout/commit/c0595627526c5d7084ba091c0ca88169aba7e4bf))
+* scout view filter code preserves BETWEEN and NOT BETWEEN bounds ([#1086](https://github.com/meridianlabs-ai/inspect_scout/issues/1086)) ([70fde95](https://github.com/meridianlabs-ai/inspect_scout/commit/70fde958181ce288dcfba3d22b7e18503639512f))
+
 ## [0.7.6](https://github.com/meridianlabs-ai/inspect_scout/compare/0.7.5...0.7.6) (2026-12-30)
 
 

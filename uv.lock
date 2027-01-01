@@ -2054,7 +2054,7 @@ requires-dist = [
     { name = "ijson", specifier = ">=3.2.0" },
     { name = "importlib-metadata" },
     { name = "inspect-ai", specifier = ">=0.3.295" },
-    { name = "inspect-swe", specifier = ">=0.3.6" },
+    { name = "inspect-swe", specifier = ">=0.3.7" },
     { name = "jinja2", specifier = ">=3.0.0" },
     { name = "jsonlines", specifier = ">=3.0.0" },
     { name = "jsonschema", specifier = ">3.1.1" },

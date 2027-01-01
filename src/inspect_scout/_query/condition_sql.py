@@ -27,6 +27,11 @@ if TYPE_CHECKING:
     import duckdb
 
 
+# SQLite LIKE folds ASCII case. Escape literal GLOB syntax in the same pass
+# that translates SQL wildcards so the new wildcards stay active.
+_LIKE_TO_GLOB = str.maketrans({"*": "[*]", "?": "[?]", "[": "[[]", "%": "*", "_": "?"})
+
+
 class ConditionSQLError(ValueError):
     """Base exception for condition SQL errors."""
 
@@ -311,6 +316,13 @@ def _build_condition_sql(
             p1 = _get_condition_placeholder(param_offset, dialect)
             p2 = _get_condition_placeholder(param_offset + 1, dialect)
             return f"{column} NOT BETWEEN {p1} AND {p2}", list(condition.params)
+        elif (
+            dialect == "sqlite"
+            and condition.operator in (Operator.LIKE, Operator.NOT_LIKE)
+            and isinstance(condition.right, str)
+        ):
+            operator = "GLOB" if condition.operator == Operator.LIKE else "NOT GLOB"
+            return f"{column} {operator} ?", [condition.right.translate(_LIKE_TO_GLOB)]
         elif condition.operator == Operator.ILIKE:
             placeholder = _get_condition_placeholder(param_offset, dialect)
             if dialect == "postgres":

@@ -441,8 +441,8 @@ def agentic_events(*, big_payload: str = "x" * 200) -> list[Event]:
     # --- compaction: "trim" with ModelEvents before/after (exercises the
     # trim-first-event rule).
     #
-    # `_trim_prefix` (messages.py) reconstructs the messages a trim dropped by
-    # comparing the pre-trim conversation with the post-trim input. Here
+    # `_align_trim` (messages.py) reconstructs the messages a trim dropped by
+    # aligning the pre-trim conversation with the post-trim input. Here
     # `trim-shared` is in both, and `User("trim-dropped")` is a distinctive
     # marker of a dropped message that tests can assert on. Both events still carry `System("MAIN")` so
     # `_get_system_prompt_for_event` classification matches their siblings.

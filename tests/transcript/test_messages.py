@@ -308,7 +308,7 @@ def test_trim_empty_prefix() -> None:
 
 
 def test_trim_prefix_id_matching() -> None:
-    """Trim prefix is found via message id matching."""
+    """A trim that drops the first messages of the conversation."""
     a = ChatMessageUser(content="Message A", id="id-a")
     b = ChatMessageUser(content="Message B", id="id-b")
     c = ChatMessageUser(content="Message C", id="id-c")
@@ -1216,6 +1216,132 @@ async def test_messages_a_trim_kept_are_shown_when_calls_reuse_an_id() -> None:
         *["sys-1", "u-1", "out-m1", "msg-1", "out-m2", "msg-2", "out-m3", "msg-3"],
         *["out-m4", "msg-4", "out-m5"],
     ]
+
+
+def _as_logged_by_0_3_289(messages: Sequence[ChatMessage]) -> list[ChatMessage]:
+    """inspect_ai 0.3.210 to 0.3.289 read input messages back with one ID per content."""
+    return [m.model_copy(update={"id": f"{m.role}: {m.text}"}) for m in messages]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("calls", [[], ["call_0"]], ids=["replies", "reused_call"])
+async def test_messages_a_trim_dropped_are_kept_when_messages_share_an_id(
+    calls: list[str],
+) -> None:
+    """Eight identical turns, trimmed after every third, where messages share an ID.
+
+    A turn is a reply and a prompt to continue, or a call and its result.
+    """
+    conversation: list[ChatMessage] = [_sys, _user1]
+    model_input = list(conversation)
+    events: list[Event] = []
+    for n in range(1, 9):
+        event = _make_calling_event(
+            _as_logged_by_0_3_289(model_input), *calls, uuid=f"m{n}"
+        )
+        event.output.message.content = "working"
+        events.append(event)
+        if calls:
+            events.append(_make_result_event("call_0", message_id=f"msg-{n}"))
+            answer: ChatMessage = _make_result_message("call_0", id=f"msg-{n}")
+        else:
+            answer = ChatMessageUser(content="go on", id=f"go-{n}")
+        conversation += [event.output.message, answer]
+        model_input += [event.output.message, answer]
+        if n % 3 == 0:
+            model_input = await trim_messages(model_input, preserve=0.5)
+            events.append(_make_compaction_event("trim"))
+    last = _make_calling_event(_as_logged_by_0_3_289(model_input), uuid="m9")
+
+    result = span_messages([*events, last])
+
+    assert [m.text for m in result] == [
+        m.text for m in [*conversation, last.output.message]
+    ]
+
+
+def _rebuilt_image_events() -> list[Event]:
+    """A trim keeps an image message that each model call rebuilt under a new ID.
+
+    Inspect 0.3.189 and older moved an image out of a tool result this way.
+    """
+
+    def image(uuid: str) -> ChatMessage:
+        return ChatMessageUser(content=[*_image], id=f"image-{uuid}")
+
+    m1 = _make_calling_event([_sys, _user1], "c1", uuid="m1")
+    m2 = _make_calling_event(
+        [*m1.input, m1.output.message, _make_result_message("c1")], "s1", uuid="m2"
+    )
+    turn: list[ChatMessage] = [m2.output.message, _make_result_message("s1")]
+    m3 = _make_calling_event([*m2.input, *turn, image("m3")], "c3", uuid="m3")
+    kept = [*turn, image("m4"), m3.output.message, _make_result_message("c3")]
+    events: list[Event] = [m1, _make_result_event("c1"), m2, _make_result_event("s1")]
+    events += [m3, _make_result_event("c3"), _make_compaction_event("trim")]
+    return [*events, _make_calling_event([_sys, _user1, *kept], uuid="m4")]
+
+
+def _renamed_call_events(keep: bool) -> list[Event]:
+    """Inspect's agent bridge gives the call before a trim a new ID.
+
+    The output has the model's ID, and `agent_tool_call_ids` the one the agent
+    received. The trim keeps that turn, or drops it.
+    """
+    m1 = _make_calling_event([_sys, _user1], "c1", uuid="m1")
+    m2 = _make_calling_event(
+        [*m1.input, m1.output.message, _make_result_message("c1")], "c1", uuid="m2"
+    )
+    m2.agent_tool_call_ids = ["fresh"]
+    received = m2.output.message.model_copy(
+        update={
+            "id": "out-m2-agent",
+            "tool_calls": [ToolCall(id="fresh", function="bash", arguments={})],
+        }
+    )
+    turn = [received, _make_result_message("fresh")] if keep else [_user2]
+    events: list[Event] = [m1, _make_result_event("c1"), m2]
+    events += [_make_result_event("fresh"), _make_compaction_event("trim")]
+    return [*events, _make_calling_event([_sys, _user1, *turn], uuid="m3")]
+
+
+@pytest.mark.parametrize(
+    "events,expected",
+    [
+        pytest.param(
+            _rebuilt_image_events(),
+            ["sys-1", "u-1", "out-m1", "msg-c1", "out-m2", "msg-s1", "image"]
+            + ["out-m3", "msg-c3", "out-m4"],
+            id="image_rebuilt_on_each_call",
+        ),
+        pytest.param(
+            _renamed_call_events(keep=True),
+            ["sys-1", "u-1", "out-m1", "msg-c1", "out-m2", "msg-fresh", "out-m3"],
+            id="renamed_call_kept",
+        ),
+        pytest.param(
+            _renamed_call_events(keep=False),
+            ["sys-1", "u-1", "out-m1", "msg-c1", "out-m2", "msg-fresh", "u-2"]
+            + ["out-m3"],
+            id="renamed_call_dropped",
+        ),
+    ],
+)
+def test_message_a_trim_kept_under_another_id_appears_once(
+    events: list[Event], expected: list[str]
+) -> None:
+    result = span_messages(events)
+
+    assert [
+        "image" if (m.id or "").startswith("image-") else m.id for m in result
+    ] == expected
+    answered = [m.tool_call_id for m in result if isinstance(m, ChatMessageTool)]
+    called = [
+        call.id
+        for m in result
+        if isinstance(m, ChatMessageAssistant)
+        for call in m.tool_calls or []
+    ]
+    assert answered == called
 
 
 @pytest.mark.parametrize("compaction", ["last", 1])

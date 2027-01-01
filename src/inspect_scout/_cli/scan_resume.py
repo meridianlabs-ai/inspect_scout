@@ -3,14 +3,13 @@ from typing import Any
 import click
 from click.core import ParameterSource
 from inspect_ai._cli.util import parse_cli_config, parse_model_role_bindings
-from inspect_ai._util.generate_config_args import parse_extra_headers
 from inspect_ai.model import GenerateConfig, ModelConfig
 from typing_extensions import Unpack
 
 from inspect_scout._scan import scan_resume
 
 from .common import CommonOptions, common_options, process_common_options
-from .scan import scan_command
+from .scan import _NOT_SHOWN, extra_headers_from_option, scan_command
 
 
 # these options supply credentials, so unlike on `scout scan` they are not
@@ -59,10 +58,11 @@ def scan_resume_command(
     # before `resume`
     if ctx.parent and any(
         ctx.parent.get_parameter_source(name) == ParameterSource.COMMANDLINE
-        for name in ("m", "model_config", "model_role")
+        for name in ("m", "model_config", "extra_headers", "model_role")
     ):
         raise click.UsageError(
-            "Pass -M, --model-config and --model-role after `resume`.", ctx
+            "Pass -M, --model-config, --extra-headers and --model-role after `resume`.",
+            ctx,
         )
 
     status = scan_resume(
@@ -70,7 +70,7 @@ def scan_resume_command(
         log_level=common["log_level"],
         fail_on_error=common["fail_on_error"],
         model_args=_model_args(ctx, m, model_config),
-        extra_headers=_extra_headers(ctx, extra_headers),
+        extra_headers=extra_headers_from_option(ctx, extra_headers),
         model_roles=_model_roles(ctx, model_role),
     )
 
@@ -78,10 +78,6 @@ def scan_resume_command(
     # didn't complete cleanly
     if common["fail_on_error"] and not status.complete:
         ctx.exit(1)
-
-
-# the values are credentials, and the errors of the parsers quote their input
-_NOT_SHOWN = "The value is not shown because it can hold credentials."
 
 
 def _model_args(
@@ -93,19 +89,6 @@ def _model_args(
         raise click.UsageError(
             "Could not read the model arguments: pass -M arg=value, or "
             f"--model-config with a YAML or JSON file that holds a mapping. {_NOT_SHOWN}",
-            ctx,
-        ) from None
-
-
-def _extra_headers(
-    ctx: click.Context, extra_headers: str | None
-) -> dict[str, str] | None:
-    try:
-        return parse_extra_headers(extra_headers) if extra_headers else None
-    except Exception:
-        raise click.UsageError(
-            "Could not read --extra-headers: pass a JSON or YAML mapping of header "
-            f'names to text values, e.g. \'{{"X-Api-Key": "value"}}\'. {_NOT_SHOWN}',
             ctx,
         ) from None
 

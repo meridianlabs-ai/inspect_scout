@@ -348,7 +348,7 @@ The value passed to `value_to_float` depends on the answer type:
 | string | The answer text (str) |
 | label (single) | The letter selected (e.g., `"A"`, `"B"`) |
 | label (multiple) | Not supported. |
-| `AnswerStructured` | The field with `alias="value"`, or the full object if no value field |
+| `AnswerStructured` | The field with `alias="value"`, or the full object if no value field (`True` for a list item that has only a label and an explanation) |
 
 : {tbl-colwidths=\[35,65\]}
 
@@ -409,7 +409,7 @@ Use the `context_window` option of `llm_scanner()` to set a custom threshold (ag
 
 ### Compaction
 
-During long-running agent tasks, the agent framework may _compact_ the conversation history—summarizing, trimming, or editing it—to stay within the model's context window. These compaction events create natural boundaries in the message history.
+During long-running agent tasks, the agent framework may _compact_ the conversation history—summarizing, trimming, or editing it—to stay within the model's context window. Summaries and trims create natural boundaries in the message history; edits and failed compactions do not.
 
 The `compaction` parameter controls how `llm_scanner()` handles these boundaries when extracting messages to scan:
 

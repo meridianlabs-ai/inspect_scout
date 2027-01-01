@@ -14,6 +14,7 @@ from typing_extensions import TypeVar
 
 from inspect_scout._scanner.types import ScannerInput, ScannerInputNames
 from inspect_scout._transcript.types import Transcript
+from inspect_scout._util import constants as constants_mod
 from inspect_scout._util._json import to_json_bytes_compact, to_json_str_compact
 
 # Reference comes from inspect_ai; __all__ marks it re-exported for strict mypy.
@@ -107,6 +108,13 @@ class ResultValidation(BaseModel):
     """The predicate used for validation (e.g., 'eq', 'gte', 'contains')."""
     split: str | None = Field(default=None)
     """The split the validation case belongs to (e.g., 'dev', 'test')."""
+    errored: bool = Field(default=False)
+    """The scan raised before this case could be validated.
+
+    `valid` is then not a verdict: the case is counted in
+    `ValidationMetrics.errored` (once per key for a dict target) and left out
+    of the confusion matrix.
+    """
 
 
 class SerializedTranscript(BaseModel):
@@ -139,9 +147,16 @@ class SerializedTranscript(BaseModel):
     `input` whose row carries an `input_data`."""
 
 
-ReportInput = ScannerInput | SerializedTranscript
-"""What a `ResultReport` may carry: a live scanner input, or -- for spooled
-transcript handles -- pre-serialized column values.
+class ReferenceTranscript(BaseModel):
+    """A transcript recorded by reference instead of copied into the row."""
+
+    content_json: str
+    """The content filters that read the scanner's input back from the source."""
+
+
+ReportInput = ScannerInput | SerializedTranscript | ReferenceTranscript
+"""What a `ResultReport` may carry: a live scanner input, pre-serialized column
+values (spooled transcript handles), or a reference recorded instead of a copy.
 
 Deliberately NOT part of `ScannerInput`: that alias is public API, bounds
 `Loader[T]` and the `@scanner` type parameter, and drives the OpenAPI schema.
@@ -156,6 +171,11 @@ class ResultReport(BaseModel):
     input_ids: list[str]
 
     input: ReportInput
+
+    input_reference: ReferenceTranscript | None = None
+    """Recorded in place of a transcript `input` that is too large for a
+    parquet cell. None when reading the source would not reproduce the input
+    (a custom loader's transcript): the row then records no input."""
 
     result: Result | None
 
@@ -176,9 +196,43 @@ class ResultReport(BaseModel):
         # input (transcript, event, or message)
         columns["input_type"] = self.input_type
         columns["input_ids"] = json.dumps(self.input_ids)
-        columns["input"], columns["input_data"] = _serialize_input(
-            self.input, self.input_type, pool_dedup=pool_dedup
+        input_cell: bytes | bytearray | None = None
+        data_cell: bytes | bytearray | None = None
+        reference: ReferenceTranscript | None
+        if isinstance(self.input, ReferenceTranscript):
+            reference = self.input
+        else:
+            reference = None
+            input_cell, data_cell = _serialize_input(
+                self.input, self.input_type, pool_dedup=pool_dedup
+            )
+            size = max(len(input_cell), len(data_cell or b""))
+            if size > constants_mod.RECORD_CELL_MAX_BYTES and isinstance(
+                self.input, Transcript
+            ):
+                # Serialized in the parent (materialized sources), so the
+                # spool-side guard never saw it.
+                reference = self.input_reference
+                logger.warning(
+                    "Transcript %s: serialized input is %d bytes, over the "
+                    "parquet cell cap; recording %s.",
+                    self.input.transcript_id,
+                    size,
+                    "a reference to the source"
+                    if reference
+                    else "no input (the source would not reproduce it)",
+                )
+                input_cell = data_cell = None
+        columns["input"] = input_cell
+        columns["input_data"] = data_cell
+        columns["input_storage"] = (
+            "inline"
+            if input_cell is not None
+            else "reference"
+            if reference is not None
+            else "unavailable"
         )
+        columns["input_content"] = reference.content_json if reference else None
 
         if self.result is not None:
             # result
@@ -250,7 +304,12 @@ class ResultReport(BaseModel):
         # report validation
         if self.validation is not None:
             columns["validation_target"] = to_json_str_compact(self.validation.target)
-            columns["validation_result"] = to_json_str_compact(self.validation.valid)
+            # an errored case keeps its target but has no verdict to record
+            columns["validation_result"] = (
+                None
+                if self.validation.errored
+                else to_json_str_compact(self.validation.valid)
+            )
             columns["validation_predicate"] = self.validation.predicate
             columns["validation_split"] = self.validation.split
             if isinstance(self.validation.valid, dict):

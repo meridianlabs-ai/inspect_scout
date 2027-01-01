@@ -33,6 +33,17 @@ scout view
 
 To show model output as plain text when you're reviewing content from models you don't trust, see [Untrusted Content](projects.qmd#untrusted-content).
 
+To read results in the terminal, pass the scan directory to `scout scan results`. Use `--scanner` to select one scanner. The text table shortens long cells with `...`. Use `--json` for full values.
+
+The JSON output includes the scan location (`location`), whether the scan finished (`complete`), and a `scanners` object mapping scanner names to arrays of rows, even when you select just one scanner.
+
+```bash
+scout scan results scans/scan_id=3ibJe9cg7eM5zo3h5Hpbr8
+scout scan results scans/scan_id=3ibJe9cg7eM5zo3h5Hpbr8 --scanner deception --json
+```
+
+The command uses the default columns from `scan_results_df()`, which omit `input`, `input_data`, and `scan_events`. To include those columns in Python, use `scan_results_df(scan_location, exclude_columns=[])`.
+
 To get programmatic access to the results, pass the scan directory to the `scan_results_df()` function:
 
 ``` python

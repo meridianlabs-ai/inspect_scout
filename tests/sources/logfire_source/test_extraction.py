@@ -1,11 +1,19 @@
 """Tests for Logfire data extraction."""
 
 import json
+import subprocess
 import sys
 from typing import Any
 
 import pytest
-from inspect_ai.model import ChatMessageAssistant, ChatMessageTool
+from inspect_ai.model import (
+    ChatMessageAssistant,
+    ChatMessageTool,
+    Content,
+    ContentDocument,
+    ContentImage,
+    ContentText,
+)
 from inspect_scout.sources._logfire.detection import Instrumentor
 from inspect_scout.sources._logfire.extraction import (
     extract_input_messages,
@@ -21,6 +29,70 @@ from .mocks import (
     create_openai_llm_span,
     create_openai_tools,
 )
+
+
+def _tool_round_trip_span(
+    system: str, response: Any = "Sunny", response_key: str = "response"
+) -> dict[str, Any]:
+    input_messages = [
+        {"role": "user", "parts": [{"type": "text", "content": "Weather?"}]},
+        {
+            "role": "assistant",
+            "parts": [
+                {
+                    "type": "tool_call",
+                    "id": "toolu_1",
+                    "name": "get_weather",
+                    "arguments": {"city": "Paris"},
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"type": "tool_call_response", "id": "toolu_1", response_key: response}
+            ],
+        },
+    ]
+    return {
+        "attributes": {
+            "gen_ai.system": system,
+            "request_data": {"model": "test-model"},
+            "gen_ai.input.messages": json.dumps(input_messages),
+        },
+        "otel_events": [],
+    }
+
+
+# Runs in a fresh interpreter: blocking openai after something else in the
+# process has imported it doesn't simulate an uninstalled SDK.
+_EXTRACT_ANTHROPIC_WITHOUT_OPENAI = """
+import asyncio, json, sys
+sys.path = json.loads(sys.argv[2])
+sys.modules["openai"] = None
+from inspect_scout.sources._logfire.detection import Instrumentor
+from inspect_scout.sources._logfire.extraction import extract_input_messages
+span = json.loads(sys.argv[1])
+messages = asyncio.run(extract_input_messages(span, Instrumentor.ANTHROPIC))
+print(json.dumps([m.role for m in messages]))
+"""
+
+
+def test_extract_anthropic_input_messages_without_openai_sdk() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _EXTRACT_ANTHROPIC_WITHOUT_OPENAI,
+            json.dumps(_tool_round_trip_span("anthropic")),
+            json.dumps(sys.path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == ["user", "assistant", "tool"]
 
 
 class TestExtractInputMessages:
@@ -79,43 +151,10 @@ class TestExtractInputMessages:
         ],
     )
     async def test_extract_from_input_messages_with_tool_call(
-        self,
-        system: str,
-        instrumentor: Instrumentor,
-        monkeypatch: pytest.MonkeyPatch,
+        self, system: str, instrumentor: Instrumentor
     ) -> None:
         """Extract a tool round trip from gen_ai.input.messages (semconv v2)."""
-        if instrumentor == Instrumentor.ANTHROPIC:
-            # Anthropic spans must import without the OpenAI SDK installed
-            monkeypatch.setitem(sys.modules, "openai", None)
-        input_messages = [
-            {"role": "user", "parts": [{"type": "text", "content": "Weather?"}]},
-            {
-                "role": "assistant",
-                "parts": [
-                    {
-                        "type": "tool_call",
-                        "id": "toolu_1",
-                        "name": "get_weather",
-                        "arguments": {"city": "Paris"},
-                    }
-                ],
-            },
-            {
-                "role": "user",
-                "parts": [
-                    {"type": "tool_call_response", "id": "toolu_1", "response": "Sunny"}
-                ],
-            },
-        ]
-        span: dict[str, Any] = {
-            "attributes": {
-                "gen_ai.system": system,
-                "request_data": {"model": "test-model"},
-                "gen_ai.input.messages": json.dumps(input_messages),
-            },
-            "otel_events": [],
-        }
+        span = _tool_round_trip_span(system)
         messages = await extract_input_messages(span, instrumentor)
 
         assert [m.role for m in messages] == ["user", "assistant", "tool"]
@@ -128,6 +167,133 @@ class TestExtractInputMessages:
         assert isinstance(tool, ChatMessageTool)
         assert tool.tool_call_id == "toolu_1"
         assert tool.text == "Sunny"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "response,expected",
+        [
+            pytest.param(
+                [{"type": "text", "content": "Sunny"}],
+                [ContentText(text="Sunny")],
+                id="text",
+            ),
+            pytest.param(
+                [
+                    {"type": "text", "content": "Screenshot"},
+                    {
+                        "type": "blob",
+                        "modality": "image",
+                        "content": "iVBORw0KGgo=",
+                        "mime_type": "image/png",
+                    },
+                ],
+                [
+                    ContentText(text="Screenshot"),
+                    ContentImage(image="data:image/png;base64,iVBORw0KGgo="),
+                ],
+                id="image",
+            ),
+            pytest.param(
+                [
+                    {
+                        "type": "blob",
+                        "modality": "document",
+                        "content": "JVBERi0=",
+                        "mime_type": "application/pdf",
+                    }
+                ],
+                [
+                    ContentDocument(
+                        document="data:application/pdf;base64,JVBERi0=",
+                        mime_type="application/pdf",
+                    )
+                ],
+                id="document",
+            ),
+            pytest.param(
+                [{"type": "uri", "modality": "image", "uri": "https://x.test/a.png"}],
+                [ContentImage(image="https://x.test/a.png")],
+                id="url",
+            ),
+            pytest.param(
+                [{"type": "file", "modality": "image", "file_id": "file_1"}],
+                [
+                    ContentText(
+                        text='{"type": "file", "modality": "image", "file_id": "file_1"}'
+                    )
+                ],
+                id="unknown-part",
+            ),
+            pytest.param(
+                [{"type": "uri", "modality": "image", "uri": 5}],
+                [ContentText(text='{"type": "uri", "modality": "image", "uri": 5}')],
+                id="malformed-uri",
+            ),
+            pytest.param(
+                [
+                    {
+                        "type": "blob",
+                        "modality": "image",
+                        "content": [105, 86],
+                        "mime_type": "image/png",
+                    }
+                ],
+                [
+                    ContentText(
+                        text='{"type": "blob", "modality": "image", '
+                        '"content": [105, 86], "mime_type": "image/png"}'
+                    )
+                ],
+                id="malformed-blob",
+            ),
+            pytest.param(
+                [{"type": "text", "content": "Sunny", "score": 1}],
+                [ContentText(text='{"type": "text", "content": "Sunny", "score": 1}')],
+                id="text-with-other-fields",
+            ),
+            pytest.param([], [], id="empty"),
+        ],
+    )
+    async def test_extract_anthropic_tool_result_parts(
+        self, response: list[dict[str, Any]], expected: list[Content]
+    ) -> None:
+        """An Anthropic tool result recorded as a list of parts keeps them."""
+        span = _tool_round_trip_span("anthropic", response)
+        messages = await extract_input_messages(span, Instrumentor.ANTHROPIC)
+
+        tool = messages[2]
+        assert isinstance(tool, ChatMessageTool)
+        assert tool.tool_call_id == "toolu_1"
+        assert tool.content == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "response_key,value",
+        [
+            pytest.param("response", ["red", "blue"], id="strings"),
+            pytest.param("response", [{"type": "fruit", "name": "fig"}], id="rows"),
+            pytest.param(
+                "response", [{"type": "text", "content": "red"}, "blue"], id="mixed"
+            ),
+            pytest.param("result", ["red", "blue"], id="pydantic-ai-strings"),
+            pytest.param(
+                "result",
+                [{"type": "text", "content": "red"}],
+                id="pydantic-ai-rows-like-parts",
+            ),
+            pytest.param("result", [], id="pydantic-ai-empty"),
+        ],
+    )
+    async def test_extract_anthropic_ordinary_list_result(
+        self, response_key: str, value: list[Any]
+    ) -> None:
+        """A list that isn't message parts stays one value (Pydantic AI on Claude)."""
+        span = _tool_round_trip_span("anthropic", value, response_key)
+        messages = await extract_input_messages(span, Instrumentor.ANTHROPIC)
+
+        tool = messages[2]
+        assert isinstance(tool, ChatMessageTool)
+        assert tool.content == str(value)
 
     @pytest.mark.asyncio
     async def test_empty_span_returns_empty_list(self) -> None:

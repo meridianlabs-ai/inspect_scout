@@ -45,12 +45,12 @@ from inspect_swe._claude_code._events.tree import (
 )
 from inspect_swe._claude_code._events.util import parse_timestamp as _parse_timestamp
 
+from .._util import get_source_uri, total_active_time
 from .client import (
     CLAUDE_CODE_SOURCE_TYPE,
     _find_sessions_in_directory,
     discover_session_files,
     get_project_path_from_file,
-    get_source_uri,
     peek_first_timestamp,
     peek_slug,
     read_jsonl_events,
@@ -123,25 +123,26 @@ async def claude_code(
             # Already handled as part of a merged slug group
             continue
 
-        if slug is not None and len(slug_groups.get(slug, [])) > 1:
-            # Multi-file slug group — merge and mark as processed
+        if slug is not None:
             processed_slugs.add(slug)
-            async for transcript in _merge_slug_group(slug_groups[slug], slug):
-                apply_edit_ids(transcript.events)
-                yield transcript
-                count += 1
-                if limit and count >= limit:
-                    return
+
+        if slug is not None and len(slug_groups.get(slug, [])) > 1:
+            transcripts = _merge_slug_group(slug_groups[slug], slug)
         else:
-            # Single file (no slug or only one file for this slug)
-            if slug is not None:
-                processed_slugs.add(slug)
-            async for transcript in _process_session_file(f):
-                apply_edit_ids(transcript.events)
-                yield transcript
-                count += 1
-                if limit and count >= limit:
-                    return
+            transcripts = _process_session_file(f)
+
+        async for transcript in transcripts:
+            apply_edit_ids(transcript.events)
+            # Replace the importer's clock after merging sessions and splitting
+            # on /clear so each output transcript has its own time origin.
+            if transcript.events:
+                start = min(event.timestamp for event in transcript.events)
+                for event in transcript.events:
+                    event.working_start = (event.timestamp - start).total_seconds()
+            yield transcript
+            count += 1
+            if limit and count >= limit:
+                return
 
 
 def _backfill_slug_groups(
@@ -303,8 +304,7 @@ def _merge_transcripts(transcripts: list["Transcript"], slug: str) -> "Transcrip
     timeline = timeline_build(merged_events)
     root = timeline.root
     if root.content:
-        wall_clock = (root.end_time() - root.start_time()).total_seconds()
-        total_time = wall_clock - root.idle_time()
+        total_time = total_active_time(root)
     else:
         total_time = sum(t.total_time for t in transcripts if t.total_time)
 
@@ -463,9 +463,7 @@ async def _create_transcript(
     metadata = extract_session_metadata(events)
     model_name = extract_model_name(events)
     total_tokens = sum_scout_tokens(scout_events)
-    root = timeline.root
-    wall_clock = (root.end_time() - root.start_time()).total_seconds()
-    total_time = wall_clock - root.idle_time()
+    total_time = total_active_time(timeline.root)
     first_timestamp = get_first_timestamp(events)
 
     # Get project path for task_set

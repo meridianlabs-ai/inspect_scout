@@ -9,6 +9,7 @@ from .info import info_command
 from .scan import scan_command
 from .scan_complete import scan_complete_command
 from .scan_list import scan_list_command
+from .scan_results import scan_results_command
 from .scan_resume import scan_resume_command
 from .scan_status import scan_status_command
 from .trace import trace_command
@@ -25,6 +26,7 @@ scout.add_command(scan_command)
 scan_command.add_command(scan_resume_command)
 scan_command.add_command(scan_complete_command)
 scan_command.add_command(scan_list_command)
+scan_command.add_command(scan_results_command)
 scan_command.add_command(scan_status_command)
 scout.add_command(import_command)
 scout.add_command(view_command)

@@ -1,6 +1,6 @@
 import inspect
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import wraps
 from pathlib import Path
 from typing import (
@@ -444,7 +444,9 @@ def scanner(
             # Allow scan functions to override content filters at runtime
             # (e.g. llm_scanner sets this when content= is passed)
             if hasattr(scanner_fn, SCANNER_CONTENT_ATTR):
-                override = getattr(scanner_fn, SCANNER_CONTENT_ATTR)
+                # Rebuilt: a filter assigned after construction is then
+                # converted as the constructor converts one.
+                override = replace(getattr(scanner_fn, SCANNER_CONTENT_ATTR))
                 if override.messages is not None:
                     inferred_messages = override.messages
                 if override.events is not None:

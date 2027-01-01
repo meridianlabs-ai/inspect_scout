@@ -6,6 +6,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from inspect_ai.log import read_eval_log, write_eval_log
 from inspect_scout._transcript.database.factory import transcripts_db, transcripts_view
 from inspect_scout._transcript.database.parquet import ParquetTranscriptsDB
 from inspect_scout._transcript.eval_log import (
@@ -29,6 +30,17 @@ def parquet_db_location(tmp_path: Path) -> Path:
     db_path = tmp_path / "parquet_db"
     db_path.mkdir()
     return db_path
+
+
+@pytest.mark.asyncio
+async def test_only_writable_database_creates_missing_location(tmp_path: Path) -> None:
+    location = tmp_path / "missing" / "database"
+    async with transcripts_view(str(location), source_type="database") as view:
+        assert [info async for info in view.select()] == []
+    assert not location.parent.exists()
+
+    async with transcripts_db(str(location)):
+        assert location.is_dir()
 
 
 def test_transcripts_view_returns_parquet_for_database(
@@ -76,6 +88,27 @@ def test_location_type_detects_eval_log_file() -> None:
     eval_files = _eval_log_files()
     assert eval_files, "expected fixture .eval files to exist"
     assert _location_type(str(eval_files[0])) == "eval_log"
+
+
+def test_a_directory_named_like_a_json_log_is_a_database(tmp_path: Path) -> None:
+    db_path = tmp_path / "archive.json"
+    db_path.mkdir()
+    assert isinstance(transcripts_db(str(db_path)), ParquetTranscriptsDB)
+
+
+@pytest.mark.asyncio
+async def test_transcripts_from_reads_a_json_format_eval_log(tmp_path: Path) -> None:
+    """A single `.json` path is an eval log, not a transcript database."""
+    source = _eval_log_files()[0]
+    log = read_eval_log(str(source))
+    assert log.samples
+    # Keep the timestamped name: a log listing ignores other `.json` files.
+    json_log = tmp_path / source.with_suffix(".json").name
+    write_eval_log(log, str(json_log))
+
+    async with transcripts_from(str(json_log)).reader() as reader:
+        ids = {info.transcript_id async for info in reader.index()}
+    assert ids == {sample.uuid for sample in log.samples}
 
 
 def test_location_type_detects_database_for_non_eval_file(tmp_path: Path) -> None:

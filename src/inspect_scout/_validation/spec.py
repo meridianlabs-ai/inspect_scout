@@ -119,6 +119,8 @@ def validation_sets_from_specs(
         raise PrerequisiteError(
             "Predicate overrides do not match custom validation predicates: "
             + ", ".join(sorted(unknown_overrides))
+            + ". Scanners with custom predicates: "
+            + (", ".join(sorted(custom_scanners)) or "none")
         )
 
     missing_overrides = {

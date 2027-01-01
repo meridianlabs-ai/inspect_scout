@@ -47,9 +47,11 @@ from shortuuid import uuid
 from ...._query.sql import quote_identifier
 from ...._util.duckdb import (
     escape_duckdb_glob,
+    fetch_one,
     generated_identifier,
     parquet_view,
     relation_columns,
+    to_arrow_table,
 )
 from ..schema import CONTENT_COLUMNS
 from .index_cache import get_index_cache_path, load_cached_index, save_index_cache
@@ -274,11 +276,12 @@ async def create_index(
         # If the same transcript_id exists in multiple data files (e.g., from
         # retried inserts after partial failures, or a session being
         # compacted), keep only one entry.
-        result = conn.execute(
+        result = to_arrow_table(
+            conn,
             _one_row_per_transcript(
                 f"(SELECT *{exclude_clause} FROM {quote_identifier(source_view)})"
-            )
-        ).fetch_arrow_table()
+            ),
+        )
 
     # Convert absolute filenames to relative paths (relative to database location)
     result = _make_filenames_relative(result, storage.location)
@@ -388,9 +391,7 @@ async def init_index_table(
         _delete_repeated_rows(conn, table_name)
 
     # Return row count
-    result = conn.execute(
-        f"SELECT COUNT(*) FROM {quote_identifier(table_name)}"
-    ).fetchone()
+    result = fetch_one(conn, f"SELECT COUNT(*) FROM {quote_identifier(table_name)}")
     row_count = result[0] if result else 0
 
     # For remote storage, save to cache
@@ -649,9 +650,9 @@ def _read_and_deduplicate_index_files(
     if len(idx_files) == 1:
         # Single file - no deduplication needed
         with parquet_view(conn, idx_files[0]) as source_view:
-            return conn.execute(
-                f"SELECT * FROM {quote_identifier(source_view)}"
-            ).fetch_arrow_table()
+            return to_arrow_table(
+                conn, f"SELECT * FROM {quote_identifier(source_view)}"
+            )
 
     # Unify the schemas in one bind that reads no rows, then insert each file by
     # name with its own statement: one SQL union over every file exceeds DuckDB
@@ -675,9 +676,7 @@ def _read_and_deduplicate_index_files(
                 [order, escape_duckdb_glob(path)],
             )
 
-        return conn.execute(
-            _one_row_per_transcript(merged_table, file_order)
-        ).fetch_arrow_table()
+        return to_arrow_table(conn, _one_row_per_transcript(merged_table, file_order))
     finally:
         conn.execute(f"DROP TABLE IF EXISTS {merged_table}")
 

@@ -358,8 +358,7 @@ def test_arrow_reader_streams_remote_filesystem(
     # remote-style filesystem that counts bytes read
     counter = {"bytes_read": 0}
     counting_fs = pafs.PyFileSystem(
-        # concrete at runtime; pyarrow stubs mark inherited methods abstract
-        pafs.FSSpecHandler(_CountingLocalFileSystem(counter))  # type: ignore[abstract]
+        pafs.FSSpecHandler(_CountingLocalFileSystem(counter))
     )
 
     import inspect_scout._recorder.file as scout_file

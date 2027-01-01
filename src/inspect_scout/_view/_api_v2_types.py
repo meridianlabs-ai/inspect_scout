@@ -72,8 +72,12 @@ class IPCSerializableResults(RecorderStatus):
         summary: Summary,
         errors: list[Error],
         scanners: dict[str, IPCDataFrame],
+        *,
+        interrupted: bool = False,
     ) -> None:
-        super().__init__(complete, spec, location, summary, errors)
+        super().__init__(
+            complete, spec, location, summary, errors, interrupted=interrupted
+        )
         self.scanners = scanners
 
 

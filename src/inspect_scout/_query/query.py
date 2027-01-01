@@ -27,11 +27,18 @@ class Query:
 
     Shuffle is implemented as ORDER BY shuffle_hash(col), ensuring it happens
     before limit—critical for random sampling (otherwise limit would select
-    the same N rows, then shuffle them). Cannot be combined with order_by.
+    the same N rows, then shuffle them). Takes precedence over order_by.
     """
 
     order_by: list[OrderBy] = field(default_factory=list)
     """Column names and directions for ordering (ASC/DESC)."""
+
+    @property
+    def shuffle_seed(self) -> int | None:
+        """Seed to shuffle with, or None if not shuffling (0 is a valid seed)."""
+        if self.shuffle is False:
+            return None
+        return 0 if self.shuffle is True else self.shuffle
 
     def to_sql_suffix(
         self,
@@ -71,14 +78,11 @@ class Query:
         order_by_clauses: list[str] = []
         register_shuffle: Callable[[Any], None] | None = None
 
-        if self.shuffle:
+        seed = self.shuffle_seed
+        if seed is not None:
             assert shuffle_column is not None, (
                 "shuffle_column required when shuffle is set"
             )
-            assert not self.order_by, (
-                "order_by is not meaningful when shuffle is enabled"
-            )
-            seed = 0 if self.shuffle is True else self.shuffle
             order_by_clauses.append(f"shuffle_hash({quote_identifier(shuffle_column)})")
             register_shuffle = _make_shuffle_registrar(dialect, seed)
         else:

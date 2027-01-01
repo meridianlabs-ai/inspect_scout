@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never, overload
 
@@ -25,6 +25,7 @@ from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
+    ChatMessageUser,
     Content,
     Model,
     get_model,
@@ -523,8 +524,7 @@ def span_messages(
 
     Tool results recorded after that ``ModelEvent`` are in no input of its
     region. They are added from their ``ToolEvent``s, unless a later region
-    has them. (When regions are merged, a trim adds only its trimmed
-    prefix.) An added message has the ``ToolEvent``'s ``message_id``, or an
+    has them. An added message has the ``ToolEvent``'s ``message_id``, or an
     ID made from the ``ModelEvent``'s ``uuid`` and the tool call's ID if it
     has none.
 
@@ -535,8 +535,8 @@ def span_messages(
             ignored.
         compaction: How to handle compaction boundaries:
             - ``"all"``: merge across boundaries for full coverage.
-              Summary grafts pre + post messages. Trim prepends the
-              trimmed prefix. Edit is transparent.
+              Summary grafts pre + post messages. Trim adds the
+              messages it dropped, in order. Edit is transparent.
             - ``"last"``: ignore compaction history, return only the
               last ``ModelEvent``'s input + output, without tool results
               recorded after it.
@@ -611,9 +611,14 @@ class _FullSegment(NamedTuple):
 
 
 class _TrimPrefix(NamedTuple):
-    """Emit the trimmed prefix dropped between ``pre`` and ``post``."""
+    """Emit the messages of ``pre``'s conversation that the trim dropped.
 
-    pre: ModelEvent
+    The steps after it leave out the start that the trim kept (the system and
+    input messages), and show each assistant message it kept as it was before
+    the trim (``_align_trim``).
+    """
+
+    pre: _FullSegment
     post: ModelEvent
 
 
@@ -631,7 +636,7 @@ def _plan_span_compaction(
 
     steps: list[_CompactionStep] = []
     current: _FullSegment | None = None
-    pending_trim_pre: ModelEvent | None = None
+    pending_trim_pre: _FullSegment | None = None
 
     for event in sliced:
         if isinstance(event, ModelEvent):
@@ -650,7 +655,7 @@ def _plan_span_compaction(
                     current = None
                 case "trim":
                     if current is not None:
-                        pending_trim_pre = current.event
+                        pending_trim_pre = current
                     current = None
                 case "edit":
                     pass
@@ -669,12 +674,16 @@ def _step_messages(steps: Sequence[_CompactionStep]) -> list[list[ChatMessage]]:
     A tool result recorded after a region's last model call is left out if a
     later step has it: a compaction can keep recent results.
     """
-    results: list[list[ChatMessage]] = []
+    # Each step's conversation, and how a trim step's trim aligns with it.
+    results: list[tuple[list[ChatMessage], _TrimAlignment | None]] = []
     later: list[_Answer] = []
     for step in reversed(steps):
+        alignment: _TrimAlignment | None = None
         match step:
             case _TrimPrefix(pre=pre, post=post):
-                messages = _trim_prefix(list(pre.input), list(post.input))
+                messages = _conversation(pre)
+                alignment = _align_trim(messages, list(post.input))
+                emitted = messages[: alignment.end]
             case _FullSegment(event=event, tool_events=tool_events):
                 messages = _segment_messages(event)
                 messages.extend(
@@ -682,12 +691,56 @@ def _step_messages(steps: Sequence[_CompactionStep]) -> list[list[ChatMessage]]:
                     for answer in _later_answers(event, messages, tool_events)
                     if not any(_same_answer(answer, other) for other in later)
                 )
+                emitted = messages
             case _:
                 assert_never(step)
-        results.append(messages)
-        later.extend(_match_answers(messages)[0])
+        results.append((messages, alignment))
+        later.extend(_match_answers(emitted)[0])
     results.reverse()
-    return results
+
+    # The positions in a step's conversation of messages a trim step before it
+    # emitted, and of assistant messages to show as they were before the trim.
+    shown: set[int] = set()
+    originals: dict[int, ChatMessage] = {}
+    kept: list[list[ChatMessage]] = []
+    for messages, alignment in results:
+        messages = [
+            originals.get(i, m) if m.role == "assistant" else m
+            for i, m in enumerate(messages)
+        ]
+        end = len(messages) if alignment is None else alignment.end
+        kept.append([m for i, m in enumerate(messages[:end]) if i not in shown])
+        if alignment is None:
+            shown, originals = set(), {}
+        else:
+            shown = {j for i, j in alignment.kept.items() if i < end or i in shown}
+            originals = {
+                j: messages[i]
+                for i, j in alignment.kept.items()
+                if messages[i].role == "assistant"
+            }
+    return kept
+
+
+def _conversation(segment: _FullSegment) -> list[ChatMessage]:
+    """A region's last input and output, then every result recorded after it.
+
+    An output that hit the context limit is left out: an agent discards it and
+    compacts (Inspect's ``react()`` forces a compaction). The output's calls
+    have the IDs the agent received (``ModelEvent.agent_tool_call_ids``).
+    """
+    event = segment.event
+    messages = list(event.input)
+    if event.output.choices and event.output.stop_reason != "model_length":
+        output = event.output.message
+        calls = output.tool_calls or []
+        ids = event.agent_tool_call_ids or []
+        if len(ids) == len(calls) > 0:
+            renamed = [replace(c, id=i) for c, i in zip(calls, ids, strict=True)]
+            output = output.model_copy(update={"tool_calls": renamed})
+        messages.append(output)
+    answers = _later_answers(event, messages, segment.tool_events)
+    return [*messages, *(answer.result for answer in answers)]
 
 
 def span_conversation(
@@ -710,7 +763,7 @@ def span_conversation(
         match step:
             case _TrimPrefix(pre=pre):
                 if messages:
-                    sources.append(pre)
+                    sources.append(pre.event)
             case _FullSegment(event=event):
                 sources.append(event)
             case _:
@@ -1021,42 +1074,76 @@ def tool_event_message(event: ToolEvent) -> ChatMessageTool:
     )
 
 
-def _trim_prefix(
-    pre_input: list[ChatMessage],
-    post_input: list[ChatMessage],
-) -> list[ChatMessage]:
-    """Compute the messages trimmed by a trim compaction.
+class _TrimAlignment(NamedTuple):
+    """How the conversation before a trim maps to the input after it."""
 
-    Finds the overlap point between pre-compaction and post-compaction
-    inputs, returning the prefix of pre-compaction messages that were
-    dropped.
+    end: int
+    """The end of the conversation up to the last message the trim dropped."""
 
-    Uses message ``id`` fields for matching. Falls back to content
-    equality (``message.text``) when IDs don't match.
+    kept: dict[int, int]
+    """The index after the trim of each message the trim kept, by its index before."""
 
-    Args:
-        pre_input: Full conversation before trim compaction.
-        post_input: Trimmed conversation after trim compaction.
 
-    Returns:
-        Messages from pre_input that were dropped by the trim.
-        Empty list if no prefix was trimmed or inputs can't be aligned.
+def _align_trim(before: list[ChatMessage], after: list[ChatMessage]) -> _TrimAlignment:
+    """Align the conversation before a trim with the input after it, in order.
+
+    Inspect's ``CompactionTrim`` keeps the system and input messages and a
+    suffix of the rest, without results whose call it dropped. It can edit a
+    message it keeps, under a new ID, and the agent adds messages after it.
+    IDs do not name one message (older logs share one ID between messages with
+    the same content). So from the end, each message after the trim is the
+    latest unmatched message before it that it can be (``_same``), or was added.
+    If a tool result after the trim matches nothing, though its call has a
+    result before the trim, the trim adds nothing. (An agent that runs its own
+    tools records no result for the last output's calls.)
     """
-    if not post_input or not pre_input:
-        return []
+    prefix = next(
+        (i for i, m in enumerate(after) if m.role != "system" and m.source != "input"),
+        len(after),
+    )
+    if not any(message.source == "input" for message in after[:prefix]):
+        prefix = next((i + 1 for i, m in enumerate(after) if m.role == "user"), 0)
+    start = {i: i for i in range(min(prefix, len(before)))}
+    kept = dict(start)
+    results = {m.tool_call_id for m in after if isinstance(m, ChatMessageTool)}
+    answered = {m.tool_call_id for m in before if isinstance(m, ChatMessageTool)}
+    candidates = [
+        i
+        for i, m in enumerate(before[prefix:], prefix)
+        if not isinstance(m, ChatMessageTool) or m.tool_call_id in results
+    ]
+    for after_index in range(len(after) - 1, prefix - 1, -1):
+        message = after[after_index]
+        if candidates and _same(before[candidates[-1]], message):
+            kept[candidates.pop()] = after_index
+        elif isinstance(message, ChatMessageTool) and message.tool_call_id in answered:
+            return _TrimAlignment(0, start)
+    dropped = [i for i in range(prefix, len(before)) if i not in kept]
+    return _TrimAlignment(dropped[-1] + 1 if dropped else 0, kept)
 
-    # Try matching by message id
-    first_post_id = post_input[0].id
-    if first_post_id is not None:
-        for i, msg in enumerate(pre_input):
-            if msg.id == first_post_id:
-                return pre_input[:i]
 
-    # Fall back to content equality: find the first message in pre_input
-    # whose text matches the first post_input message
-    first_post_text = post_input[0].text
-    for i, msg in enumerate(pre_input):
-        if msg.text == first_post_text and msg.role == post_input[0].role:
-            return pre_input[:i]
+def _same(before: ChatMessage, after: ChatMessage) -> bool:
+    """Whether ``after`` can be ``before``, kept by a trim in some form.
 
-    return []
+    A tool result can be rewritten (Inspect moves images out of results). An
+    assistant message can lose calls or their arguments (Inspect clears
+    ``memory`` calls and removes orphaned ones), and its reasoning. A provider
+    can merge a user message added after the trim into a kept one, joining
+    their text with a newline.
+    """
+    match before, after:
+        case ChatMessageTool(), ChatMessageTool():
+            return before.tool_call_id == after.tool_call_id
+        case ChatMessageAssistant(), ChatMessageAssistant():
+            calls = {call.id for call in before.tool_calls or []}
+            return before.text == after.text and all(
+                call.id in calls for call in after.tool_calls or []
+            )
+        case ChatMessageUser(), ChatMessageUser() if after.metadata and (
+            "combined_from" in after.metadata
+        ):
+            return before.text == after.text or (
+                before.text != "" and after.text.startswith(f"{before.text}\n")
+            )
+        case _:
+            return before.role == after.role and before.text == after.text

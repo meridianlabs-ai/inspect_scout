@@ -20,6 +20,7 @@ from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
+    ChatMessageUser,
     Content,
     ContentData,
 )
@@ -36,6 +37,14 @@ logger = getLogger(__name__)
 T = TypeVar("T", Transcript, list[ChatMessage])
 
 MIN_NONCE_LENGTH = 8
+
+
+class EventEntry(ChatMessageUser):
+    """A rendered event placed in a message list.
+
+    ``message_numbering()`` renders it as an ``[E#]`` entry that references the
+    event whose id it carries, instead of as a message.
+    """
 
 
 @dataclass(frozen=True)
@@ -291,7 +300,8 @@ def message_numbering(
         label_for_id: When True, return a third function that maps real
             message IDs to their assigned labels (e.g. ``"M3"``).
         nonce: If set, written on every marker in the output: message
-            headers (e.g. ``[M2] USER (3f9a1c7e):``), ``Tool Call``, ``Tool Use`` and
+            headers (e.g. ``[M2] USER (3f9a1c7e):``), event entries (e.g.
+            ``[E1] (3f9a1c7e) SCORE``), ``Tool Call``, ``Tool Use`` and
             tool error lines, reasoning, prefill and compaction tags (e.g.
             ``<thinking 3f9a1c7e>``), placeholders for content that is not
             text (e.g. ``<image 3f9a1c7e />``), and the start and end lines of a tool call
@@ -311,15 +321,33 @@ def message_numbering(
     check_nonce(nonce)
 
     counter = [0]
+    event_counter = [0]
     id_map: dict[str, str] = {}
     reverse_map: dict[str, str] = {}
 
     async def _messages_as_str(messages: list[ChatMessage]) -> str:
         if preprocessor is not None and preprocessor.transform is not None:
-            messages = await preprocessor.transform(messages)
+            # A transform is written for messages, so it is given no event
+            # entries; they go back where they were.
+            entries = [
+                (index, message)
+                for index, message in enumerate(messages)
+                if isinstance(message, EventEntry)
+            ]
+            real = [m for m in messages if not isinstance(m, EventEntry)]
+            if real:
+                messages = list(await preprocessor.transform(real))
+                for index, entry in entries:
+                    messages.insert(min(index, len(messages)), entry)
 
         items: list[str] = []
         for message in messages:
+            if isinstance(message, EventEntry):
+                event_counter[0] += 1
+                ordinal = f"E{event_counter[0]}"
+                id_map[ordinal] = _message_id(message)
+                items.append(f"[{ordinal}]{_marker_nonce(nonce)} {message.text}")
+                continue
             content = message_as_str(message, preprocessor, nonce=nonce)
             if content is not None:
                 counter[0] += 1

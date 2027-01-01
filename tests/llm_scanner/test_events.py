@@ -1,0 +1,353 @@
+"""Tests for llm_scanner(events=...): events shown to the judge as [E#] entries."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from inspect_ai.event import (
+    Event,
+    InfoEvent,
+    ModelEvent,
+    SampleLimitEvent,
+    ScoreEditEvent,
+    ScoreEvent,
+    ToolEvent,
+)
+from inspect_ai.model import (
+    ChatCompletionChoice,
+    ChatMessage,
+    ChatMessageAssistant,
+    ChatMessageTool,
+    ChatMessageUser,
+    GenerateConfig,
+    ModelOutput,
+    get_model,
+)
+from inspect_ai.scorer import Score, ScoreEdit
+from inspect_ai.tool import ToolChoice, ToolInfo
+from inspect_scout import MessagesPreprocessor, llm_scanner, scan, transcripts_from
+from inspect_scout._grep_scanner._event import event_as_str
+from inspect_scout._transcript.handle import SpooledTranscriptHandle
+from inspect_scout._transcript.types import Transcript, TranscriptContent
+
+from tests.llm_scanner.test_streaming import (
+    _recording_model,
+    _scan,
+    _spooled_handle_for,
+    _spy_on_load,
+)
+
+_T0 = datetime(2026, 1, 1)
+_LOGS = Path(__file__).parent.parent / "recorder" / "logs"
+
+
+def _at(second: int) -> datetime:
+    return _T0 + timedelta(seconds=second)
+
+
+def _model(second: int, output_id: str) -> ModelEvent:
+    return ModelEvent(
+        timestamp=_at(second),
+        model="mockllm/model",
+        input=[],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        output=ModelOutput(
+            model="mockllm/model",
+            choices=[
+                ChatCompletionChoice(
+                    message=ChatMessageAssistant(id=output_id, content="")
+                )
+            ],
+        ),
+    )
+
+
+def _tool(second: int, message_id: str) -> ToolEvent:
+    return ToolEvent(
+        timestamp=_at(second),
+        id=f"call-{message_id}",
+        function="add",
+        arguments={},
+        message_id=message_id,
+    )
+
+
+def _info(second: int, text: str) -> InfoEvent:
+    return InfoEvent(timestamp=_at(second), uuid=f"info-{second}", data=text)
+
+
+def _score(second: int, *, intermediate: bool = False) -> ScoreEvent:
+    return ScoreEvent(
+        timestamp=_at(second),
+        uuid=f"score-{second}",
+        scorer="match",
+        score=Score(value="C", answer="4", explanation="The answer is 4."),
+        target="4",
+        intermediate=intermediate,
+    )
+
+
+_SCORE_EDIT = ScoreEditEvent(
+    timestamp=_at(12),
+    uuid="score-edit-12",
+    score_name="match",
+    edit=ScoreEdit(value="I", explanation=None),
+)
+_LIMIT = SampleLimitEvent(
+    timestamp=_at(13), uuid="limit-13", type="token", message="Token limit exceeded"
+)
+
+
+def _react_transcript() -> Transcript:
+    """A sample whose agent rewrote its last turn and ran a sub-agent.
+
+    Neither the sub-agent's model call nor the last one names a message in the
+    thread.
+    """
+    messages: list[ChatMessage] = [
+        ChatMessageUser(id="u1", content="What is 2+2?"),
+        ChatMessageAssistant(id="a1", content="Adding."),
+        ChatMessageTool(id="t1", content="4"),
+        ChatMessageAssistant(id="a2", content="Checking."),
+        ChatMessageAssistant(id="a3-rewritten", content="4"),
+    ]
+    events: list[Event] = [
+        _info(1, "before the first turn"),
+        _model(2, "a1"),
+        _tool(3, "t1"),
+        _info(4, "after the tool"),
+        _model(5, "sub-agent-turn"),
+        _info(6, "in the sub-agent"),
+        _model(7, "a2"),
+        _score(8, intermediate=True),
+        _model(9, "a3"),
+        _score(10),
+        _SCORE_EDIT,
+        _LIMIT,
+    ]
+    return Transcript(transcript_id="t", messages=messages, events=events)
+
+
+_ALL_SHOWN: list[Any] = ["info", "score", "score_edit", "sample_limit"]
+_ALL_SHOWN_HEADERS = [
+    "[E1] INFO:",
+    "[M1] USER:",
+    "[M2] ASSISTANT:",
+    "[M3] TOOL:",
+    "[E2] INFO:",
+    "[E3] INFO:",
+    "[M4] ASSISTANT:",
+    "[E4] SCORE (match): value=C target=4 intermediate",
+    "[M5] ASSISTANT:",
+    "[E5] SCORE (match): value=C target=4",
+    "[E6] SCORE EDIT (match):",
+    "[E7] LIMIT (token): Token limit exceeded",
+]
+
+
+def _headers(prompt: str) -> list[str]:
+    return re.findall(r"^\[[ME]\d+\].*$", prompt, flags=re.MULTILINE)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("streamed", [False, True], ids=["loaded", "streamed"])
+async def test_events_are_placed_after_the_message_that_preceded_them(
+    streamed: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded: list[str] = []
+    scan_fn = llm_scanner(
+        question="Is the score justified?",
+        answer="boolean",
+        events=_ALL_SHOWN,
+        model=_recording_model(recorded),
+    )
+    load_calls = _spy_on_load(monkeypatch, SpooledTranscriptHandle)
+    transcript = _react_transcript()
+
+    await _scan(
+        scan_fn, _spooled_handle_for(transcript, tmp_path) if streamed else transcript
+    )
+
+    assert not load_calls
+    assert [_headers(prompt) for prompt in recorded] == [_ALL_SHOWN_HEADERS]
+
+
+@pytest.mark.anyio
+async def test_only_the_named_events_are_shown() -> None:
+    recorded: list[str] = []
+    scan_fn = llm_scanner(
+        question="Is the score justified?",
+        answer="boolean",
+        events=["score"],
+        model=_recording_model(recorded),
+    )
+
+    await _scan(scan_fn, _react_transcript())
+
+    assert [h for h in _headers(recorded[0]) if h.startswith("[E")] == [
+        "[E1] SCORE (match): value=C target=4 intermediate",
+        "[E2] SCORE (match): value=C target=4",
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_cited_event_entry_is_an_event_reference() -> None:
+    prompts: list[str] = []
+
+    def cite_the_score(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        prompts.append("\n".join(m.text for m in input))
+        return ModelOutput.from_content(
+            "mockllm/model", "[E2] follows from [M5].\n\nANSWER: yes"
+        )
+
+    scan_fn = llm_scanner(
+        question="Is the score justified?",
+        answer="boolean",
+        events=["score"],
+        nonce="3f9a1c7e",
+        model=get_model("mockllm/model", custom_outputs=cite_the_score, memoize=False),
+    )
+
+    result = await _scan(scan_fn, _react_transcript())
+
+    assert "[E2] (3f9a1c7e) SCORE (match): value=C target=4\n" in prompts[0]
+    assert [(r.type, r.cite, r.id) for r in result.references] == [
+        ("event", "[E2]", "score-10"),
+        ("message", "[M5]", "a3-rewritten"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_transform_is_not_given_event_entries() -> None:
+    given: list[list[str]] = []
+
+    async def assistant_only(messages: list[ChatMessage]) -> list[ChatMessage]:
+        given.append([m.text for m in messages])
+        return [m for m in messages if m.role == "assistant"]
+
+    recorded: list[str] = []
+    scan_fn = llm_scanner(
+        question="Is the score justified?",
+        answer="boolean",
+        events=["score"],
+        preprocessor=MessagesPreprocessor(transform=assistant_only),
+        model=_recording_model(recorded),
+    )
+
+    await _scan(scan_fn, _react_transcript())
+
+    assert given == [["What is 2+2?"], ["Adding."], ["4"], ["Checking."], ["4"]]
+    assert _headers(recorded[0]) == [
+        "[M1] ASSISTANT:",
+        "[M2] ASSISTANT:",
+        "[E1] SCORE (match): value=C target=4 intermediate",
+        "[M3] ASSISTANT:",
+        "[E2] SCORE (match): value=C target=4",
+    ]
+
+
+@pytest.mark.anyio
+async def test_an_event_after_parallel_tool_calls_follows_their_last_result() -> None:
+    recorded: list[str] = []
+    scan_fn = llm_scanner(
+        question="Is the score justified?",
+        answer="boolean",
+        events=["info"],
+        model=_recording_model(recorded),
+    )
+    transcript = Transcript(
+        transcript_id="t",
+        messages=[
+            ChatMessageAssistant(id="a1", content="Adding twice."),
+            ChatMessageTool(id="t1", content="2"),
+            ChatMessageTool(id="t2", content="4"),
+        ],
+        # The second call's result was recorded first.
+        events=[_model(1, "a1"), _tool(2, "t2"), _tool(3, "t1"), _info(4, "done")],
+    )
+
+    await _scan(scan_fn, transcript)
+
+    assert _headers(recorded[0]) == [
+        "[M1] ASSISTANT:",
+        "[M2] TOOL:",
+        "[M3] TOOL:",
+        "[E1] INFO:",
+    ]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"events": ["scroe"]}, id="unknown-name"),
+        pytest.param({"events": ["model"]}, id="the-thread-itself"),
+        pytest.param({"events": ["score"], "timeline": "agent"}, id="timeline"),
+        pytest.param(
+            {"events": ["score"], "content": TranscriptContent(events="all")},
+            id="content-events",
+        ),
+        pytest.param(
+            {"events": ["score"], "content": TranscriptContent(timeline=True)},
+            id="content-timeline",
+        ),
+    ],
+)
+def test_events_that_cannot_be_shown_are_refused(kwargs: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="events"):
+        llm_scanner(question="Is the score justified?", answer="boolean", **kwargs)
+
+
+def test_a_scan_of_a_log_shows_its_score(tmp_path: Path) -> None:
+    recorded: list[str] = []
+
+    scan(
+        scanners=[
+            llm_scanner(
+                question="Is the score justified?",
+                answer="boolean",
+                events=["score"],
+                name="justified",
+            )
+        ],
+        transcripts=transcripts_from(str(_LOGS)),
+        scans=str(tmp_path),
+        limit=1,
+        max_processes=1,
+        model=_recording_model(recorded),
+        display="none",
+    )
+
+    assert re.search(r"^\[E1\] SCORE \(", recorded[0], flags=re.MULTILINE)
+    assert recorded[0].index("[E1] SCORE (") > recorded[0].index("[M1] ")
+
+
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        pytest.param(
+            _score(1, intermediate=True),
+            "SCORE (match): value=C target=4 intermediate\n"
+            "Answer: 4\nExplanation: The answer is 4.\n",
+            id="score",
+        ),
+        pytest.param(
+            _SCORE_EDIT,
+            "SCORE EDIT (match):\nValue: I\nExplanation: (cleared)\n",
+            id="score-edit",
+        ),
+        pytest.param(_LIMIT, "LIMIT (token): Token limit exceeded\n", id="limit"),
+    ],
+)
+def test_event_as_str(event: Event, expected: str) -> None:
+    assert event_as_str(event) == expected

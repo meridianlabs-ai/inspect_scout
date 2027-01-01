@@ -3,12 +3,20 @@
 from collections import defaultdict
 from typing import AsyncIterator, Collection, Iterable, Literal, get_args
 
-from inspect_ai.event import Event, ModelEvent, ToolEvent
+from inspect_ai.event import (
+    Event,
+    ModelEvent,
+    Timeline,
+    ToolEvent,
+    timeline_filter,
+)
 from inspect_ai.model import ChatMessage
 
 from .._grep_scanner._event import event_as_str
 from .._scanner.extract import EventEntry
 from .._scanner.util import _event_id
+from .._transcript.messages import span_messages
+from .._transcript.timeline import _walk_spans
 
 ShownEvent = Literal[
     "approval",
@@ -23,14 +31,40 @@ ShownEvent = Literal[
 """Event types ``llm_scanner(events=...)`` can show."""
 
 
-def check_shown_events(events: Collection[str]) -> None:
-    """Raise ``ValueError`` for a name ``llm_scanner(events=...)`` cannot show."""
-    unknown = sorted(set(events) - set(get_args(ShownEvent)))
+def shown_events(events: Literal["all"] | list[ShownEvent] | None) -> list[str]:
+    """The event types to show.
+
+    Raises:
+        ValueError: If ``events`` has a name that cannot be shown.
+    """
+    if events == "all":
+        return list(get_args(ShownEvent))
+    names = list(events or [])
+    unknown = sorted(set(names) - set(get_args(ShownEvent)))
     if unknown:
         raise ValueError(
             f"llm_scanner cannot show the events {unknown}. "
             f"It can show: {', '.join(get_args(ShownEvent))}."
         )
+    return names
+
+
+def timeline_thread(
+    timeline: Timeline,
+    *,
+    compaction: Literal["all", "last"] | int,
+    depth: int | None,
+    include_utility: bool,
+) -> list[ChatMessage]:
+    """The messages a timeline scan reads, one agent's after another's."""
+    agents = timeline_filter(timeline, lambda s: s.span_type != "scorers")
+    return [
+        message
+        for span in _walk_spans(
+            agents.root, depth=depth, include_utility=include_utility
+        )
+        for message in span_messages(span, compaction=compaction)
+    ]
 
 
 class EventPlacer:

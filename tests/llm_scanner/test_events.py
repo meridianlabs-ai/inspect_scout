@@ -40,6 +40,12 @@ from tests.llm_scanner.test_streaming import (
     _spooled_handle_for,
     _spy_on_load,
 )
+from tests.transcript.fixtures_agentic import (
+    _model_event,
+    _span_begin,
+    _span_end,
+    agentic_events,
+)
 
 _T0 = datetime(2026, 1, 1)
 _LOGS = Path(__file__).parent.parent / "recorder" / "logs"
@@ -255,6 +261,91 @@ async def test_an_event_after_parallel_tool_calls_follows_their_last_result() ->
         "[M2] TOOL:",
         "[M3] TOOL:",
         "[E1] INFO:",
+    ]
+
+
+def _without_messages() -> Transcript:
+    """An agent with sub-agents and a model-graded score, opened without messages."""
+    events = agentic_events()
+    last_turn = next(i for i, e in enumerate(events) if e.uuid == "evt-sub2-3")
+    events.insert(last_turn + 1, _info(1, "in the sub-agent"))
+    events += [
+        _span_begin(
+            span_id="scorers", name="scorers", span_type="scorers", parent_id=None
+        ),
+        _model_event(
+            label="grader",
+            system_prompt="GRADER",
+            output_text="grader-output-1",
+            span_id="scorers",
+        ),
+        _score(2).model_copy(update={"span_id": "scorers"}),
+        _span_end(span_id="scorers"),
+    ]
+    return Transcript(transcript_id="t", events=events)
+
+
+def _outputs(prompts: list[str]) -> list[str]:
+    return re.findall(r"[\w-]+-output(?:-\d)?", "\n".join(prompts))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("streamed", [False, True], ids=["loaded", "streamed"])
+async def test_without_messages_the_thread_comes_from_the_model_events(
+    streamed: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transcript = _without_messages()
+    unmarked: list[str] = []
+    await _scan(
+        llm_scanner(
+            question="Is the score justified?",
+            answer="boolean",
+            content=TranscriptContent(events="all"),
+            model=_recording_model(unmarked),
+        ),
+        transcript,
+    )
+    recorded: list[str] = []
+    load_calls = _spy_on_load(monkeypatch, SpooledTranscriptHandle)
+
+    await _scan(
+        llm_scanner(
+            question="Is the score justified?",
+            answer="boolean",
+            events="all",
+            model=_recording_model(recorded),
+        ),
+        _spooled_handle_for(transcript, tmp_path) if streamed else transcript,
+    )
+
+    assert not load_calls
+    assert len(recorded) == 1
+    assert "sub2-output-3" in _outputs(unmarked)
+    assert _outputs(recorded) == _outputs(unmarked)
+    assert re.search(r"sub2-output-3\s+\[E1\] INFO:\nin the sub-agent", recorded[0])
+    assert _headers(recorded[0])[-1] == "[E2] SCORE (match): value=C target=4"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("streamed", [False, True], ids=["loaded", "streamed"])
+async def test_events_are_shown_when_the_model_was_never_called(
+    streamed: bool, tmp_path: Path
+) -> None:
+    recorded: list[str] = []
+    scan_fn = llm_scanner(
+        question="Is the score justified?",
+        answer="boolean",
+        events="all",
+        model=_recording_model(recorded),
+    )
+    transcript = Transcript(transcript_id="t", events=[_info(1, "setup"), _score(2)])
+
+    await _scan(
+        scan_fn, _spooled_handle_for(transcript, tmp_path) if streamed else transcript
+    )
+
+    assert [_headers(prompt) for prompt in recorded] == [
+        ["[E1] INFO:", "[E2] SCORE (match): value=C target=4"]
     ]
 
 

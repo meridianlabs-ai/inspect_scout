@@ -222,7 +222,7 @@ llm_scanner(
 )
 ```
 
-Each event is shown as an entry such as `[E1] SCORE (match): value=C target=4`, placed after the message that preceded it, and the model can cite it like a message: the citation becomes an event reference in the result. The events that can be shown are `approval`, `error`, `info`, `logger`, `sample_limit`, `score`, `score_edit` and `sentinel`.
+Each event is shown as an entry such as `[E1] SCORE (match): value=C target=4`, placed after the message that preceded it, and the model can cite it like a message: the citation becomes an event reference in the result. The events that can be shown are `approval`, `error`, `info`, `logger`, `sample_limit`, `score`, `score_edit` and `sentinel`; pass `events="all"` for all of them.
 
 Events are placed in the transcript's message thread, so `events` cannot be combined with `timeline` or with a `content` that loads events or timelines (see [Scanning Timelines](#scanning-timelines)). An event recorded after a model call whose message is not in the thread, such as a sub-agent's, is shown at the position of the last message that is.
 

@@ -251,6 +251,16 @@ class ScanJob:
         if config.worklist is not None:
             kwargs["worklist"] = config.worklist
 
+        # realize model roles (model_dump made ModelConfig roles dicts and
+        # redacted their credentials)
+        if config.model_roles is not None:
+            kwargs["model_roles"] = {
+                role: model_config_to_model(model)
+                if isinstance(model, ModelConfig)
+                else model
+                for role, model in config.model_roles.items()
+            }
+
         # realize validation
         if config.validation is not None:
             kwargs["validation"] = _validation_from_config(config.validation)

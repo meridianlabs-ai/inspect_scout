@@ -12,6 +12,8 @@ from inspect_ai.model import (
     ChatMessageSystem,
     ChatMessageTool,
     ChatMessageUser,
+    ContentImage,
+    ContentReasoning,
     ContentText,
     Model,
     ModelOutput,
@@ -19,6 +21,10 @@ from inspect_ai.model import (
 )
 from inspect_ai.model._compaction.memory import clear_memory_content
 from inspect_ai.model._generate_config import GenerateConfig
+from inspect_ai.model._model import (
+    resolve_reasoning_history,
+    tool_result_media_as_user_message,
+)
 from inspect_ai.model._model_output import ChatCompletionChoice
 from inspect_ai.model._trim import trim_messages
 from inspect_ai.tool import ToolCall, ToolCallError, ToolInfo
@@ -779,6 +785,116 @@ def _trimmed_calls_events() -> list[Event]:
     ]
 
 
+_image = [ContentImage(image="data:image/png;base64,AAAA")]
+
+
+def _image_result_as_sent() -> list[ChatMessage]:
+    """`msg-c1` as Inspect sends it to a provider that takes no images in results.
+
+    The result is rewritten under a new ID, and its image is in a user message.
+    """
+    return tool_result_media_as_user_message(
+        [_make_result_message("c1", content=_image)], (ContentImage,)
+    )
+
+
+def _kept_result_rewritten_events() -> list[Event]:
+    """The trim keeps `c1`, and the next input has its result as it was sent."""
+    m0 = _make_calling_event([_sys, _user1], "c0", uuid="m0")
+    m1 = _make_calling_event(
+        [*m0.input, m0.output.message, _make_result_message("c0")], "c1", uuid="m1"
+    )
+    return [
+        m0,
+        _make_result_event("c0"),
+        m1,
+        _make_result_event("c1", result=_image),
+        _make_compaction_event("trim"),
+        _make_calling_event(
+            [_sys, _user1, m1.output.message, *_image_result_as_sent()], uuid="m2"
+        ),
+    ]
+
+
+def _edited_again_events() -> list[Event]:
+    """The trim clears a `memory` call, and a later input strips its reasoning.
+
+    With `reasoning_history="last"`, the cleared call then has a second new ID.
+    """
+    m1 = _make_calling_event([_sys, _user1], "c1", uuid="m1")
+    m2 = _make_calling_event(
+        [*m1.input, m1.output.message, _make_result_message("c1")], uuid="m2"
+    )
+    m2.output.message.content = [ContentReasoning(reasoning="r"), ContentText(text="")]
+    m2.output.message.tool_calls = [
+        ToolCall(id="m1", function="memory", arguments={"file_text": "note"})
+    ]
+    m3 = _make_calling_event(
+        clear_memory_content(
+            [_sys, _user1, m2.output.message, _make_result_message("m1")]
+        ),
+        "c3",
+        uuid="m3",
+    )
+    m3.output.message.content = [ContentReasoning(reasoning="r"), ContentText(text="")]
+    m4 = _make_calling_event(
+        resolve_reasoning_history(
+            [*m3.input, m3.output.message, _make_result_message("c3")],
+            GenerateConfig(reasoning_history="last"),
+            get_model("mockllm/model").api,
+        ),
+        uuid="m4",
+    )
+    return [
+        m1,
+        _make_result_event("c1"),
+        m2,
+        _make_result_event("m1"),
+        _make_compaction_event("trim"),
+        m3,
+        _make_result_event("c3"),
+        m4,
+    ]
+
+
+def _memory_kept_by_two_trims_events() -> list[Event]:
+    """The first trim clears a `memory` call, and the second trim keeps it."""
+    m1 = _make_calling_event([_sys, _user1], "c1", uuid="m1")
+    m2 = _make_calling_event(
+        [*m1.input, m1.output.message, _make_result_message("c1")], "c2", uuid="m2"
+    )
+    m3 = _make_calling_event(
+        [*m2.input, m2.output.message, _make_result_message("c2")], uuid="m3"
+    )
+    m3.output.message.tool_calls = [
+        ToolCall(id="m1", function="memory", arguments={"file_text": "note"})
+    ]
+    m4 = _make_calling_event(
+        clear_memory_content(
+            [_sys, _user1, *m3.input[4:], m3.output.message, _make_result_message("m1")]
+        ),
+        "c4",
+        uuid="m4",
+    )
+    m5 = _make_calling_event(
+        [_sys, _user1, *m4.input[4:], m4.output.message, _make_result_message("c4")],
+        uuid="m5",
+    )
+    return [
+        m1,
+        _make_result_event("c1"),
+        m2,
+        _make_result_event("c2"),
+        m3,
+        _make_result_event("m1"),
+        _make_compaction_event("trim"),
+        m4,
+        _make_result_event("c4"),
+        _make_compaction_event("trim"),
+        m5,
+    ]
+
+
 @pytest.mark.parametrize(
     "events,compaction,expected",
     [
@@ -840,6 +956,46 @@ def _trimmed_calls_events() -> list[Event]:
             "all",
             ["sys-1", "u-1", "out-m1", "msg-c1", "out-m2", "sys-1", "u-sum", "out-m3"],
             id="summary_after_trim",
+        ),
+        pytest.param(
+            [
+                _make_calling_event([_sys, _user1], "call_0", uuid="m1"),
+                _make_result_event("call_0", message_id="msg-1", result="ok"),
+                _make_compaction_event("trim"),
+                _make_calling_event([_sys, _user1, _user2], "call_0", uuid="m2"),
+                _make_result_event("call_0", message_id="msg-2", result="ok"),
+            ],
+            "all",
+            ["sys-1", "u-1", "out-m1", "msg-1", "u-2", "out-m2", "msg-2"],
+            id="same_call_and_result_after_the_trim",
+        ),
+        pytest.param(
+            _kept_result_rewritten_events(),
+            "all",
+            [
+                *["sys-1", "u-1", "out-m0", "msg-c0", "out-m1"],
+                *[m.id for m in _image_result_as_sent()],
+                "out-m2",
+            ],
+            id="result_the_trim_kept_rewritten",
+        ),
+        pytest.param(
+            _edited_again_events(),
+            "all",
+            [
+                *["sys-1", "u-1", "out-m1", "msg-c1", "out-m2", "msg-m1"],
+                *["out-m3", "msg-c3", "out-m4"],
+            ],
+            id="edit_edited_again",
+        ),
+        pytest.param(
+            _memory_kept_by_two_trims_events(),
+            "all",
+            [
+                *["sys-1", "u-1", "out-m1", "msg-c1", "out-m2", "msg-c2", "out-m3"],
+                *["msg-m1", "out-m4", "msg-c4", "out-m5"],
+            ],
+            id="edit_kept_by_two_trims",
         ),
     ],
 )
@@ -944,6 +1100,46 @@ async def test_message_a_trim_edited_appears_once(
         *["helper", "helper-end", "msg-c2", "out-m3", "msg-c3", "out-m4"],
     ]
     assert result[4] is m2.output.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("calls", [["a", "h1", "b"], ["h1", "b", "c"], ["b", "h1"]])
+async def test_results_of_a_trimmed_turn_keep_the_order_of_their_calls(
+    calls: list[str],
+) -> None:
+    """A handoff runs in parallel with other calls, and a trim follows.
+
+    Inspect's trim takes the results after the handoff's messages as orphaned.
+    """
+    m1 = _make_calling_event([_sys, _user1], "c1", uuid="m1")
+    m2 = _make_calling_event(
+        [*m1.input, m1.output.message, _make_result_message("c1")], *calls, uuid="m2"
+    )
+    conversation = [*m2.input, m2.output.message]
+    for call in calls:
+        conversation.append(_make_result_message(call))
+        if call == "h1":
+            conversation += [
+                ChatMessageAssistant(content="helper done", id="helper"),
+                ChatMessageUser(content="The helper agent finished", id="helper-end"),
+            ]
+    events: list[Event] = [
+        m1,
+        _make_result_event("c1"),
+        m2,
+        *map(_make_result_event, calls),
+        _make_compaction_event("trim"),
+        _make_calling_event(
+            await trim_messages(conversation, preserve=0.75), uuid="m3"
+        ),
+    ]
+
+    result = span_messages(events)
+
+    assert [m.tool_call_id for m in result if isinstance(m, ChatMessageTool)] == [
+        "c1",
+        *calls,
+    ]
 
 
 @pytest.mark.asyncio

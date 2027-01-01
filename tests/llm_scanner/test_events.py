@@ -29,7 +29,7 @@ from inspect_ai.model import (
 )
 from inspect_ai.scorer import Score, ScoreEdit
 from inspect_ai.tool import ToolChoice, ToolInfo
-from inspect_scout import MessagesPreprocessor, llm_scanner, scan, transcripts_from
+from inspect_scout import llm_scanner, scan, transcripts_from
 from inspect_scout._grep_scanner._event import event_as_str
 from inspect_scout._transcript.handle import SpooledTranscriptHandle
 from inspect_scout._transcript.types import Transcript, TranscriptContent
@@ -225,35 +225,6 @@ async def test_a_cited_event_entry_is_an_event_reference() -> None:
     assert [(r.type, r.cite, r.id) for r in result.references] == [
         ("event", "[E2]", "score-10"),
         ("message", "[M5]", "a3-rewritten"),
-    ]
-
-
-@pytest.mark.anyio
-async def test_a_transform_is_not_given_event_entries() -> None:
-    given: list[list[str]] = []
-
-    async def assistant_only(messages: list[ChatMessage]) -> list[ChatMessage]:
-        given.append([m.text for m in messages])
-        return [m for m in messages if m.role == "assistant"]
-
-    recorded: list[str] = []
-    scan_fn = llm_scanner(
-        question="Is the score justified?",
-        answer="boolean",
-        events=["score"],
-        preprocessor=MessagesPreprocessor(transform=assistant_only),
-        model=_recording_model(recorded),
-    )
-
-    await _scan(scan_fn, _react_transcript())
-
-    assert given == [["What is 2+2?"], ["Adding."], ["4"], ["Checking."], ["4"]]
-    assert _headers(recorded[0]) == [
-        "[M1] ASSISTANT:",
-        "[M2] ASSISTANT:",
-        "[E1] SCORE (match): value=C target=4 intermediate",
-        "[M3] ASSISTANT:",
-        "[E2] SCORE (match): value=C target=4",
     ]
 
 

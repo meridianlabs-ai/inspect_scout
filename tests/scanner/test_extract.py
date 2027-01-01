@@ -32,6 +32,7 @@ from inspect_ai.model import (
 from inspect_ai.model._model import collapse_consecutive_user_messages
 from inspect_ai.tool import ToolCall, ToolCallError
 from inspect_scout._scanner.extract import (
+    EventEntry,
     MessagesPreprocessor,
     _extract_references,
     message_as_str,
@@ -1392,6 +1393,35 @@ async def test_message_numbering_with_transform() -> None:
     assert len(refs) == 2
     assert refs[0].id == "msg1"
     assert refs[1].id == "msg3"
+
+
+@pytest.mark.asyncio
+async def test_message_numbering_transform_is_not_given_event_entries() -> None:
+    given: list[list[str]] = []
+
+    async def keep_only_assistant(messages: list[ChatMessage]) -> list[ChatMessage]:
+        given.append([m.text for m in messages])
+        return [m for m in messages if m.role == "assistant"]
+
+    messages_as_str_fn, _ = message_numbering(
+        preprocessor=MessagesPreprocessor(transform=keep_only_assistant)
+    )
+    result = await messages_as_str_fn(
+        [
+            ChatMessageUser(content="User 1"),
+            ChatMessageAssistant(content="Assistant 1"),
+            EventEntry(id="event1", content="SCORE (match): value=C\n"),
+        ]
+    )
+    alone = await messages_as_str_fn(
+        [EventEntry(id="event2", content="SCORE (match): value=I\n")]
+    )
+
+    assert given == [["User 1", "Assistant 1"]]
+    assert "[M1] ASSISTANT:\nAssistant 1\n" in result
+    assert "User 1" not in result
+    assert result.endswith("[E1] SCORE (match): value=C\n")
+    assert alone == "[E2] SCORE (match): value=I\n"
 
 
 @pytest.mark.asyncio

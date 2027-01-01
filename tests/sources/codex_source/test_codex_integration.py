@@ -15,6 +15,7 @@ from inspect_ai.event import (
     SpanBeginEvent,
     ToolEvent,
 )
+from inspect_ai.model import ChatMessageTool
 
 from tests.sources.message_id_checks import (
     assert_message_ids_consistent,
@@ -404,6 +405,169 @@ async def test_compaction_call_counts_its_tokens_and_keeps_the_last_tool_output(
         ("assistant", "Post-compaction"),
     ]
     assert_message_ids_consistent(t)
+
+
+def _function_call(name: str, call_id: str) -> tuple[str, dict[str, Any]]:
+    return (
+        "response_item",
+        {"type": "function_call", "name": name, "arguments": "{}", "call_id": call_id},
+    )
+
+
+def _function_output(
+    call_id: str, output: str, **fields: str
+) -> tuple[str, dict[str, Any]]:
+    return (
+        "response_item",
+        {
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": output,
+            **fields,
+        },
+    )
+
+
+@pytest.mark.parametrize("compacted", [True, False])
+@pytest.mark.parametrize("function", ["shell", "spawn_agent"])
+@pytest.mark.asyncio
+async def test_tool_outputs_that_no_later_call_saw_are_kept(
+    tmp_path: Path, function: str, compacted: bool
+) -> None:
+    thread_id = "0199aaaa-0000-7000-8000-00000000000c"
+    after = [
+        ("compacted", {"message": "Summary"}),
+        _message("assistant", "Done"),
+        ("token_usage_record", _usage_record(40, "resp_2")),
+    ]
+    _write_rollout(
+        tmp_path,
+        thread_id,
+        [
+            ("session_meta", {"id": thread_id, "history_mode": "paginated"}),
+            _message("user", "Run them"),
+            _function_call(function, "call_1"),
+            _function_call(function, "call_2"),
+            # the session stopped while this one ran: it has no output
+            _function_call(function, "call_3"),
+            ("token_usage_record", _usage_record(100, "resp_1")),
+            _function_output("call_1", "first"),
+            _function_output("call_2", "", id="fco_2"),
+            *(after if compacted else []),
+        ],
+    )
+
+    t = await _import_one(tmp_path, thread_id)
+
+    results = {f"{thread_id}-6": "call_1", "fco_2": "call_2"}
+    assert [(m.role, m.text) for m in t.messages] == [
+        ("user", "Run them"),
+        ("assistant", ""),
+        ("tool", "first"),
+        ("tool", ""),
+        *([("user", "Summary"), ("assistant", "Done")] if compacted else []),
+    ]
+    assert {m.id: m.tool_call_id for m in t.messages if m.role == "tool"} == results
+    assert results == {
+        e.message_id: e.id
+        for e in t.events
+        if isinstance(e, ToolEvent) and e.message_id
+    }
+    assert_message_ids_consistent(t)
+
+
+@pytest.mark.parametrize(
+    "after_first_call,results",
+    [
+        pytest.param(
+            [
+                _function_output("call_0", "first"),
+                _function_call("shell", "call_0"),
+                ("token_usage_record", _usage_record(40, "resp_2")),
+                _function_output("call_0", "second"),
+            ],
+            [("4", "first", None), ("7", "second", None)],
+            id="reused_call_id",
+        ),
+        pytest.param(
+            [("event_msg", {"type": "turn_aborted", "reason": "interrupted"})],
+            [("call_0-aborted", "", "aborted: interrupted")],
+            id="aborted",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_last_tool_output_has_the_id_of_its_own_message(
+    tmp_path: Path,
+    after_first_call: list[tuple[str, dict[str, Any]]],
+    results: list[tuple[str, str, str | None]],
+) -> None:
+    thread_id = "0199aaaa-0000-7000-8000-00000000000c"
+    _write_rollout(
+        tmp_path,
+        thread_id,
+        [
+            ("session_meta", {"id": thread_id, "history_mode": "paginated"}),
+            _message("user", "Run it"),
+            _function_call("shell", "call_0"),
+            ("token_usage_record", _usage_record(100, "resp_1")),
+            *after_first_call,
+        ],
+    )
+
+    t = await _import_one(tmp_path, thread_id)
+
+    assert [
+        (m.id, m.text, m.error.message if m.error else None)
+        for m in t.messages
+        if isinstance(m, ChatMessageTool)
+    ] == [(f"{thread_id}-{key}", text, error) for key, text, error in results]
+    assert_message_ids_consistent(t)
+
+
+@pytest.mark.asyncio
+async def test_unanswered_call_a_fork_repeats_is_not_given_its_parents_result(
+    tmp_path: Path,
+) -> None:
+    parent_id = "0199aaaa-0000-7000-8000-00000000000c"
+    child_id = "0199aaaa-0000-7000-8000-00000000000d"
+    calls = [
+        _message("user", "Run them"),
+        _function_call("spawn_agent", "call_spawn"),
+        _function_call("shell", "call_shell"),
+        ("token_usage_record", _usage_record(100, "resp_1")),
+    ]
+    _write_rollout(
+        tmp_path,
+        parent_id,
+        [
+            ("session_meta", {"id": parent_id, "history_mode": "paginated"}),
+            *calls,
+            _function_output("call_spawn", json.dumps({"agent_id": child_id})),
+            _function_output("call_shell", "done", id="fco_parent"),
+        ],
+    )
+    _write_rollout(
+        tmp_path,
+        child_id,
+        [
+            ("session_meta", {"id": child_id, "history_mode": "paginated"}),
+            *calls,
+            _message("assistant", "child"),
+            ("token_usage_record", _usage_record(40, "resp_2")),
+        ],
+    )
+
+    t = await _import_one(tmp_path, parent_id)
+
+    assert {
+        e.span_id: e.message_id
+        for e in t.events
+        if isinstance(e, ToolEvent) and e.id == "call_shell"
+    } == {
+        f"tool-{parent_id}-call_shell": "fco_parent",
+        f"tool-{child_id}-call_shell": None,
+    }
 
 
 # ── sub-agents ───────────────────────────────────────────────────────────

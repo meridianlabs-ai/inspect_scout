@@ -6,11 +6,12 @@ and reviewing threads live in their own rollout files, located by thread
 id).
 """
 
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Sequence
 from logging import getLogger
 from pathlib import Path
 
-from inspect_ai.event import Event
+from inspect_ai.event import Event, ToolEvent
 from inspect_swe._codex_cli._events import (
     RolloutEvent,
     SessionMetaEvent,
@@ -19,6 +20,14 @@ from inspect_swe._codex_cli._events import (
 )
 from inspect_swe._codex_cli._events import (
     process_rollout_events as _swe_process_rollout_events,
+)
+from inspect_swe._codex_cli._events.rollout_models import (
+    ResponseCustomToolCall,
+    ResponseCustomToolCallOutput,
+    ResponseFunctionCall,
+    ResponseFunctionCallOutput,
+    ResponseLocalShellCall,
+    TurnAbortedEvent,
 )
 
 from .client import (
@@ -46,6 +55,42 @@ def own_session_meta(rollout_file: Path) -> SessionMetaEvent | None:
     return meta
 
 
+def _result_message_ids(events: Sequence[RolloutEvent]) -> dict[str, deque[str]]:
+    """The IDs of the messages with each call ID's results, in order.
+
+    These are the IDs the converter gives those messages: the output item's own,
+    or the thread's plus the item's position. Codex answers the calls an
+    interrupt left open itself. An output of a call that has one already (a code
+    mode script can add some) is not the result its tool event has.
+    """
+    meta = next((e for e in events if isinstance(e, SessionMetaEvent)), None)
+    thread_id = (meta.thread_id if meta else None) or "rollout"
+    own_start = meta.subagent_history_start_ordinal if meta else None
+    message_ids: dict[str, deque[str]] = defaultdict(deque)
+    pending: dict[str, None] = {}
+    for index, event in enumerate(events):
+        if own_start is not None:
+            # The parent's history, which a sub-agent's rollout starts with.
+            if event.ordinal is None or event.ordinal < own_start:
+                continue
+            own_start = None
+        if isinstance(event, (ResponseFunctionCall, ResponseCustomToolCall)):
+            pending[event.call_id] = None
+        elif isinstance(event, ResponseLocalShellCall):
+            pending[event.call_id or event.id or ""] = None
+        elif isinstance(
+            event, (ResponseFunctionCallOutput, ResponseCustomToolCallOutput)
+        ):
+            if event.call_id in pending:
+                del pending[event.call_id]
+                message_ids[event.call_id].append(event.id or f"{thread_id}-{index}")
+        elif isinstance(event, TurnAbortedEvent):
+            for call_id in pending:
+                message_ids[call_id].append(f"{thread_id}-{call_id}-aborted")
+            pending.clear()
+    return message_ids
+
+
 async def process_rollout_events(
     events: Sequence[RolloutEvent],
     finder: RolloutFinder,
@@ -57,6 +102,9 @@ async def process_rollout_events(
     file-based child-thread loader: a child thread's rollout is located
     via the finder, converted, and recursed into for its own children
     (depth accounting is handled by the shared processor).
+
+    Each tool event also gets the ID of the message with its result as its
+    `message_id`. It stays `None` for a call the rollout has no output for.
     """
 
     async def load_child_thread(thread_id: str, max_depth: int) -> list[Event]:
@@ -74,20 +122,32 @@ async def process_rollout_events(
         if not raw_lines:
             return []
         child_events = parse_rollout_events(raw_lines)
-        return [
-            event
-            async for event in _swe_process_rollout_events(
-                child_events,
-                max_depth=max_depth,
-                child_loader=load_child_thread,
-            )
-        ]
+        return [event async for event in convert_thread(child_events, max_depth)]
 
-    async for event in _swe_process_rollout_events(
-        events,
-        max_depth=max_depth,
-        child_loader=load_child_thread,
-    ):
+    async def convert_thread(
+        thread_events: Sequence[RolloutEvent], max_depth: int
+    ) -> AsyncIterator[Event]:
+        message_ids = _result_message_ids(thread_events)
+        children: set[int] = set()
+
+        async def load_child(thread_id: str, max_depth: int) -> list[Event]:
+            child_events = await load_child_thread(thread_id, max_depth)
+            children.update(id(event) for event in child_events)
+            return child_events
+
+        async for event in _swe_process_rollout_events(
+            thread_events,
+            max_depth=max_depth,
+            child_loader=load_child,
+        ):
+            # A child's rollout can repeat its parent's calls, so its events
+            # get their IDs from its own.
+            if isinstance(event, ToolEvent) and id(event) not in children:
+                results = message_ids[event.id]
+                event.message_id = results.popleft() if results else None
+            yield event
+
+    async for event in convert_thread(events, max_depth):
         yield event
 
 

@@ -21,7 +21,7 @@ from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Iterator
 
-from inspect_ai.event import Event, InfoEvent, ModelEvent, SpanBeginEvent
+from inspect_ai.event import Event, InfoEvent, ModelEvent, SpanBeginEvent, ToolEvent
 
 if TYPE_CHECKING:
     from inspect_scout import Transcript
@@ -303,7 +303,7 @@ async def _create_transcript(
     # real thread boundary. Spawned child events, in contrast, are assigned an
     # explicit span_id by the rollout processor and remain excluded here.
     timeline = timeline_build(scout_events)
-    root_events = [event for event in scout_events if event.span_id is None]
+    root_events = _thread_events(scout_events, None)
     conversation = span_conversation(root_events, compaction="all")
     if not conversation.messages:
         # `codex exec review` starts a thread that makes no model call of
@@ -377,7 +377,30 @@ def _top_level_agent_events(events: list[Event]) -> Iterator[list[Event]]:
             and agent.type == "agent"
             and agent.parent_id is None
         ):
-            yield [event for event in events if event.span_id == agent.id]
+            yield _thread_events(events, agent.id)
+
+
+def _thread_events(events: list[Event], span_id: str | None) -> list[Event]:
+    """One thread's events: those directly in its span, and its calls' tool events.
+
+    A tool event is in a span of its own, or in the span of the agent its call
+    started.
+
+    Args:
+        events: The transcript's events.
+        span_id: The thread's agent span, or `None` for the root thread.
+    """
+    call_spans = {
+        event.id
+        for event in events
+        if isinstance(event, SpanBeginEvent) and event.parent_id == span_id
+    }
+    return [
+        event
+        for event in events
+        if event.span_id == span_id
+        or (isinstance(event, ToolEvent) and event.span_id in call_spans)
+    ]
 
 
 def _extract_metadata(meta: SessionMetaEvent) -> dict[str, Any]:

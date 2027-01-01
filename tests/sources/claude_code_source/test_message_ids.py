@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from inspect_ai.event import Event, ModelEvent
+from inspect_ai.event import Event, ModelEvent, ToolEvent
+from inspect_ai.model import ChatMessageTool
 from inspect_scout import Transcript
 from inspect_scout.sources import claude_code
 from inspect_scout.sources._claude_code import message_ids, transcripts
@@ -342,6 +343,137 @@ async def test_copies_of_a_split_response_share_its_edit_id(tmp_path: Path) -> N
     ]
     assert len(copies) == 2
     assert copies[0] == copies[1] != "msg_s1_001"
+
+
+def _chain(*lines: dict[str, Any]) -> list[dict[str, Any]]:
+    """The lines as one session, each the child of the one before."""
+    session = {key: lines[0][key] for key in ("sessionId", "slug")}
+    return [
+        {**line, **session, "parentUuid": parent["uuid"] if parent else None}
+        for line, parent in zip(lines, [None, *lines], strict=False)
+    ]
+
+
+def _two_tool_calls() -> list[dict[str, Any]]:
+    """A prompt, a reply that calls two tools, and a line for each result."""
+    prompt, reply, first, _ = _lines("tool_call_conversation.jsonl")
+    call = reply["message"]["content"][-1]
+    reply["message"]["content"].append({**call, "id": "toolu_second"})
+    [result] = first["message"]["content"]
+    second = {
+        **first,
+        "uuid": "second-result",
+        "message": {
+            "role": "user",
+            "content": [{**result, "tool_use_id": "toolu_second", "content": ""}],
+        },
+    }
+    return [prompt, reply, first, second]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compacted", [True, False])
+@pytest.mark.parametrize(
+    "lines,results",
+    [
+        pytest.param(
+            _two_tool_calls(),
+            {"tool-003": "toolu_read_001", "second-result": "toolu_second"},
+            id="parallel_calls",
+        ),
+        pytest.param(
+            _agent_session_lines()[:3], {"agent-003": "toolu_task_001"}, id="agent"
+        ),
+        # the session stopped while the second tool ran: it has no result
+        pytest.param(
+            _two_tool_calls()[:3], {"tool-003": "toolu_read_001"}, id="no_result"
+        ),
+    ],
+)
+async def test_tool_results_that_no_later_call_saw_are_kept(
+    tmp_path: Path,
+    lines: list[dict[str, Any]],
+    results: dict[str, str],
+    compacted: bool,
+) -> None:
+    after = _lines("compaction_session.jsonl")[2:] if compacted else []
+
+    transcript = await _import_lines(
+        tmp_path / "session" / "session.jsonl", _chain(*lines, *after)
+    )
+
+    before = transcript.messages[: 2 + len(results)]
+    assert [m.role for m in before] == ["user", "assistant"] + ["tool"] * len(results)
+    assert {m.id: m.tool_call_id for m in before if m.role == "tool"} == results
+    assert ids(transcript.messages[len(before) :]) == (
+        ["compact-004", "compact-005", "msg_assistant_041"] if compacted else []
+    )
+    assert results == {
+        e.message_id: e.id
+        for e in transcript.events
+        if isinstance(e, ToolEvent) and e.message_id
+    }
+    assert_message_ids_consistent(transcript)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lines",
+    [
+        pytest.param(_lines("tool_call_conversation.jsonl")[:3], id="tool"),
+        pytest.param(_agent_session_lines()[:3], id="agent"),
+    ],
+)
+async def test_reused_call_id_gets_the_result_of_its_own_call(
+    tmp_path: Path, lines: list[dict[str, Any]]
+) -> None:
+    prompt, reply, result = lines
+    [block] = result["message"]["content"]
+    again = {
+        **reply,
+        "uuid": "reply-again",
+        "timestamp": "2027-01-01T00:00:00.000Z",
+        "message": {**reply["message"], "id": "msg_again"},
+    }
+    failed = {
+        **result,
+        "uuid": "result-again",
+        "timestamp": "2027-01-01T00:00:01.000Z",
+        "message": {
+            "role": "user",
+            "content": [{**block, "content": "exit 1", "is_error": True}],
+        },
+    }
+
+    transcript = await _import_lines(
+        tmp_path / "session" / "session.jsonl",
+        _chain(prompt, reply, result, again, failed),
+    )
+
+    last = transcript.messages[-1]
+    assert isinstance(last, ChatMessageTool)
+    # no error: the converter's own message for a failed call has none
+    assert (last.id, last.text, last.error) == ("result-again", "exit 1", None)
+    assert_message_ids_consistent(transcript)
+
+
+@pytest.mark.asyncio
+async def test_hash_ids_of_tool_results_agree_with_their_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unpaired(conversation: Sequence[BaseEvent], events: Any) -> None:
+        raise message_ids.UnpairedModelEventsError("unpaired")
+
+    monkeypatch.setattr(message_ids, "apply_source_ids", unpaired)
+
+    transcript = await _import_lines(
+        tmp_path / "session" / "session.jsonl", _chain(*_two_tool_calls()[:3])
+    )
+
+    [event, unanswered] = [e for e in transcript.events if isinstance(e, ToolEvent)]
+    assert event.message_id is not None
+    assert ids(transcript.messages)[2:] == [event.message_id]
+    assert unanswered.message_id is None
 
 
 @pytest.mark.asyncio

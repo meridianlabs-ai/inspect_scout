@@ -452,20 +452,23 @@ Decisions made after the proposal:
    A review imported alone is stored again, inside its parent, when a later
    import selects both. The alternatives lose the first case too: a stored
    transcript is never rewritten, whatever identity the review has.
-10. **Messages come from root-scoped events, not `timeline.root`.** This
-    differs from the Claude Code source. `timeline_build` can classify a
-    post-compaction model call as a utility agent when its refreshed system
-    prompt differs from the first one, and that inferred span is not a
-    thread boundary. Spawned children carry an explicit `span_id` and stay
-    excluded.
+10. **Messages come from root-scoped events, not `timeline.root`.** These
+    include the tool events of the root thread's calls, which are in spans of
+    their own. This differs from the Claude Code source. `timeline_build` can
+    classify a post-compaction model call as a utility agent when its
+    refreshed system prompt differs from the first one, and that inferred
+    span is not a thread boundary. Spawned children carry an explicit
+    `span_id` and stay excluded.
 11. **Injected context becomes system messages.** Codex writes
     `<user_instructions>`, `<environment_context>` and similar blocks with
     `role: user`. They convert to system messages, so the log keeps them and
     a transcript's user messages are what the user said.
 12. **Ids come from the rollout.** A message takes its rollout item's id and
     a model event takes its response's first item's id; a file without item
-    ids gets the thread id plus the item's position. `messages_from` names
-    the model calls behind `Transcript.messages`, as in the other sources.
+    ids gets the thread id plus the item's position. A tool event's
+    `message_id` is the id of the message with its output. `messages_from`
+    names the model calls behind `Transcript.messages`, as in the other
+    sources.
 13. **inspect_swe owns the line format, scout owns the disk layout.** Format
     rules that scout first carried (the sub-agent source taxonomy, cutting
     a parent's history at an ordinal, recognizing a `session_meta` line) now
@@ -610,8 +613,8 @@ Not read yet:
 - A message recorded after the thread's last model response: a prompt
   whose turn ended in an error or an interrupt before the model answered,
   or a review's result in a thread that made no later call.
-  `Transcript.messages` is the input and output of the last model call,
-  so it ends before them. The events keep them.
+  `Transcript.messages` ends with the last model call and the results of
+  its tool calls, so it has none of them. The events keep them.
 - Tool outputs as the model saw them. Codex cuts an output that is longer
   than the limit its line records before it sends it, and the rollout
   keeps the full text. `ModelEvent.input` has the full text. No local

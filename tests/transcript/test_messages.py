@@ -1,6 +1,6 @@
 """Tests for message extraction with compaction boundary handling."""
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import datetime
 from typing import Any, Literal, Protocol
 
@@ -20,6 +20,7 @@ from inspect_ai.model import (
 from inspect_ai.model._compaction.memory import clear_memory_content
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_output import ChatCompletionChoice
+from inspect_ai.model._trim import trim_messages
 from inspect_ai.tool import ToolCall, ToolCallError, ToolInfo
 from inspect_scout._scanner.extract import message_numbering
 from inspect_scout._transcript.messages import (
@@ -851,38 +852,98 @@ def test_messages_a_trim_dropped_are_kept(
     assert [m.id for m in result] == expected
 
 
-def test_message_a_trim_edited_appears_once() -> None:
-    """Inspect's trim clears the content of a `memory` call it keeps."""
+async def _inspect_trim(conversation: list[ChatMessage]) -> list[ChatMessage]:
+    """Inspect's trim, which removes the orphaned call `c2` from `out-m2`."""
+    return await trim_messages(conversation, preserve=0.75)
+
+
+async def _inspect_trim_and_memory(
+    conversation: list[ChatMessage],
+) -> list[ChatMessage]:
+    """Inspect's trim, then its clearing of the memory call: two edits of `out-m2`."""
+    return clear_memory_content(await _inspect_trim(conversation))
+
+
+async def _drop_first_call_and_clear_memory(
+    conversation: list[ChatMessage],
+) -> list[ChatMessage]:
+    return clear_memory_content([*conversation[:2], *conversation[4:]])
+
+
+async def _drop_first_call_and_edit_under_a_random_id(
+    conversation: list[ChatMessage],
+) -> list[ChatMessage]:
+    """As inspect_ai 0.3.289 and older edit a message: under a random ID."""
+    kept = [*conversation[:2], *conversation[4:]]
+    return [
+        m.model_copy(update={"id": "random-id"}) if m.id == "out-m2" else m
+        for m in kept
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "trim",
+    [
+        pytest.param(_inspect_trim, id="orphaned_call"),
+        pytest.param(_drop_first_call_and_clear_memory, id="memory"),
+        pytest.param(_inspect_trim_and_memory, id="orphaned_call_and_memory"),
+        pytest.param(_drop_first_call_and_edit_under_a_random_id, id="old_log"),
+    ],
+)
+async def test_message_a_trim_edited_appears_once(
+    trim: Callable[[list[ChatMessage]], Awaitable[list[ChatMessage]]],
+) -> None:
+    """A trim can edit a message it keeps, under a new ID.
+
+    `out-m2` calls `memory` (m1), a handoff (h1) and `c2` in parallel. The
+    handoff's messages come before the result of `c2`, so Inspect's trim takes
+    that result as orphaned and removes `c2` from `out-m2`.
+    """
     m1 = _make_calling_event([_sys, _user1], "c1", uuid="m1")
     m2 = _make_calling_event(
         [*m1.input, m1.output.message, _make_result_message("c1")], uuid="m2"
     )
     m2.output.message.tool_calls = [
-        ToolCall(
-            id="m1",
-            function="memory",
-            arguments={"command": "create", "path": "/memories/a", "file_text": "x"},
-        )
+        ToolCall(id="m1", function="memory", arguments={"file_text": "note"}),
+        ToolCall(id="h1", function="transfer_to_helper", arguments={}),
+        ToolCall(id="c2", function="bash", arguments={}),
     ]
-    post_input = clear_memory_content(
-        [_sys, _user1, m2.output.message, _make_result_message("m1")]
+    helper: list[ChatMessage] = [
+        ChatMessageAssistant(content="helper done", id="helper"),
+        ChatMessageUser(content="The helper agent finished", id="helper-end"),
+    ]
+    m3 = _make_calling_event(
+        [
+            *m2.input,
+            m2.output.message,
+            *map(_make_result_message, ["m1", "h1"]),
+            *helper,
+            _make_result_message("c2"),
+        ],
+        "c3",
+        uuid="m3",
     )
-    edited = post_input[2]
+    post_input = await trim([*m3.input, m3.output.message, _make_result_message("c3")])
     events: list[Event] = [
         m1,
         _make_result_event("c1"),
         m2,
-        _make_result_event("m1"),
+        *map(_make_result_event, ["m1", "h1", "c2"]),
+        m3,
+        _make_result_event("c3"),
         _make_compaction_event("trim"),
-        _make_calling_event(post_input, uuid="m3"),
+        _make_calling_event(post_input, uuid="m4"),
     ]
 
     result = span_messages(events)
 
-    assert edited.id != m2.output.message.id
-    assert [m.id for m in result] == (
-        ["sys-1", "u-1", "out-m1", "msg-c1", edited.id, "msg-m1", "out-m3"]
-    )
+    assert "out-m2" not in [m.id for m in post_input]
+    assert [m.id for m in result] == [
+        *["sys-1", "u-1", "out-m1", "msg-c1", "out-m2", "msg-m1", "msg-h1"],
+        *["helper", "helper-end", "msg-c2", "out-m3", "msg-c3", "out-m4"],
+    ]
+    assert result[4] is m2.output.message
 
 
 @pytest.mark.parametrize("compaction", ["last", 1])

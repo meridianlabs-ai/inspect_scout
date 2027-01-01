@@ -30,7 +30,6 @@ from inspect_ai.model import (
     get_model,
 )
 from inspect_ai.model._chat_message import ChatMessageBase
-from inspect_ai.model._message_ids import content_hash, edit_id
 from inspect_ai.model._model_info import get_model_info
 from inspect_ai.tool import ToolCall, ToolInfo
 
@@ -673,7 +672,8 @@ def _step_messages(steps: Sequence[_CompactionStep]) -> list[list[ChatMessage]]:
 
     A tool result recorded after a region's last model call is left out if a
     later step has it: a compaction can keep recent results. A step after a
-    trim leaves out the messages that the trim steps before it emitted.
+    trim leaves out the messages that the trim steps before it emitted, and
+    the trim's edits of them.
     """
     results: list[list[ChatMessage]] = []
     later: list[_Answer] = []
@@ -694,7 +694,9 @@ def _step_messages(steps: Sequence[_CompactionStep]) -> list[list[ChatMessage]]:
     for step, messages in zip(steps, results, strict=True):
         kept.append([m for m in messages if _message_key(m) not in trimmed])
         trimmed = (
-            trimmed | set(map(_message_key, kept[-1]))
+            trimmed
+            | set(map(_message_key, messages))
+            | _trim_edits(messages, step.post.input)
             if isinstance(step, _TrimPrefix)
             else set()
         )
@@ -1053,8 +1055,9 @@ def _trim_prefix(
 
     A trim drops messages from the start of a conversation, or after the start
     it keeps (Inspect's ``CompactionTrim`` keeps the system and input messages).
-    A message the trim kept but edited, such as a ``memory`` call with its
-    content cleared, is taken as its edit.
+    A message the trim kept but edited is not in ``post_input`` either, so it
+    counts as dropped. The steps after the trim leave out its edit
+    (``_trim_edits``).
 
     Args:
         pre_messages: The conversation before the trim.
@@ -1064,29 +1067,34 @@ def _trim_prefix(
         The messages of ``pre_messages`` up to and including the last one that
         is not in ``post_input``. Empty if the trim dropped none of them.
     """
-    edits = _trim_edits(pre_messages, post_input)
-    messages = [edits.get(m.id, m) if m.id is not None else m for m in pre_messages]
     kept = set(map(_message_key, post_input))
-    dropped = [i for i, m in enumerate(messages) if _message_key(m) not in kept]
-    return messages[: dropped[-1] + 1] if dropped else []
+    dropped = [i for i, m in enumerate(pre_messages) if _message_key(m) not in kept]
+    return pre_messages[: dropped[-1] + 1] if dropped else []
 
 
 def _trim_edits(
     pre_messages: list[ChatMessage], post_input: list[ChatMessage]
-) -> dict[str, ChatMessage]:
-    """Inspect's edits of messages a trim kept, by the ID of the message edited."""
+) -> set[str]:
+    """The IDs of the messages a trim kept but edited, as the trimmed input has them.
+
+    Inspect's trim can remove orphaned tool calls from a message, or clear the
+    content of its ``memory`` calls, under a new ID. The edit is new after the
+    trim and keeps some of the original's call IDs.
+    """
     pre_ids = {m.id for m in pre_messages}
-    new = [
-        (message, content_hash(message))
-        for message in post_input
-        if message.id is not None and message.id not in pre_ids
+    pre_calls = [
+        {call.id for call in m.tool_calls}
+        for m in pre_messages
+        if isinstance(m, ChatMessageAssistant) and m.tool_calls
     ]
     return {
-        source.id: edited
-        for source in pre_messages
-        if source.id is not None
-        for edited, digest in new
-        if edit_id(source.id, digest) == edited.id
+        m.id
+        for m in post_input
+        if isinstance(m, ChatMessageAssistant)
+        and m.tool_calls
+        and m.id is not None
+        and m.id not in pre_ids
+        and any({call.id for call in m.tool_calls} <= calls for calls in pre_calls)
     }
 
 

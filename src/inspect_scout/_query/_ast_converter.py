@@ -389,7 +389,18 @@ def _typed_value(value_info: dict[str, Any]) -> ScalarValue:
         return None
     if value_type == "BOOLEAN":
         return bool(value)
-    if value_type in ("INTEGER", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT"):
+    if isinstance(value, dict) and value_type in ("HUGEINT", "UHUGEINT", "DECIMAL"):
+        # 128-bit values (including wide DECIMAL coefficients) are stored as two
+        # 64-bit words. For signed types, the upper word carries the sign.
+        value = (int(value["upper"]) << 64) + int(value["lower"])
+    if value_type in (
+        "INTEGER",
+        "BIGINT",
+        "SMALLINT",
+        "TINYINT",
+        "HUGEINT",
+        "UHUGEINT",
+    ):
         return int(value)
     if value_type in ("FLOAT", "DOUBLE"):
         return float(value)
@@ -398,11 +409,9 @@ def _typed_value(value_info: dict[str, Any]) -> ScalarValue:
         # e.g., 0.5 is stored as value=5, scale=1
         type_details = type_info.get("type_info", {})
         scale: int = type_details.get("scale", 0)
-        int_val: int = int(value) if value is not None else 0
-        if scale > 0:
-            result: float = float(int_val) / (10**scale)
-            return result
-        return float(int_val)
+        # int / int rounds once, so this equals float() of the literal's text
+        result: float = int(value) / (10**scale)
+        return result
     if value_type == "VARCHAR":
         return str(value)
     if value_type == "DATE":

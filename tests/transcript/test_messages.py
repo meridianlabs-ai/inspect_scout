@@ -857,6 +857,21 @@ def _edited_again_events() -> list[Event]:
     ]
 
 
+def _overflow_events() -> list[Event]:
+    """On a context overflow, `react()` discards the failed turn and trims."""
+    m1 = _make_calling_event([_sys, _user1], "c1", uuid="m1")
+    conversation = [*m1.input, m1.output.message, _make_result_message("c1")]
+    failed = _make_model_event(conversation, uuid="m2", output_id="failed")
+    failed.output.choices[0].stop_reason = "model_length"
+    return [
+        m1,
+        _make_result_event("c1"),
+        failed,
+        _make_compaction_event("trim"),
+        _make_model_event(conversation, uuid="m3", output_id="good"),
+    ]
+
+
 def _memory_kept_by_two_trims_events() -> list[Event]:
     """The first trim clears a `memory` call, and the second trim keeps it."""
     m1 = _make_calling_event([_sys, _user1], "c1", uuid="m1")
@@ -996,6 +1011,12 @@ def _memory_kept_by_two_trims_events() -> list[Event]:
                 *["msg-m1", "out-m4", "msg-c4", "out-m5"],
             ],
             id="edit_kept_by_two_trims",
+        ),
+        pytest.param(
+            _overflow_events(),
+            "all",
+            ["sys-1", "u-1", "out-m1", "msg-c1", "good"],
+            id="output_discarded_on_overflow",
         ),
     ],
 )

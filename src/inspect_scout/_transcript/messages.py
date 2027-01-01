@@ -714,9 +714,17 @@ def _step_messages(
 
 
 def _conversation(segment: _FullSegment) -> list[ChatMessage]:
-    """A region's last input and output, then every result recorded after it."""
+    """A region's last input and output, then every result recorded after it.
+
+    An output that hit the context limit is left out: an agent discards it and
+    compacts (Inspect's ``react()`` forces a compaction).
+    """
     event = segment.event
-    messages = _segment_messages(event)
+    messages = (
+        list(event.input)
+        if event.output.stop_reason == "model_length"
+        else _segment_messages(event)
+    )
     answers = _later_answers(event, messages, segment.tool_events)
     return [*messages, *(answer.result for answer in answers)]
 

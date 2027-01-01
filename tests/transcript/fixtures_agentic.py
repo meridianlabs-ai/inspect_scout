@@ -509,3 +509,45 @@ def agentic_transcript() -> Transcript:
         timelines=[],
         metadata={},
     )
+
+
+def compacted_tool_call_events() -> list[Event]:
+    """Three regions of one conversation, each ending with tool results.
+
+    The calls are `a`; then `b` and `c`, where `c` opens an agent span holding
+    its own tool event; then `d`, which ends the transcript.
+    """
+    reset_ids()
+
+    def calling(label: str, *calls: str) -> ModelEvent:
+        event = _model_event(
+            label=label, system_prompt="MAIN", output_text=label, span_id=None
+        )
+        event.output.message.tool_calls = [
+            ToolCall(id=f"call-{call}", function="search", arguments={})
+            for call in calls
+        ]
+        return event
+
+    def result(call: str, span_id: str | None = None) -> ToolEvent:
+        return _tool_event(label=call, function="search", payload=call, span_id=span_id)
+
+    return [
+        calling("region-1", "a"),
+        result("a"),
+        _compaction_event(label="compact-1", type="summary", span_id=None),
+        calling("region-2", "b", "c"),
+        result("b"),
+        _span_begin(span_id="sub", name="sub", span_type="agent", parent_id=None),
+        result("c", span_id="sub"),
+        *(
+            _model_event(
+                label=label, system_prompt="MAIN", output_text=label, span_id="sub"
+            )
+            for label in ("sub-1", "sub-2")
+        ),
+        _span_end(span_id="sub"),
+        _compaction_event(label="compact-2", type="summary", span_id=None),
+        calling("region-3", "d"),
+        result("d"),
+    ]

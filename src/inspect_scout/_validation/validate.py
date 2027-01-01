@@ -145,14 +145,12 @@ async def _validate_labels(
         if expect_positive:
             # true: pass if ANY result has non-negative value
             validation_results[label] = any(
-                is_positive_value(Result.model_validate(item).value)
-                for item in label_results
+                is_positive_value(item.get("value")) for item in label_results
             )
         else:
             # false: pass if NO results OR ALL have negative values
             validation_results[label] = all(
-                not is_positive_value(Result.model_validate(item).value)
-                for item in label_results
+                not is_positive_value(item.get("value")) for item in label_results
             )
 
     return validation_results

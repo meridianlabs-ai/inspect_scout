@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -12,7 +13,11 @@ from inspect_ai.model import ChatMessageSystem
 from inspect_scout._transcript.timeline import TimelineSpan, _walk_spans
 from inspect_scout._transcript.types import Transcript, TranscriptInfo
 
-from tests.transcript.fixtures_agentic import agentic_events, agentic_transcript
+from tests.transcript.fixtures_agentic import (
+    agentic_events,
+    agentic_transcript,
+    compacted_tool_call_events,
+)
 
 
 def _classify(name: str, event: ModelEvent) -> object:
@@ -160,7 +165,7 @@ def test_selection_uuidless_raises() -> None:
     """
     from inspect_scout._transcript.timeline_stream import (
         _StubSkeletonUnsupported,
-        needed_model_event_uuids,
+        needed_event_uuids,
     )
 
     events = agentic_events()
@@ -168,7 +173,7 @@ def test_selection_uuidless_raises() -> None:
     events = [e.model_copy(update={"uuid": None}) if e is target else e for e in events]
     tree = timeline_build(events)
     with pytest.raises(_StubSkeletonUnsupported):
-        needed_model_event_uuids(tree.root, compaction="last", depth=None)
+        needed_event_uuids(tree.root, compaction="last", depth=None)
 
 
 def _info(transcript: Transcript) -> TranscriptInfo:
@@ -259,6 +264,64 @@ async def test_stream_equals_materialized_segments(
         assert _scrub_agent_result(s_seg.span.model_dump()) == _scrub_agent_result(
             m_seg.span.model_dump()
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "compaction,results",
+    [
+        ("all", ["result-a", "result-b", "result-c", "result-d"]),
+        (2, ["result-b", "result-c", "result-d"]),
+        ("last", []),
+    ],
+)
+async def test_stream_restores_tool_results_no_later_call_saw(
+    compaction: Literal["all", "last"] | int, results: list[str]
+) -> None:
+    """Stubs have no tool results, so pass 2 puts back the ones messages use.
+
+    `a` is before the first compaction; `b` and `c` are answers to parallel
+    calls before the second, `c` from a call that opened an agent span; `d`
+    ends the transcript.
+    """
+    from inspect_scout._scanner.extract import message_numbering
+    from inspect_scout._transcript.handle import MaterializedTranscriptHandle
+    from inspect_scout._transcript.messages import transcript_messages
+    from inspect_scout._transcript.timeline import TimelineMessages
+    from inspect_scout._transcript.timeline_stream import stream_timeline_messages
+
+    transcript = Transcript(
+        transcript_id="t",
+        source_type="test",
+        source_id="t",
+        events=compacted_tool_call_events(),
+    )
+
+    async def load() -> Transcript:
+        return transcript
+
+    streamed = [
+        (seg.span.id, seg.messages_str)
+        async for seg in stream_timeline_messages(
+            MaterializedTranscriptHandle(load, _info(transcript)),
+            messages_as_str=message_numbering()[0],
+            model="mockllm/model",
+            compaction=compaction,
+        )
+    ]
+    materialized = []
+    async for seg in transcript_messages(
+        transcript,
+        messages_as_str=message_numbering()[0],
+        model="mockllm/model",
+        compaction=compaction,
+    ):
+        assert isinstance(seg, TimelineMessages)
+        materialized.append((seg.span.id, seg.messages_str))
+
+    assert streamed == materialized
+    text = dict(streamed)["main"]
+    assert re.findall(r"result-\w", text) == results
 
 
 LOGS_DIR = Path(__file__).parent.parent / "recorder" / "logs"

@@ -11,7 +11,10 @@ from inspect_ai._util.file import FileInfo
 from inspect_ai._util.kvstore import KVStore
 from inspect_ai.analysis import samples_df
 from inspect_ai.log._file import EvalLogInfo
-from inspect_scout._transcript.caching import samples_df_with_caching
+from inspect_scout._transcript.caching import (
+    samples_df_with_caching,
+    samples_df_with_caching_async,
+)
 from inspect_scout._transcript.eval_log import TranscriptColumns
 
 LOGS_DIR = Path(__file__).parent.parent / "recorder" / "logs"
@@ -138,19 +141,9 @@ class MockAsyncFilesystem:
     ) -> AsyncIterator[FileInfo]:
         # Return list of files for directory listings
         if path.rstrip("/") == "s3://bucket/dir":
+            yield create_file_info("s3://bucket/dir/archive.eval", "directory")
             yield create_file_info("s3://bucket/dir/log1.json", "file", "etag_1")
             yield create_file_info("s3://bucket/dir/log2.json", "file", "etag_2")
-
-
-def mock_log_files_from_ls(
-    file_infos: list[FileInfo], sort: bool = True
-) -> list[EvalLogInfo]:
-    """Mock log_files_from_ls to convert FileInfo to EvalLogInfo."""
-    return [
-        create_evalloginfo(fi.name)
-        for fi in file_infos
-        if fi.type == "file" and fi.name.endswith(".json")
-    ]
 
 
 @pytest.fixture
@@ -161,10 +154,7 @@ def mock_filesystem() -> Iterator[Mock]:
             "inspect_scout._transcript.caching.AsyncFilesystem",
             MockAsyncFilesystem,
         ),
-        patch(
-            "inspect_scout._transcript.caching.log_files_from_ls",
-            side_effect=mock_log_files_from_ls,
-        ),
+        patch("inspect_scout._transcript.caching.is_log_file", return_value=True),
         patch("inspect_scout._transcript.caching.filesystem") as filesystem_mock,
     ):
         yield filesystem_mock
@@ -406,12 +396,7 @@ def test_resolve_logs_concurrent_info_preserves_association(
             "inspect_scout._transcript.caching.AsyncFilesystem",
             DelayedInfoFilesystem,
         ),
-        patch(
-            "inspect_scout._transcript.caching.log_files_from_ls",
-            side_effect=lambda file_infos, sort: [
-                create_evalloginfo(fi.name) for fi in file_infos
-            ],
-        ),
+        patch("inspect_scout._transcript.caching.is_log_file", return_value=True),
     ):
         result = samples_df_with_caching(reader, paths)
         assert result["id"].tolist() == paths
@@ -439,10 +424,7 @@ def test_resolve_logs_s3_directory_prefix(
 
     with (
         patch("inspect_scout._transcript.caching.AsyncFilesystem", S3PrefixFilesystem),
-        patch(
-            "inspect_scout._transcript.caching.log_files_from_ls",
-            side_effect=mock_log_files_from_ls,
-        ),
+        patch("inspect_scout._transcript.caching.is_log_file", return_value=True),
     ):
         result = samples_df_with_caching(mock_reader, "s3://bucket/dir")
         assert sorted(_paths_read(mock_reader)) == [
@@ -521,3 +503,36 @@ def test_dataframe_cache_roundtrip(mock_filesystem: Mock) -> None:
     assert reader.call_count == 1
     pd.testing.assert_frame_equal(first, fresh, check_dtype=False)
     pd.testing.assert_frame_equal(second, fresh, check_dtype=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "logs_input,expected_paths,expected_rows",
+    [
+        ("s3://bucket/log.json", 1, 1),
+        (["s3://bucket/log1.json", "s3://bucket/log2.json"], 2, 2),
+        ([create_evalloginfo("s3://bucket/log.json"), "s3://bucket/log2.json"], 2, 2),
+    ],
+)
+async def test_samples_df_with_caching_async_reads_and_concatenates(
+    mock_kvstore: Mock,
+    mock_filesystem: Mock,
+    mock_reader: Mock,
+    logs_input: Any,
+    expected_paths: int,
+    expected_rows: int,
+) -> None:
+    """The async entry point normalises and reads the same inputs as the sync one."""
+    result = await samples_df_with_caching_async(mock_reader, logs_input)
+    assert len(_paths_read(mock_reader)) == expected_paths
+    assert len(result) == expected_rows
+
+
+@pytest.mark.asyncio
+async def test_samples_df_with_caching_async_empty_input(
+    mock_kvstore: Mock, mock_filesystem: Mock, mock_reader: Mock
+) -> None:
+    """Empty input short circuits before any read, as in the sync entry point."""
+    result = await samples_df_with_caching_async(mock_reader, [])
+    assert mock_reader.call_count == 0
+    assert result.empty

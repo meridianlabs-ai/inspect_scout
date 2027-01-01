@@ -1,7 +1,9 @@
 import json
 import os
 import traceback
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from dataclasses import replace
 from functools import partial
 from logging import getLogger
 from pathlib import Path
@@ -12,7 +14,10 @@ from typing import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Iterator,
+    Literal,
     Mapping,
+    NamedTuple,
     Sequence,
     cast,
 )
@@ -36,9 +41,13 @@ from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model import (
     Model,
     ModelRoles,
+    init_model_roles,
     init_model_usage,
     resolve_models,
+    role_usage_context_var,
+    sample_role_usage_context_var,
 )
+from inspect_ai.model._model import model_roles as active_model_roles
 from inspect_ai.model._model_config import (
     ModelConfig,
     model_config_to_model,
@@ -54,7 +63,12 @@ from typing_extensions import Unpack
 
 from inspect_scout._concurrency._mp_common import set_log_level
 from inspect_scout._project import read_project
-from inspect_scout._scanjob import merge_project_into_scanjob
+from inspect_scout._scanjob import (
+    copy_scanjob,
+    entries_by_scanner,
+    merge_project_into_scanjob,
+    project_model_roles,
+)
 from inspect_scout._scanner.metrics import metrics_accumulators
 from inspect_scout._transcript.local_files_cache import (
     cleanup_task_files_cache,
@@ -63,7 +77,7 @@ from inspect_scout._transcript.local_files_cache import (
 from inspect_scout._util.attachments import resolve_event_attachments
 from inspect_scout._util.refusal import RefusalError
 from inspect_scout._validation.predicates import PredicateFn
-from inspect_scout._validation.types import ValidationSet
+from inspect_scout._validation.types import ValidationCase, ValidationSet
 from inspect_scout._validation.validate import validate
 from inspect_scout._view.notify import view_notify_scan
 
@@ -97,9 +111,11 @@ from ._scanjob import (
     Scanners,
 )
 from ._scanjob_config import ScanJobConfig
+from ._scanner._loaders import is_identity_loader
 from ._scanner.loader import config_for_loader
 from ._scanner.result import (
     Error,
+    ReferenceTranscript,
     ReportInput,
     Result,
     ResultReport,
@@ -124,6 +140,7 @@ from ._transcript.types import (
     Transcript,
     TranscriptContent,
     TranscriptInfo,
+    TranscriptTooLargeToRecordError,
 )
 from ._transcript.util import union_transcript_contents
 from ._util.constants import DEFAULT_MAX_TRANSCRIPTS
@@ -134,6 +151,22 @@ if TYPE_CHECKING:
     from inspect_ai.log._transcript import Transcript as InspectTranscript
 
 logger = getLogger(__name__)
+
+# Tracks a ScanJob whose project merge was already performed by the CLI for the
+# current `scan()` call, so `scan_async()` skips a duplicate merge.
+_premerged_scanjob: ContextVar[ScanJob | None] = ContextVar(
+    "_premerged_scanjob", default=None
+)
+
+
+@contextmanager
+def _project_already_merged(scanjob: ScanJob) -> Iterator[None]:
+    """Scope a pre-merged `ScanJob` to one CLI `scan()` call."""
+    token = _premerged_scanjob.set(scanjob)
+    try:
+        yield
+    finally:
+        _premerged_scanjob.reset(token)
 
 
 def scan(
@@ -158,6 +191,7 @@ def scan(
     log_level: str | None = None,
     fail_on_error: bool = False,
     dry_run: bool = False,
+    record_input: Literal["copy", "reference"] = "copy",
     **deprecated: Unpack[ScanDeprecatedArgs],
 ) -> Status:
     """Scan transcripts.
@@ -194,6 +228,7 @@ def scan(
             "info", "warning", "error", "critical", or "notset" (defaults to "warning")
         fail_on_error: Re-raise exceptions instead of capturing them in results. Defaults to False.
         dry_run: Don't actually run the scan, just print the spec and return the status. Defaults to False.
+        record_input: How a transcript input is recorded in results: a self-contained copy (default), or a reference to the source transcript, which `resolve_input_reference()` reads back. Inputs other than a transcript, and a transcript yielded by a custom loader, are copied in either mode. A reference scan also thins the transcript metadata every row records.
         deprecated: Deprecated arguments.
 
     Returns:
@@ -223,6 +258,7 @@ def scan(
             log_level=log_level,
             fail_on_error=fail_on_error,
             dry_run=dry_run,
+            record_input=record_input,
             **deprecated,
         )
     )
@@ -249,6 +285,7 @@ async def scan_async(
     log_level: str | None = None,
     fail_on_error: bool = False,
     dry_run: bool = False,
+    record_input: Literal["copy", "reference"] = "copy",
     **deprecated: Unpack[ScanDeprecatedArgs],
 ) -> Status:
     """Scan transcripts.
@@ -284,6 +321,7 @@ async def scan_async(
             "info", "warning", "error", "critical", or "notset" (defaults to "warning")
         fail_on_error: Re-raise exceptions instead of capturing them in results. Defaults to False.
         dry_run: Don't actually run the scan, just print the spec and return the status. Defaults to False.
+        record_input: How a transcript input is recorded in results: a self-contained copy (default), or a reference to the source transcript, which `resolve_input_reference()` reads back. Inputs other than a transcript, and a transcript yielded by a custom loader, are copied in either mode. A reference scan also thins the transcript metadata every row records.
         deprecated: Deprecated arguments.
 
     Returns:
@@ -301,23 +339,25 @@ async def scan_async(
         show_results_warning()
         scans = results_deprecated
 
-    # resolve scanjob
+    # resolve scanjob (copy caller-owned ScanJob so per-call merges and
+    # overrides do not mutate it across calls)
+    premerged = isinstance(scanners, ScanJob) and _premerged_scanjob.get() is scanners
     if isinstance(scanners, ScanJob):
-        scanjob = scanners
+        scanjob = copy_scanjob(scanners)
     elif isinstance(scanners, ScanJobConfig):
         scanjob = ScanJob.from_config(scanners)
     else:
         scanjob = ScanJob(scanners=scanners)
 
-    if worklist is not None:
-        scanjob._worklist = await _resolve_worklist(worklist)
-
     # Apply project defaults and merging (handles transcripts, results, model,
     # worklist union, scanners union, validation union, tags union, metadata union,
     # generate_config merge)
-    merge_project_into_scanjob(project, scanjob)
+    if not premerged:
+        merge_project_into_scanjob(project, scanjob, model=model)
 
     # Apply function parameter overrides on top of merged values
+    if worklist is not None:
+        scanjob._worklist = await _resolve_worklist(worklist)
     if transcripts:
         scanjob._transcripts = transcripts
     if scanjob._transcripts is None:
@@ -364,30 +404,39 @@ async def scan_async(
 
     # derive max_connections if not specified
     if scanjob._generate_config.max_connections is None:
-        scanjob._generate_config.max_connections = scanjob._max_transcripts
+        scanjob._generate_config = scanjob._generate_config.model_copy(
+            update={"max_connections": scanjob._max_transcripts}
+        )
 
-    # initialize runtime context
-    resolved_model, resolved_model_args, resolved_model_roles = init_scan_model_context(
+    # initialize runtime context; the effective roles are local to this call
+    with scan_model_context(
         model=model or scanjob._model,
         model_config=scanjob._generate_config,
         model_base_url=model_base_url or scanjob._model_base_url,
         model_args=model_args or scanjob._model_args,
-        model_roles=model_roles or scanjob._model_roles,
-    )
-    # only set the scanjob model if we have one
-    if str(resolved_model) != "none/none":
-        scanjob._model = resolved_model
-    scanjob._model_args = resolved_model_args
-    scanjob._model_roles = resolved_model_roles
+        model_roles=model_roles
+        if model_roles is not None
+        else scanjob._model_roles
+        if scanjob._model_roles is not None
+        else project_model_roles(project),
+    ) as (resolved_model, resolved_model_args, resolved_model_roles):
+        # only set the scanjob model if we have one
+        if str(resolved_model) != "none/none":
+            scanjob._model = resolved_model
+        scanjob._model_args = resolved_model_args
 
-    scan = await create_scan(scanjob)
-    if dry_run:
-        return await _scan_dry_run(scan)
+        scan = await create_scan(
+            scanjob, resolved_model_roles, record_input=record_input
+        )
+        if dry_run:
+            return await _scan_dry_run(scan)
 
-    recorder = scan_recorder_for_location(scanjob._scans)
-    await recorder.init(scan.spec, scanjob._scans)
+        recorder = scan_recorder_for_location(scanjob._scans)
+        await recorder.init(scan.spec, scanjob._scans)
 
-    return await _scan_async(scan=scan, recorder=recorder, fail_on_error=fail_on_error)
+        return await _scan_async(
+            scan=scan, recorder=recorder, fail_on_error=fail_on_error
+        )
 
 
 def scan_resume(
@@ -499,16 +548,17 @@ async def scan_resume_async(
     generate_config = models.generate_config
     if generate_config is None and models.model is not None:
         generate_config = models.model.config
-    init_scan_model_context(
+    with scan_model_context(
         model=model_config_to_model(models.model) if models.model else None,
         model_config=generate_config,
         model_roles=model_roles_config_to_model_roles(models.model_roles),
-    )
-
-    # create recorder and scan
-    recorder = scan_recorder_for_location(scan_location)
-    await recorder.resume(scan_location)
-    return await _scan_async(scan=scan, recorder=recorder, fail_on_error=fail_on_error)
+    ):
+        # create recorder and scan
+        recorder = scan_recorder_for_location(scan_location)
+        await recorder.resume(scan_location)
+        return await _scan_async(
+            scan=scan, recorder=recorder, fail_on_error=fail_on_error
+        )
 
 
 def scan_complete(
@@ -669,8 +719,10 @@ async def _scan_async_inner(
                             skipped[name].append(transcript_id)
                     total_scans += 1
             for name, transcript_ids in skipped.items():
-                async for value in recorder.recorded_values(name, transcript_ids):
-                    metrics_accum[name].add_result(value)
+                async for value, value_type in recorder.recorded_values(
+                    name, transcript_ids
+                ):
+                    metrics_accum[name].add_result(value, value_type)
 
             # override total scans if there is a worklist
             if scan.worklist is not None:
@@ -751,6 +803,7 @@ async def _scan_async_inner(
                                 scanner_name=scanner_names_list[idx],
                                 followers=followers,
                                 on_complete=on_complete,
+                                union_metadata=union_content.metadata,
                             )
 
                         # Run the first scanner alone for each transcript;
@@ -776,6 +829,7 @@ async def _scan_async_inner(
                         job,
                         validation=scan.validation,
                         fail_on_error=fail_on_error,
+                        record_input=scan.spec.options.record_input,
                     )
 
                 prefetch_multiple = 1.0
@@ -835,7 +889,9 @@ async def _scan_async_inner(
                     if scanner in metrics_accum:
                         for result in results:
                             if result.result is not None:
-                                metrics_accum[scanner].add_result(result.result.value)
+                                metrics_accum[scanner].add_result(
+                                    result.result.value, result.result.type
+                                )
                         return metrics_accum[scanner].compute_metrics_throttled()
                     else:
                         return None
@@ -1002,6 +1058,36 @@ def init_environment() -> None:
 _initialized_environment: bool = False
 
 
+@contextmanager
+def scan_model_context(
+    model: str | Model | None = None,
+    model_config: GenerateConfig | None = None,
+    model_base_url: str | None = None,
+    model_args: dict[str, Any] | str | None = None,
+    model_roles: ModelRoles | None = None,
+) -> Iterator[tuple[Model, dict[str, Any], dict[str, Model | list[Model]] | None]]:
+    """Bind the scan's model context, restoring the caller's on exit.
+
+    The scan's role usage is counted in fresh dicts, so it neither adds to the
+    caller's role usage nor reaches a later eval in the same task.
+    """
+    caller_model_roles = active_model_roles()
+    role_usage = role_usage_context_var.set({})
+    sample_role_usage = sample_role_usage_context_var.set({})
+    try:
+        yield init_scan_model_context(
+            model=model,
+            model_config=model_config,
+            model_base_url=model_base_url,
+            model_args=model_args,
+            model_roles=model_roles,
+        )
+    finally:
+        sample_role_usage_context_var.reset(sample_role_usage)
+        role_usage_context_var.reset(role_usage)
+        init_model_roles(caller_model_roles)
+
+
 def init_scan_model_context(
     model: str | Model | None = None,
     model_config: GenerateConfig | None = None,
@@ -1040,6 +1126,7 @@ async def handle_scan_interrupted(
     # and reported rather than tripping the not-None assert upstream
     with anyio.CancelScope(shield=True):
         scan_status = await recorder.sync(await recorder.location(), complete=False)
+    scan_status.interrupted = True
     display().scan_interrupted(message_or_exc, scan_status)
     return scan_status
 
@@ -1097,7 +1184,8 @@ def _transcripts_for_scan_options(scan: ScanContext) -> Transcripts:
         transcripts = transcripts.limit(scan.spec.options.limit)
     shuffle = scan.spec.options.shuffle
     if shuffle is not None:
-        transcripts = transcripts.shuffle(int(shuffle))
+        # keep False as is: int(False) would shuffle with seed 0
+        transcripts = transcripts.shuffle(shuffle if shuffle is False else int(shuffle))
     return transcripts
 
 
@@ -1178,14 +1266,27 @@ async def _transcript_for_record(handle: TranscriptHandle) -> ReportInput:
     return await handle.load()
 
 
-def _stream_error_report(job: ScannerJob, ex: Exception) -> ResultReport:
+def _reference_for_record(job: ScannerJob) -> ReferenceTranscript:
+    # The scanner's own message, event and timeline filters, not the shared
+    # read's union, so resolving the reference reproduces what this scanner
+    # was given. `metadata` is the shared read's: a scanner that declined it
+    # is given what the read loaded for a sibling.
+    content = replace(_content_for_scanner(job.scanner), metadata=job.union_metadata)
+    return ReferenceTranscript(content_json=content.to_json())
+
+
+def _stream_error_report(
+    job: ScannerJob, ex: Exception, record_input: Literal["copy", "reference"]
+) -> ResultReport:
     """Error report for an exception raised lazily during iteration.
 
     Call it inside the `except`, so that the traceback is the current one.
     """
     union = job.union_transcript
     report_input: ReportInput
-    if isinstance(union, Transcript):
+    if record_input == "reference":
+        report_input = _reference_for_record(job)
+    elif isinstance(union, Transcript):
         report_input = union
     else:
         # The stream raised, so the content is unreadable; record an
@@ -1196,6 +1297,7 @@ def _stream_error_report(job: ScannerJob, ex: Exception) -> ResultReport:
         input_type="transcript",
         input_ids=[job.transcript_info.transcript_id],
         input=report_input,
+        input_reference=_reference_for_record(job),
         result=None,
         validation=None,
         error=Error(
@@ -1214,9 +1316,12 @@ async def _ready_report(report: ResultReport) -> ResultReport:
     return report
 
 
-def _error_item(job: ScannerJob, ex: Exception) -> LoaderItemJob:
+def _error_item(
+    job: ScannerJob, ex: Exception, record_input: Literal["copy", "reference"]
+) -> LoaderItemJob:
     """An item whose scan returns the error report for `ex`."""
-    return LoaderItemJob(job, partial(_ready_report, _stream_error_report(job, ex)))
+    report = _stream_error_report(job, ex, record_input)
+    return LoaderItemJob(job, partial(_ready_report, report))
 
 
 def _init_item_context() -> tuple["InspectTranscript", dict[str, ModelUsage]]:
@@ -1243,6 +1348,7 @@ async def _scan_one(
     *,
     validation: dict[str, ValidationSet] | None = None,
     fail_on_error: bool = False,
+    record_input: Literal["copy", "reference"] = "copy",
 ) -> AsyncGenerator[LoaderItemJob, None]:
     """Pull the items of a single scanner's loader over a single transcript.
 
@@ -1257,6 +1363,10 @@ async def _scan_one(
     handle-capable scanner (no materialization); errors raised lazily during
     iteration are contained per-transcript as Error reports. The strategy,
     not this generator, awaits `job.on_complete`.
+
+    `record_input="reference"` records transcript inputs (handle or
+    materialized) as references without serializing them, except a custom
+    loader's `Transcript`, which is recorded inline.
     """
     # the code below might get called many times (e.g. if the scanner
     # task message or event or list[message], list[event] or if it has
@@ -1287,7 +1397,7 @@ async def _scan_one(
             except Exception as ex:  # pylint: disable=W0718
                 if fail_on_error:
                     raise
-                yield _error_item(job, ex)
+                yield _error_item(job, ex, record_input)
                 return
             loader_iterations = loader(transcript)
 
@@ -1306,7 +1416,7 @@ async def _scan_one(
             except Exception as ex:  # pylint: disable=W0718
                 if fail_on_error:
                     raise
-                yield _error_item(job, ex)
+                yield _error_item(job, ex, record_input)
                 return
 
             yield LoaderItemJob(
@@ -1319,6 +1429,7 @@ async def _scan_one(
                     usage,
                     validation=validation,
                     fail_on_error=fail_on_error,
+                    record_input=record_input,
                 ),
             )
     finally:
@@ -1336,6 +1447,7 @@ async def _scan_item(
     *,
     validation: dict[str, ValidationSet] | None,
     fail_on_error: bool,
+    record_input: Literal["copy", "reference"],
 ) -> ResultReport | None:
     """Scan one loader item and build its report. None if it has no input ids.
 
@@ -1412,28 +1524,66 @@ async def _scan_item(
             traceback=traceback.format_exc(),
             refusal=isinstance(ex, RefusalError),
         )
+        # A labelled case whose scan raised is still a validation
+        # case: record it as errored so the metrics count it instead
+        # of scoring only the cases that happened to succeed.
+        if validation and job.scanner_name in validation and type_and_ids is not None:
+            validation_result = _errored_validation(
+                validation[job.scanner_name], type_and_ids[1]
+            )
 
-    # Materialize a streamed handle for the record. Results must be
-    # self-contained (readable without the original logs), and a
+    # What a row records when it cannot hold its transcript: the scanner's
+    # filters, which read the input back from the source. A custom loader
+    # may change the transcript, which re-reading the source would not
+    # reproduce, so its output has none.
+    reference = (
+        _reference_for_record(job)
+        if handle_input is not None
+        or (
+            isinstance(loader_input, Transcript)
+            and is_identity_loader(config_for_scanner(job.scanner).loader)
+        )
+        else None
+    )
+
+    # Materialize a streamed handle for the record. Results are
+    # self-contained (readable without the original logs) except where
+    # the handlers below degrade a row to a reference, and a
     # parquet cell is an atomic value, so the transcript has to exist
     # in full at write time. Doing it here -- after the scan, success
     # or error -- keeps it out of memory for the scan itself.
-    if handle_input is not None:
+    # `record_input="reference"` skips all of that.
+    if record_input == "reference" and reference is not None:
+        report_input = reference
+    elif handle_input is not None:
         try:
             report_input = await _transcript_for_record(handle_input)
         except PrerequisiteError:
             raise
+        except TranscriptTooLargeToRecordError as ex:
+            # A storage limit, not a scan failure, so fail_on_error does
+            # not apply (the parent-side backstop in
+            # `ResultReport.to_df_columns` cannot raise either).
+            logger.warning(
+                "Transcript %s: serialized '%s' is %d bytes, over the "
+                "parquet cell cap; recording a reference to the source "
+                "instead.",
+                job.transcript_info.transcript_id,
+                ex.cell,
+                ex.size,
+            )
+            report_input = _reference_for_record(job)
         except Exception as ex:  # pylint: disable=W0718
             if fail_on_error:
                 raise
             # The scan ran, but its transcript can't be read back for
             # the record. Keep whatever the scan produced and surface
             # the read failure as this row's error -- never a clean
-            # result over an info-only placeholder.
-            report_input = _info_placeholder_transcript(handle_input.info)
+            # result over a reference to unreadable content.
+            report_input = _reference_for_record(job)
             logger.warning(
                 "Unable to read transcript %s for the result record; "
-                "recording metadata only.",
+                "recording a reference to the source instead.",
                 job.transcript_info.transcript_id,
                 exc_info=True,
             )
@@ -1455,6 +1605,7 @@ async def _scan_item(
         input_type=type_and_ids[0],
         input_ids=type_and_ids[1],
         input=report_input,
+        input_reference=reference,
         result=final_result,
         validation=validation_result,
         error=error,
@@ -1614,6 +1765,7 @@ def _resolve_validation(
         return {next(iter(scanjob.scanners)): validation}
     else:
         # dict/Mapping - validate keys and convert any string values
+        validation = entries_by_scanner(validation, scanjob._given_names)
         for s in validation.keys():
             if s not in scanjob.scanners:
                 raise ValueError(
@@ -1626,28 +1778,65 @@ def _resolve_validation(
         }
 
 
+class _FoundCase(NamedTuple):
+    case: ValidationCase
+    predicate: str | None
+    """Effective predicate name for storage (None if callable)."""
+
+
+def _validation_case_for(
+    validation_set: ValidationSet, scan_ids: str | list[str]
+) -> _FoundCase | None:
+    """The validation case for `scan_ids` and its predicate name, if there is one."""
+    # normalize scan_ids to str for single-element lists
+    scan_ids = scan_ids[0] if len(scan_ids) == 1 else scan_ids
+
+    v_case = next(
+        (c for c in validation_set.cases if c.id == scan_ids),
+        None,
+    )
+    if v_case is None:
+        return None
+
+    # Determine effective predicate (per-case overrides global, default to "eq")
+    effective_predicate = v_case.predicate or validation_set.predicate or "eq"
+    # Convert to string for storage (None if callable)
+    predicate_str = (
+        effective_predicate if isinstance(effective_predicate, str) else None
+    )
+    return _FoundCase(case=v_case, predicate=predicate_str)
+
+
+def _errored_validation(
+    validation_set: ValidationSet, scan_ids: str | list[str]
+) -> ResultValidation | None:
+    """Validation record for a case whose scan raised before it was validated."""
+    found = _validation_case_for(validation_set, scan_ids)
+    if found is None:
+        return None
+    return ResultValidation(
+        target=(
+            cast(JsonValue, found.case.labels)
+            if found.case.labels is not None
+            else found.case.target
+        ),
+        valid=False,
+        predicate=found.predicate,
+        split=found.case.split,
+        errored=True,
+    )
+
+
 async def _validate_scan(
     validation_set: ValidationSet,
     scan_ids: str | list[str],
     scan_result: Result,
 ) -> ResultValidation | None:
-    # normalize scan_ids to str for single-element lists
-    scan_ids = scan_ids[0] if len(scan_ids) == 1 else scan_ids
+    found = _validation_case_for(validation_set, scan_ids)
 
-    # is there a validation case for the scan_ids?
-    v_case = next(
-        (c for c in validation_set.cases if c.id == scan_ids),
-        None,
-    )
-
-    # if so then perform the validation and return it
-    if v_case:
-        # Determine effective predicate (per-case overrides global, default to "eq")
-        effective_predicate = v_case.predicate or validation_set.predicate or "eq"
-        # Convert to string for storage (None if callable)
-        predicate_str = (
-            effective_predicate if isinstance(effective_predicate, str) else None
-        )
+    # if there is a case then perform the validation and return it
+    if found:
+        v_case, predicate_str = found.case, found.predicate
 
         async with span("validation"):
             # Handle label-based validation for resultsets

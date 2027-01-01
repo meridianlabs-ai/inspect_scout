@@ -1,24 +1,264 @@
 """Google GenAI SDK provider for capturing LLM calls."""
 
+import logging
+from functools import cache
 from typing import Any, AsyncIterator, Iterator
 
 from inspect_ai.event import Event, ModelEvent
 from inspect_ai.model._generate_config import GenerateConfig
-from inspect_ai.tool import Tool
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
-from inspect_ai.tool._tool_params import ToolParams
 from inspect_ai.tool._tool_util import tool_to_tool_info
-from inspect_ai.tool._tools._code_execution import (
-    CodeExecutionProviders,
-    code_execution,
-)
-from inspect_ai.tool._tools._web_search._web_search import (
-    WebSearchProviders,
-    web_search,
-)
+from pydantic import ConfigDict, PydanticUserError, TypeAdapter
 
 from .provider import ObserveEmit
+
+logger = logging.getLogger(__name__)
+
+_GOOGLE_TOOL_KEY_ALIASES: dict[str, str] = {
+    "google_search": "googleSearch",
+    "google_search_retrieval": "googleSearchRetrieval",
+    "computer_use": "computerUse",
+}
+
+_GOOGLE_SCHEMA_KEYS = (
+    "responseSchema",
+    "response_schema",
+    "responseJsonSchema",
+    "response_json_schema",
+)
+
+_GOOGLE_OPENAPI_TYPES = frozenset(
+    {"STRING", "NUMBER", "INTEGER", "BOOLEAN", "ARRAY", "OBJECT", "NULL"}
+)
+
+
+def _dump_google_object(obj: Any) -> Any:
+    if isinstance(obj, type):
+        return obj
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump(by_alias=True, exclude_none=True)
+    if hasattr(obj, "to_dict"):
+        return obj.to_dict()
+    return obj
+
+
+def _normalize_google_param_schema(obj: Any) -> Any:
+    """Dump nested Google Schema objects, drop None fields, and lowercase OpenAPI types."""
+    dumped = _dump_google_object(obj)
+    if isinstance(dumped, dict):
+        out: dict[str, Any] = {}
+        for key, value in dumped.items():
+            if value is None:
+                continue
+            if (
+                key == "type"
+                and isinstance(value, str)
+                and value in _GOOGLE_OPENAPI_TYPES
+            ):
+                out[key] = value.lower()
+            else:
+                out[key] = _normalize_google_param_schema(value)
+        return out
+    if isinstance(dumped, list):
+        return [_normalize_google_param_schema(item) for item in dumped]
+    return dumped
+
+
+def _normalize_google_func_decl(func_decl: dict[str, Any]) -> dict[str, Any]:
+    out = dict(func_decl)
+    if "parameters_json_schema" in out and "parametersJsonSchema" not in out:
+        out["parametersJsonSchema"] = out.pop("parameters_json_schema")
+    if out.get("parameters") is None:
+        out.pop("parameters", None)
+    else:
+        out["parameters"] = _normalize_google_param_schema(out["parameters"])
+    return out
+
+
+def _normalize_google_tool_dict(tool: dict[str, Any]) -> dict[str, Any]:
+    normalized: dict[str, Any] = {}
+    for key, value in tool.items():
+        if value is None:
+            continue
+        target_key = _GOOGLE_TOOL_KEY_ALIASES.get(key, key)
+        if target_key == key or target_key not in normalized:
+            normalized[target_key] = value
+    for decl_key in ("functionDeclarations", "function_declarations"):
+        decls = normalized.get(decl_key)
+        if decls is not None:
+            if not isinstance(decls, list):
+                raise TypeError(
+                    f"Google tool '{decl_key}' must be a list, got {type(decls).__name__}"
+                )
+            normalized_decls: list[dict[str, Any]] = []
+            for d in decls:
+                dumped = _dump_google_object(d)
+                if not isinstance(dumped, dict):
+                    raise TypeError(
+                        "Google function declaration must be a dict, "
+                        f"got {type(dumped).__name__}"
+                    )
+                normalized_decls.append(_normalize_google_func_decl(dumped))
+            normalized[decl_key] = normalized_decls
+    return normalized
+
+
+def _snapshot_google_contents(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Copy the caller's `contents` list, as events are built when observe() exits."""
+    contents = kwargs.get("contents")
+    if isinstance(contents, list):
+        return {**kwargs, "contents": list(contents)}
+    return kwargs
+
+
+@cache
+def _google_contents_adapter() -> TypeAdapter[Any]:
+    """Validator for every form that `contents` may take."""
+    from google.genai.types import ContentListUnion
+
+    # With Pillow installed, the type includes `PIL.Image.Image`.
+    return TypeAdapter(
+        ContentListUnion, config=ConfigDict(arbitrary_types_allowed=True)
+    )
+
+
+def _normalize_google_contents(contents: Any) -> list[Any]:
+    """Turn `contents`, in any form its type allows, into a list of `Content`.
+
+    Groups loose strings and parts into turns as google-genai does before sending.
+    """
+    from google.genai.types import Content, ModelContent, Part, UserContent
+
+    if contents is None:
+        return []
+    # Turns dicts into `Content`, `Part` or `File`, as the SDK does.
+    contents = _google_contents_adapter().validate_python(contents)
+    turns: list[Content] = []
+    loose: list[Part] = []
+
+    def flush() -> None:
+        if loose:
+            turn = ModelContent if loose[0].function_call else UserContent
+            turns.append(turn(parts=list(loose)))
+            loose.clear()
+
+    for item in contents if isinstance(contents, list) else [contents]:
+        if isinstance(item, Content):
+            flush()
+            # inspect_ai reads only the first result of a `tool` turn, but every
+            # result of a `user` turn.
+            if item.role in (None, "", "tool", "function"):
+                has_call = any(part.function_call for part in item.parts or [])
+                item = item.model_copy(update={"role": "model" if has_call else "user"})
+            turns.append(item)
+        elif isinstance(item, list):
+            flush()
+            turns.append(UserContent(parts=item))
+        else:
+            part = UserContent(parts=item).parts[0]
+            if loose and bool(loose[0].function_call) != bool(part.function_call):
+                flush()
+            loose.append(part)
+    flush()
+    return turns
+
+
+def _extract_google_system_instruction(value: Any) -> str | None:
+    """Normalize a Google systemInstruction (str, Content, Part, dict, or list) to text."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value or None
+    if isinstance(value, list):
+        pieces = [
+            text for item in value if (text := _extract_google_system_instruction(item))
+        ]
+        return " ".join(pieces) if pieces else None
+    dumped = _dump_google_object(value)
+    if isinstance(dumped, dict):
+        if isinstance(dumped.get("text"), str):
+            return dumped["text"] or None
+        parts = dumped.get("parts")
+        if isinstance(parts, list):
+            return _extract_google_system_instruction(parts)
+        return None
+    if hasattr(value, "parts") and value.parts:
+        pieces = [
+            part.text
+            for part in value.parts
+            if isinstance(getattr(part, "text", None), str) and part.text
+        ]
+        return " ".join(pieces) if pieces else None
+    if isinstance(getattr(value, "text", None), str):
+        return value.text or None
+    return None
+
+
+def _single_function_any_tool_choice(
+    tool_choice: ToolChoice | None, tool_config: Any
+) -> ToolChoice | None:
+    """Map ANY + one allowed function to ToolFunction on inspect-ai < 0.3.298."""
+    if tool_choice != "any" or not isinstance(tool_config, dict):
+        return tool_choice
+    fcc = tool_config.get("functionCallingConfig")
+    if not isinstance(fcc, dict):
+        return tool_choice
+    allowed = fcc.get("allowedFunctionNames")
+    if not isinstance(allowed, list) or not all(isinstance(n, str) for n in allowed):
+        return tool_choice
+    deduped = list(dict.fromkeys(allowed))
+    if len(deduped) == 1:
+        return ToolFunction(name=deduped[0])
+    return tool_choice
+
+
+def _normalize_google_tool_config_dict(tool_config: dict[str, Any]) -> dict[str, Any]:
+    out = dict(tool_config)
+    if "functionCallingConfig" not in out and "function_calling_config" in out:
+        out["functionCallingConfig"] = out.pop("function_calling_config")
+    fcc = out.get("functionCallingConfig")
+    if fcc is not None:
+        fcc = _dump_google_object(fcc)
+        if isinstance(fcc, dict):
+            fcc = dict(fcc)
+            if "allowedFunctionNames" not in fcc and "allowed_function_names" in fcc:
+                fcc["allowedFunctionNames"] = fcc.pop("allowed_function_names")
+            mode = fcc.get("mode")
+            if isinstance(mode, str):
+                fcc["mode"] = mode.upper()
+        out["functionCallingConfig"] = fcc
+    return out
+
+
+def _coerce_google_response_schema(gen_config: dict[str, Any]) -> dict[str, Any]:
+    """Normalize nested SDK objects and Python-type responseSchema values."""
+    out = dict(gen_config)
+    for tc_key in ("thinkingConfig", "thinking_config"):
+        tc = out.get(tc_key)
+        if tc is not None and not isinstance(tc, dict):
+            out[tc_key] = _dump_google_object(tc)
+    for key in ("responseSchema", "response_schema"):
+        schema = out.get(key)
+        if schema is not None and not isinstance(schema, dict):
+            dumped = _dump_google_object(schema)
+            if isinstance(dumped, dict):
+                out[key] = dumped
+            else:
+                try:
+                    json_schema = TypeAdapter(schema).json_schema()
+                except (PydanticUserError, TypeError, ValueError) as e:
+                    logger.warning(
+                        f"Failed to convert Google {key} to JSON schema: {e}"
+                    )
+                    out.pop(key)
+                else:
+                    out.pop(key)
+                    if not out.get("responseJsonSchema") and not out.get(
+                        "response_json_schema"
+                    ):
+                        out["responseJsonSchema"] = json_schema
+    return out
 
 
 class GoogleProvider:
@@ -63,31 +303,15 @@ class GoogleProvider:
         def sync_generate_wrapper(
             wrapped: Any, instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
         ) -> Any:
-            response = wrapped(*args, **kwargs)
             model = _extract_model(instance, kwargs)
+            request = {"model": model, **_snapshot_google_contents(kwargs)}
+            response = wrapped(*args, **kwargs)
 
             # Check if streaming
             if is_sync_stream(response):
-                return GoogleStreamCapture(
-                    response,
-                    {
-                        "model": model,
-                        **kwargs,
-                        "contents": args[0] if args else [],
-                    },
-                    emit,
-                )
+                return GoogleStreamCapture(response, request, emit)
 
-            emit(
-                {
-                    "request": {
-                        "model": model,
-                        **kwargs,
-                        "contents": args[0] if args else [],
-                    },
-                    "response": response,
-                }
-            )
+            emit({"request": request, "response": response})
             return response
 
         # Async wrapper for AsyncModels.generate_content
@@ -97,30 +321,14 @@ class GoogleProvider:
             model = _extract_model(instance, kwargs)
 
             async def _async_wrapper() -> Any:
+                request = {"model": model, **_snapshot_google_contents(kwargs)}
                 response = await wrapped(*args, **kwargs)
 
                 # Check if streaming
                 if is_async_stream(response):
-                    return GoogleAsyncStreamCapture(
-                        response,
-                        {
-                            "model": model,
-                            **kwargs,
-                            "contents": args[0] if args else [],
-                        },
-                        emit,
-                    )
+                    return GoogleAsyncStreamCapture(response, request, emit)
 
-                emit(
-                    {
-                        "request": {
-                            "model": model,
-                            **kwargs,
-                            "contents": args[0] if args else [],
-                        },
-                        "response": response,
-                    }
-                )
+                emit({"request": request, "response": response})
                 return response
 
             return _async_wrapper()
@@ -129,14 +337,11 @@ class GoogleProvider:
         def sync_stream_wrapper(
             wrapped: Any, instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
         ) -> Any:
-            response = wrapped(*args, **kwargs)
             model = _extract_model(instance, kwargs)
+            request = {"model": model, **_snapshot_google_contents(kwargs)}
+            response = wrapped(*args, **kwargs)
 
-            return GoogleStreamCapture(
-                response,
-                {"model": model, **kwargs, "contents": args[0] if args else []},
-                emit,
-            )
+            return GoogleStreamCapture(response, request, emit)
 
         # Async wrapper for streaming
         def async_stream_wrapper(
@@ -145,16 +350,9 @@ class GoogleProvider:
             model = _extract_model(instance, kwargs)
 
             async def _async_wrapper() -> Any:
+                request = {"model": model, **_snapshot_google_contents(kwargs)}
                 response = await wrapped(*args, **kwargs)
-                return GoogleAsyncStreamCapture(
-                    response,
-                    {
-                        "model": model,
-                        **kwargs,
-                        "contents": args[0] if args else [],
-                    },
-                    emit,
-                )
+                return GoogleAsyncStreamCapture(response, request, emit)
 
             return _async_wrapper()
 
@@ -337,6 +535,12 @@ class GoogleProvider:
 
     async def build_event(self, data: dict[str, Any]) -> Event:
         """Build ModelEvent from captured Google GenAI request/response."""
+        from inspect_ai.agent._bridge._errors import BridgePolicyError
+        from inspect_ai.agent._bridge.google_api_impl import (
+            generate_config_from_google,
+            tool_choice_from_google_tool_config,
+            tools_from_google_tools,
+        )
         from inspect_ai.model import messages_from_google, model_output_from_google
 
         request = data["request"]
@@ -345,21 +549,35 @@ class GoogleProvider:
         # For streaming, we accumulate parts across chunks
         accumulated_parts = data.get("accumulated_parts")
 
-        # Extract system instruction if present
-        system_instruction = request.get("system_instruction")
-        if system_instruction and hasattr(system_instruction, "parts"):
-            system_instruction = " ".join(
-                part.text for part in system_instruction.parts if hasattr(part, "text")
-            )
+        # google-genai passes tools, tool_config, and generation parameters inside
+        # `config` (GenerateContentConfig or dict); also accept top-level keys.
+        raw_config = request.get("config")
+        dumped_config_arg = (
+            _dump_google_object(raw_config) if raw_config is not None else None
+        )
+        config_dict = dumped_config_arg if isinstance(dumped_config_arg, dict) else {}
 
-        contents = request.get("contents", [])
+        # Extract system instruction if present
+        raw_system_instruction = request.get("system_instruction")
+        if raw_system_instruction is None:
+            raw_system_instruction = config_dict.get("systemInstruction")
+        if raw_system_instruction is None:
+            raw_system_instruction = config_dict.get("system_instruction")
+        system_instruction = _extract_google_system_instruction(raw_system_instruction)
+
         model_name = request.get("model", "unknown")
 
-        input_messages = await messages_from_google(
-            contents,
-            system_instruction=system_instruction,
-            model=model_name,
-        )
+        try:
+            input_messages = await messages_from_google(
+                _normalize_google_contents(request.get("contents")),
+                system_instruction=system_instruction,
+                model=model_name,
+            )
+        except (ValueError, TypeError, KeyError) as e:
+            logger.warning(f"Failed to extract Google contents from request: {e}")
+            input_messages = await messages_from_google(
+                [], system_instruction=system_instruction, model=model_name
+            )
 
         # For streaming, we need to construct a response with merged parts
         # following the pattern from inspect_ai's _stream_generate_content
@@ -374,52 +592,76 @@ class GoogleProvider:
 
         # Extract tools
         try:
-            google_tools = request.get("tools", [])
+            google_tools = request.get("tools")
+            if google_tools is None:
+                google_tools = config_dict.get("tools")
             if google_tools:
-                # Convert tool objects to dicts if needed
                 tool_dicts: list[dict[str, Any]] = []
                 for tool in google_tools:
-                    if hasattr(tool, "model_dump"):
-                        tool_dicts.append(tool.model_dump())
-                    elif hasattr(tool, "to_dict"):
-                        tool_dicts.append(tool.to_dict())
-                    elif isinstance(tool, dict):
-                        tool_dicts.append(tool)
-                raw_tools = tools_from_google_tools(tool_dicts)
-                # Convert Tool to ToolInfo if needed
+                    dumped = _dump_google_object(tool)
+                    if isinstance(dumped, dict):
+                        tool_dicts.append(_normalize_google_tool_dict(dumped))
+                raw_tools = tools_from_google_tools(tool_dicts, {}, {})
                 for t in raw_tools:
                     if isinstance(t, ToolInfo):
                         tools.append(t)
                     else:
                         tools.append(tool_to_tool_info(t))
-        except Exception:
-            pass
+        except (BridgePolicyError, ValueError, TypeError, KeyError) as e:
+            logger.warning(f"Failed to extract Google tools from request: {e}")
 
         # Extract tool choice
         try:
             tool_config = request.get("tool_config")
+            if tool_config is None:
+                tool_config = config_dict.get("toolConfig")
+            if tool_config is None:
+                tool_config = config_dict.get("tool_config")
             if tool_config:
-                if hasattr(tool_config, "model_dump"):
-                    tool_config = tool_config.model_dump()
-                elif hasattr(tool_config, "to_dict"):
-                    tool_config = tool_config.to_dict()
-                tool_choice = tool_choice_from_google_tool_config(tool_config)
-        except Exception:
-            pass
+                dumped_tool_config = _dump_google_object(tool_config)
+                if isinstance(dumped_tool_config, dict):
+                    dumped_tool_config = _normalize_google_tool_config_dict(
+                        dumped_tool_config
+                    )
+                tool_choice = _single_function_any_tool_choice(
+                    tool_choice_from_google_tool_config(dumped_tool_config),
+                    dumped_tool_config,
+                )
+        except (BridgePolicyError, ValueError, TypeError, KeyError) as e:
+            logger.warning(f"Failed to extract Google tool choice from request: {e}")
 
         # Extract generation config
         try:
-            gen_config = request.get("generation_config", {})
-            if gen_config:
-                if hasattr(gen_config, "model_dump"):
-                    gen_config = gen_config.model_dump()
-                elif hasattr(gen_config, "to_dict"):
-                    gen_config = gen_config.to_dict()
-                elif not isinstance(gen_config, dict):
-                    gen_config = {}
-                config = generate_config_from_google(gen_config)
-        except Exception:
-            pass
+            gen_config = request.get("generation_config")
+            dumped_gen = (
+                _dump_google_object(gen_config)
+                if gen_config is not None
+                else dumped_config_arg
+            )
+            if dumped_gen:
+                if isinstance(dumped_gen, dict):
+                    dumped_gen = _coerce_google_response_schema(dumped_gen)
+                try:
+                    config = generate_config_from_google(dumped_gen)
+                except BridgePolicyError as e:
+                    if isinstance(dumped_gen, dict) and any(
+                        k in dumped_gen for k in _GOOGLE_SCHEMA_KEYS
+                    ):
+                        logger.warning(
+                            f"Failed to extract Google response schema from request: {e}"
+                        )
+                        without_schema = {
+                            k: v
+                            for k, v in dumped_gen.items()
+                            if k not in _GOOGLE_SCHEMA_KEYS
+                        }
+                        config = generate_config_from_google(without_schema)
+                    else:
+                        raise
+        except (BridgePolicyError, ValueError, TypeError, KeyError) as e:
+            logger.warning(
+                f"Failed to extract Google generation config from request: {e}"
+            )
 
         return ModelEvent(
             model=model_name,
@@ -430,123 +672,6 @@ class GoogleProvider:
             output=output,
             error=repr(error) if error is not None else None,
         )
-
-
-"""Google GenAI extraction utilities.
-
-These functions extract Inspect AI types from Google GenAI API parameters.
-Copied from pending Inspect AI PR #3055 (not yet merged).
-
-TODO: Once PR #3055 is merged, replace this with imports from
-inspect_ai.agent._bridge.google_api_impl
-"""
-
-
-def generate_config_from_google(generation_config: dict[str, Any]) -> GenerateConfig:
-    """Extract GenerateConfig from Google API parameters."""
-    config = GenerateConfig()
-
-    # From generationConfig
-    # Note: Some models don't allow both temperature and top_p
-    # If temperature is specified, prefer it over top_p
-    has_temperature = "temperature" in generation_config
-    if has_temperature:
-        config.temperature = generation_config["temperature"]
-    if "maxOutputTokens" in generation_config:
-        config.max_tokens = generation_config["maxOutputTokens"]
-    if "max_output_tokens" in generation_config:
-        config.max_tokens = generation_config["max_output_tokens"]
-    # Only set top_p if temperature wasn't set (they're often mutually exclusive)
-    # Check both camelCase (Gemini) and snake_case variants
-    if (
-        "topP" in generation_config or "top_p" in generation_config
-    ) and not has_temperature:
-        config.top_p = generation_config.get("topP", generation_config.get("top_p"))
-    if "topK" in generation_config or "top_k" in generation_config:
-        config.top_k = generation_config.get("topK", generation_config.get("top_k"))
-    if "stopSequences" in generation_config or "stop_sequences" in generation_config:
-        config.stop_seqs = generation_config.get(
-            "stopSequences", generation_config.get("stop_sequences")
-        )
-
-    return config
-
-
-def tools_from_google_tools(
-    google_tools: list[dict[str, Any]] | None,
-    web_search_providers: WebSearchProviders | None = None,
-    code_execution_providers: CodeExecutionProviders | None = None,
-) -> list[ToolInfo | Tool]:
-    """Translate Google tools format to Inspect tools."""
-    tools: list[ToolInfo | Tool] = []
-
-    for tool in google_tools or []:
-        if "functionDeclarations" in tool:
-            for func_decl in tool["functionDeclarations"]:
-                parameters = func_decl.get(
-                    "parameters", func_decl.get("parametersJsonSchema", {})
-                )
-                tools.append(
-                    ToolInfo(
-                        name=func_decl.get("name", ""),
-                        description=func_decl.get("description", ""),
-                        parameters=ToolParams.model_validate(parameters)
-                        if parameters
-                        else ToolParams(),
-                    )
-                )
-        elif "function_declarations" in tool:
-            # snake_case variant
-            for func_decl in tool["function_declarations"]:
-                parameters = func_decl.get(
-                    "parameters", func_decl.get("parameters_json_schema", {})
-                )
-                tools.append(
-                    ToolInfo(
-                        name=func_decl.get("name", ""),
-                        description=func_decl.get("description", ""),
-                        parameters=ToolParams.model_validate(parameters)
-                        if parameters
-                        else ToolParams(),
-                    )
-                )
-        elif "googleSearch" in tool or "google_search" in tool:
-            tools.append(web_search(web_search_providers or {}))
-        elif "codeExecution" in tool or "code_execution" in tool:
-            tools.append(code_execution(providers=code_execution_providers or {}))
-        elif "googleSearchRetrieval" in tool or "google_search_retrieval" in tool:
-            tools.append(web_search(web_search_providers or {}))
-
-    return tools
-
-
-def tool_choice_from_google_tool_config(
-    tool_config: dict[str, Any] | None,
-) -> ToolChoice | None:
-    """Translate Google toolConfig to Inspect tool choice."""
-    if not tool_config:
-        return None
-
-    function_calling_config = tool_config.get(
-        "functionCallingConfig", tool_config.get("function_calling_config", {})
-    )
-    mode = function_calling_config.get("mode", "AUTO")
-
-    match mode:
-        case "AUTO":
-            return "auto"
-        case "ANY":
-            return "any"
-        case "NONE":
-            return "none"
-        case _:
-            allowed = function_calling_config.get(
-                "allowedFunctionNames",
-                function_calling_config.get("allowed_function_names", []),
-            )
-            if allowed and len(allowed) == 1:
-                return ToolFunction(name=allowed[0])
-            return "auto"
 
 
 # =============================================================================

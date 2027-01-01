@@ -499,7 +499,7 @@ def test_deep_nested_paths() -> None:
     sql, params = condition_as_sql(condition, "duckdb")
     assert (
         sql
-        == "(json_extract_string(\"metadata\", '$.level1.level2.level3.value'))::BIGINT > ?"
+        == "(json_extract_string(\"metadata\", '$.level1.level2.level3.value'))::DOUBLE > ?"
     )
     assert params == [10]
 
@@ -758,6 +758,17 @@ async def test_select_with_shuffle(db: EvalLogTranscriptsView) -> None:
     results3 = [item async for item in db.select(Query(limit=10, shuffle=42))]
     ids3 = [r.transcript_id for r in results3]
     assert ids2 == ids3
+
+
+@pytest.mark.asyncio
+async def test_select_with_shuffle_seed_zero(db: EvalLogTranscriptsView) -> None:
+    """Seed 0 shuffles, with the same order as an unseeded shuffle."""
+    unshuffled = [r.transcript_id async for r in db.select(Query())]
+    default = [r.transcript_id async for r in db.select(Query(shuffle=True))]
+    zero = [r.transcript_id async for r in db.select(Query(shuffle=0))]
+
+    assert zero == default
+    assert zero != unshuffled
 
 
 @pytest.mark.asyncio

@@ -35,7 +35,7 @@ class TestOpenAIProvider:
             ):
                 client = OpenAI()
                 response = client.chat.completions.create(
-                    model="gpt-5-mini",
+                    model="gpt-5.4-mini",
                     messages=[{"role": "user", "content": "Say hello"}],
                     max_completion_tokens=10,
                 )
@@ -46,11 +46,12 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 t = transcripts[0]
                 assert t.task_set == "openai_test"
                 assert t.task_id == "completions_sync"
-                assert t.model == "gpt-5-mini"
+                assert t.model == "gpt-5.4-mini"
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(t, content)
@@ -81,7 +82,7 @@ class TestOpenAIProvider:
             ):
                 client = AsyncOpenAI()
                 response = await client.chat.completions.create(
-                    model="gpt-5-mini",
+                    model="gpt-5.4-mini",
                     messages=[{"role": "user", "content": "Say hello"}],
                     max_completion_tokens=10,
                 )
@@ -91,6 +92,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -117,7 +119,7 @@ class TestOpenAIProvider:
             ):
                 client = OpenAI()
                 stream = client.chat.completions.create(
-                    model="gpt-5-mini",
+                    model="gpt-5.4-mini",
                     messages=[{"role": "user", "content": "Say hello"}],
                     max_completion_tokens=10,
                     stream=True,
@@ -131,6 +133,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -158,7 +161,7 @@ class TestOpenAIProvider:
             ):
                 client = AsyncOpenAI()
                 stream = await client.chat.completions.create(
-                    model="gpt-5-mini",
+                    model="gpt-5.4-mini",
                     messages=[{"role": "user", "content": "Say hello"}],
                     max_completion_tokens=10,
                     stream=True,
@@ -172,6 +175,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -213,7 +217,7 @@ class TestOpenAIProvider:
             ):
                 client = AsyncOpenAI()
                 response = await client.chat.completions.create(
-                    model="gpt-5-mini",
+                    model="gpt-5.4-mini",
                     messages=[
                         {"role": "user", "content": "What's the weather in Paris?"}
                     ],
@@ -227,6 +231,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -271,7 +276,7 @@ class TestOpenAIProvider:
             ):
                 client = AsyncOpenAI()
                 stream = await client.chat.completions.create(
-                    model="gpt-5-mini",
+                    model="gpt-5.4-mini",
                     messages=[
                         {"role": "user", "content": "What's the weather in Paris?"}
                     ],
@@ -289,6 +294,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -316,7 +322,7 @@ class TestOpenAIProvider:
             ):
                 client = OpenAI()
                 response = client.responses.create(
-                    model="gpt-5-mini",
+                    model="gpt-5.4-mini",
                     input="Say hello",
                     max_output_tokens=50,
                 )
@@ -326,11 +332,13 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
                 model_events = [e for e in full.events if e.event == "model"]
                 assert len(model_events) >= 1
+                assert [e.error for e in model_events if e.error is not None] == []
             finally:
                 await db.disconnect()
 
@@ -351,7 +359,7 @@ class TestOpenAIProvider:
             ):
                 client = AsyncOpenAI()
                 response = await client.responses.create(
-                    model="gpt-5-mini",
+                    model="gpt-5.4-mini",
                     input="Say hello",
                     max_output_tokens=50,
                 )
@@ -361,11 +369,13 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
                 model_events = [e for e in full.events if e.event == "model"]
                 assert len(model_events) >= 1
+                assert [e.error for e in model_events if e.error is not None] == []
             finally:
                 await db.disconnect()
 
@@ -386,7 +396,7 @@ class TestOpenAIProvider:
             ):
                 client = OpenAI()
                 stream = client.responses.create(
-                    model="gpt-5-mini-2025-08-07",
+                    model="gpt-5.4-mini-2026-03-17",
                     input="Say hello",
                     max_output_tokens=500,
                     stream=True,
@@ -400,11 +410,13 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
                 model_events = [e for e in full.events if e.event == "model"]
                 assert len(model_events) >= 1
+                assert [e.error for e in model_events if e.error is not None] == []
             finally:
                 await db.disconnect()
 
@@ -425,7 +437,7 @@ class TestOpenAIProvider:
             ):
                 client = AsyncOpenAI()
                 stream = await client.responses.create(
-                    model="gpt-5-mini-2025-08-07",
+                    model="gpt-5.4-mini-2026-03-17",
                     input="Say hello",
                     max_output_tokens=500,
                     stream=True,
@@ -439,11 +451,13 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
                 model_events = [e for e in full.events if e.event == "model"]
                 assert len(model_events) >= 1
+                assert [e.error for e in model_events if e.error is not None] == []
             finally:
                 await db.disconnect()
 
@@ -477,7 +491,7 @@ class TestOpenAIProvider:
             ):
                 client = AsyncOpenAI()
                 response = await client.responses.create(
-                    model="gpt-5-mini",
+                    model="gpt-5.4-mini",
                     input="What's the weather in Paris?",
                     tools=cast(Any, tools),
                     tool_choice="required",
@@ -490,11 +504,13 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
                 model_events = [e for e in full.events if e.event == "model"]
                 assert len(model_events) >= 1
+                assert [e.error for e in model_events if e.error is not None] == []
                 assert len(model_events[0].tools) > 0
             finally:
                 await db.disconnect()
@@ -521,7 +537,7 @@ class TestOpenAIProvider:
 
                 # First turn
                 response1 = await client.chat.completions.create(
-                    model="gpt-5-mini",
+                    model="gpt-5.4-mini",
                     messages=cast(Any, messages),
                     max_completion_tokens=50,
                 )
@@ -535,7 +551,7 @@ class TestOpenAIProvider:
                 # Second turn
                 messages.append({"role": "user", "content": "What is my name?"})
                 response2 = await client.chat.completions.create(
-                    model="gpt-5-mini",
+                    model="gpt-5.4-mini",
                     messages=cast(Any, messages),
                     max_completion_tokens=50,
                 )
@@ -545,6 +561,7 @@ class TestOpenAIProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -593,6 +610,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 t = transcripts[0]
 
@@ -634,6 +652,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -673,6 +692,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -713,6 +733,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -750,6 +771,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -803,6 +825,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -859,6 +882,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -886,7 +910,7 @@ class TestAnthropicProvider:
             ):
                 client = anthropic.AsyncAnthropic()
                 response = await client.messages.create(
-                    model="claude-sonnet-4-20250514",
+                    model="claude-haiku-4-5-20251001",
                     max_tokens=2000,
                     thinking={"type": "enabled", "budget_tokens": 1024},
                     messages=[{"role": "user", "content": "What is 2+2?"}],
@@ -899,6 +923,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -926,7 +951,7 @@ class TestAnthropicProvider:
             ):
                 client = anthropic.AsyncAnthropic()
                 stream = await client.messages.create(
-                    model="claude-sonnet-4-20250514",
+                    model="claude-haiku-4-5-20251001",
                     max_tokens=2000,
                     thinking={"type": "enabled", "budget_tokens": 1024},
                     messages=[{"role": "user", "content": "What is 2+2?"}],
@@ -941,6 +966,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -968,7 +994,7 @@ class TestAnthropicProvider:
             ):
                 client = anthropic.AsyncAnthropic()
                 response = await client.messages.create(
-                    model="claude-sonnet-4-20250514",
+                    model="claude-haiku-4-5-20251001",
                     max_tokens=500,
                     messages=[
                         {
@@ -984,6 +1010,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1038,6 +1065,7 @@ class TestAnthropicProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1075,7 +1103,7 @@ class TestGoogleProvider:
             ):
                 client = genai.Client()
                 response = client.models.generate_content(
-                    model="gemini-3-flash-preview",
+                    model="gemini-3.5-flash-lite",
                     contents="Say hello",
                     config={"max_output_tokens": 10},
                 )
@@ -1085,6 +1113,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 t = transcripts[0]
                 assert t.model is not None and "gemini" in t.model.lower()
@@ -1113,7 +1142,7 @@ class TestGoogleProvider:
             ):
                 client = genai.Client()
                 response = await client.aio.models.generate_content(
-                    model="gemini-3-flash-preview",
+                    model="gemini-3.5-flash-lite",
                     contents="Say hello",
                     config={"max_output_tokens": 10},
                 )
@@ -1123,6 +1152,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1148,7 +1178,7 @@ class TestGoogleProvider:
             ):
                 client = genai.Client()
                 stream = client.models.generate_content_stream(
-                    model="gemini-3-flash-preview",
+                    model="gemini-3.5-flash-lite",
                     contents="Say hello",
                     config={"max_output_tokens": 10},
                 )
@@ -1161,6 +1191,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1186,7 +1217,7 @@ class TestGoogleProvider:
             ):
                 client = genai.Client()
                 stream = await client.aio.models.generate_content_stream(
-                    model="gemini-3-flash-preview",
+                    model="gemini-3.5-flash-lite",
                     contents="Say hello",
                     config={"max_output_tokens": 10},
                 )
@@ -1199,6 +1230,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1239,7 +1271,7 @@ class TestGoogleProvider:
             ):
                 client = genai.Client()
                 response = await client.aio.models.generate_content(
-                    model="gemini-3-flash-preview",
+                    model="gemini-3.5-flash-lite",
                     contents="What's the weather in Paris?",
                     config=cast(
                         Any,
@@ -1263,6 +1295,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1305,7 +1338,7 @@ class TestGoogleProvider:
             ):
                 client = genai.Client()
                 stream = await client.aio.models.generate_content_stream(
-                    model="gemini-3-flash-preview",
+                    model="gemini-3.5-flash-lite",
                     contents="What's the weather in Paris?",
                     config=cast(
                         Any,
@@ -1325,6 +1358,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1350,7 +1384,7 @@ class TestGoogleProvider:
             ):
                 client = genai.Client()
                 response = await client.aio.models.generate_content(
-                    model="gemini-3-flash-preview",
+                    model="gemini-3.6-flash",
                     contents="What is 2+2?",
                     config={
                         "max_output_tokens": 1000,
@@ -1363,6 +1397,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1388,7 +1423,7 @@ class TestGoogleProvider:
             ):
                 client = genai.Client()
                 stream = await client.aio.models.generate_content_stream(
-                    model="gemini-3-flash-preview",
+                    model="gemini-3.6-flash",
                     contents="What is 2+2?",
                     config={
                         "max_output_tokens": 1000,
@@ -1404,6 +1439,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)
@@ -1432,7 +1468,7 @@ class TestGoogleProvider:
 
                 # First turn
                 response1 = await client.aio.models.generate_content(
-                    model="gemini-3-flash-preview",
+                    model="gemini-3.5-flash-lite",
                     contents="My name is Carol.",
                     config={"max_output_tokens": 50},
                 )
@@ -1446,7 +1482,7 @@ class TestGoogleProvider:
 
                 # Second turn
                 response2 = await client.aio.models.generate_content(
-                    model="gemini-3-flash-preview",
+                    model="gemini-3.5-flash-lite",
                     contents=history,  # type: ignore[arg-type,unused-ignore]
                     config={"max_output_tokens": 50},
                 )
@@ -1456,6 +1492,7 @@ class TestGoogleProvider:
             try:
                 transcripts = [t async for t in db.select()]
                 assert len(transcripts) == 1
+                assert transcripts[0].error is None
 
                 content = TranscriptContent(messages="all", events="all")
                 full = await db.read(transcripts[0], content)

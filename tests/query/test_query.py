@@ -65,3 +65,43 @@ def test_order_by_rejects_unknown_direction() -> None:
 
     with pytest.raises(ValueError, match="Unsupported order direction"):
         query.to_sql_suffix("duckdb", available_columns={"model"})
+
+
+@pytest.mark.parametrize(
+    "shuffle,expected", [(False, None), (True, 0), (0, 0), (1, 1), (42, 42)]
+)
+def test_shuffle_seed(shuffle: bool | int, expected: int | None) -> None:
+    query = Query(shuffle=shuffle)
+
+    suffix, _, register_shuffle = query.to_sql_suffix("duckdb", shuffle_column="id")
+
+    assert query.shuffle_seed == expected
+    assert suffix == ("" if expected is None else ' ORDER BY shuffle_hash("id")')
+    assert (register_shuffle is None) == (expected is None)
+
+
+@pytest.mark.parametrize("dialect", ["sqlite", "duckdb"])
+@pytest.mark.parametrize("shuffle", [0, 42, True])
+def test_shuffle_takes_precedence_over_order_by(
+    dialect: Literal["sqlite", "duckdb"], shuffle: bool | int
+) -> None:
+    query = Query(shuffle=shuffle, order_by=[OrderBy("model", "ASC")], limit=10)
+
+    suffix, params, register_shuffle = query.to_sql_suffix(
+        dialect, shuffle_column="id", available_columns={"id", "model"}
+    )
+
+    assert suffix == ' ORDER BY shuffle_hash("id") LIMIT ?'
+    assert params == [10]
+    assert register_shuffle is not None
+
+
+def test_order_by_kept_when_shuffle_is_false() -> None:
+    query = Query(shuffle=False, order_by=[OrderBy("model", "ASC")])
+
+    suffix, _, register_shuffle = query.to_sql_suffix(
+        "duckdb", shuffle_column="id", available_columns={"id", "model"}
+    )
+
+    assert suffix == ' ORDER BY "model" ASC'
+    assert register_shuffle is None

@@ -41,6 +41,7 @@ def _report(result: Result) -> ResultReport:
     ("values", "result_type"),
     [
         ([0, 1], None),
+        ([[{"label": "answer", "value": 1}]], "resultset"),
         ([True, False], None),
         ([float("nan"), 1], None),
         ([float("inf"), 1], None),
@@ -82,7 +83,10 @@ async def test_recorded_values(
     resumed = FileRecorder()
     await resumed.resume(await recorder.location())
     assert await resumed.is_recorded("t1", "test")
-    restored = [value async for value in resumed.recorded_values("test", ["t1"])]
+    rows = [row async for row in resumed.recorded_values("test", ["t1"])]
+    restored = [value for value, _ in rows]
+    if result_type == "resultset":
+        assert all(value_type == "resultset" for _, value_type in rows)
     for actual, expected in zip(restored, values, strict=True):
         if isinstance(expected, float) and math.isnan(expected):
             assert isinstance(actual, float) and math.isnan(actual)

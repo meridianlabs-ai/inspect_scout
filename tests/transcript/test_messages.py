@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import pytest
 from inspect_ai.event import CompactionEvent, Event, ModelEvent, ToolEvent
@@ -10,14 +10,16 @@ from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageSystem,
+    ChatMessageTool,
     ChatMessageUser,
+    ContentText,
     Model,
     ModelOutput,
     get_model,
 )
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_output import ChatCompletionChoice
-from inspect_ai.tool import ToolInfo
+from inspect_ai.tool import ToolCall, ToolCallError, ToolInfo
 from inspect_scout._scanner.extract import message_numbering
 from inspect_scout._transcript.messages import (
     MessagesSegment,
@@ -544,6 +546,484 @@ def test_span_conversation_records_source_events(
     result = span_conversation(events, compaction=compaction)
 
     assert [e.uuid for e in result.model_events] == expected
+
+
+# -- tool results after the last model call of a region --
+
+
+def _make_calling_event(
+    input: Sequence[ChatMessage], *call_ids: str, uuid: str
+) -> ModelEvent:
+    """A model call whose output, named `out-<uuid>`, makes the given tool calls."""
+    event = _make_model_event(input, output_content=f"calls {uuid}", uuid=uuid)
+    event.output.message.id = f"out-{uuid}"
+    event.output.message.tool_calls = [
+        ToolCall(id=call_id, function="bash", arguments={}) for call_id in call_ids
+    ]
+    return event
+
+
+def _make_result_event(call_id: str, **fields: Any) -> ToolEvent:
+    """A tool event answering `call_id`, whose message is `msg-<call_id>`."""
+    return ToolEvent(
+        timestamp=datetime(2024, 1, 1),
+        arguments={},
+        **{
+            "id": call_id,
+            "function": "bash",
+            "result": f"result {call_id}",
+            "message_id": f"msg-{call_id}",
+            **fields,
+        },
+    )
+
+
+def _make_result_message(call_id: str, **fields: Any) -> ChatMessageTool:
+    return ChatMessageTool(
+        function="bash",
+        **{
+            "id": f"msg-{call_id}",
+            "tool_call_id": call_id,
+            "content": f"result {call_id}",
+            **fields,
+        },
+    )
+
+
+_summary = ChatMessageUser(content="Summary of prior", id="u-sum")
+
+
+@pytest.mark.parametrize(
+    "events,regions",
+    [
+        pytest.param(
+            [
+                _make_calling_event([_user1], "c1", uuid="m1"),
+                _make_result_event("c1"),
+                _make_compaction_event("summary"),
+                _make_calling_event([_summary], uuid="m2"),
+            ],
+            [["u-1", "out-m1", "msg-c1"], ["u-sum", "out-m2"]],
+            id="before_compaction",
+        ),
+        pytest.param(
+            [
+                _make_calling_event([_user1], "c1", "c2", uuid="m1"),
+                _make_result_event("c1"),
+                _make_result_event("c2"),
+                _make_compaction_event("summary"),
+                _make_calling_event([_summary], uuid="m2"),
+            ],
+            [["u-1", "out-m1", "msg-c1", "msg-c2"], ["u-sum", "out-m2"]],
+            id="parallel_calls",
+        ),
+        pytest.param(
+            [
+                _make_calling_event([_user1], uuid="m1"),
+                _make_compaction_event("summary"),
+                _make_calling_event([_summary], "c1", uuid="m2"),
+                _make_result_event("c1"),
+            ],
+            [["u-1", "out-m1"], ["u-sum", "out-m2", "msg-c1"]],
+            id="end_of_span",
+        ),
+        pytest.param(
+            # Claude Code runs tools while the response is still arriving, so a
+            # call can be answered after a later part of the same response.
+            [
+                _make_calling_event([_user1], "c1", "c2", uuid="m1"),
+                _make_result_event("c1"),
+                _make_calling_event(
+                    [
+                        _user1,
+                        _make_calling_event([], "c1", "c2", uuid="m1").output.message,
+                        _make_result_message("c1"),
+                    ],
+                    "c3",
+                    uuid="m1b",
+                ),
+                _make_result_event("c2"),
+                _make_result_event("c3"),
+                _make_compaction_event("summary"),
+                _make_calling_event([_summary], uuid="m2"),
+            ],
+            [
+                ["u-1", "out-m1", "msg-c1", "out-m1b", "msg-c2", "msg-c3"],
+                ["u-sum", "out-m2"],
+            ],
+            id="call_made_before_the_last_model_event",
+        ),
+        pytest.param(
+            # Some providers number calls from zero again in a new context.
+            [
+                _make_calling_event([_user1], "c1", uuid="m1"),
+                _make_result_event("c1"),
+                _make_compaction_event("summary"),
+                _make_calling_event(
+                    [
+                        _summary,
+                        _make_calling_event([], "c1", uuid="m2").output.message,
+                        _make_result_message("c1", id="msg-again", content="other"),
+                    ],
+                    uuid="m3",
+                ),
+            ],
+            [
+                ["u-1", "out-m1", "msg-c1"],
+                ["u-sum", "out-m2", "msg-again", "out-m3"],
+            ],
+            id="call_id_used_again",
+        ),
+        pytest.param(
+            [
+                _make_calling_event([_user1], "c1", uuid="m1"),
+                _make_result_event("c1", result="ok"),
+                _make_compaction_event("summary"),
+                _make_calling_event(
+                    [
+                        _summary,
+                        ChatMessageAssistant(
+                            content="",
+                            id="out-m2",
+                            tool_calls=[
+                                ToolCall(id="c1", function="bash", arguments={"n": 2})
+                            ],
+                        ),
+                        _make_result_message("c1", id="msg-again", content="ok"),
+                    ],
+                    uuid="m3",
+                ),
+            ],
+            [
+                ["u-1", "out-m1", "msg-c1"],
+                ["u-sum", "out-m2", "msg-again", "out-m3"],
+            ],
+            id="call_id_used_again_with_the_same_result",
+        ),
+    ],
+)
+def test_tool_results_after_the_last_model_call_are_kept(
+    events: list[Event], regions: list[list[str]]
+) -> None:
+    """No later input has these results, so they come from their tool events."""
+    split = span_messages(events, split_compactions=True)
+    assert [[m.id for m in region] for region in split] == regions
+
+    merged = span_messages(events)
+    assert merged == [message for region in split for message in region]
+    assert merged == span_messages(events, compaction=2)
+
+
+@pytest.mark.parametrize(
+    "kept",
+    [
+        pytest.param(_make_result_message("c1"), id="same_message"),
+        # Codex numbers the messages it keeps again
+        pytest.param(_make_result_message("c1", id="kept-0"), id="new_id"),
+        pytest.param(_make_result_message("c1", content="[cut]"), id="new_content"),
+    ],
+)
+def test_tool_result_that_a_later_input_has_is_not_repeated(
+    kept: ChatMessageTool,
+) -> None:
+    call = _make_calling_event([_user1], "c1", uuid="m1")
+    events: list[Event] = [
+        call,
+        _make_result_event("c1"),
+        _make_compaction_event("summary"),
+        _make_calling_event([_summary, call.output.message, kept], uuid="m2"),
+    ]
+
+    before, after = span_messages(events, split_compactions=True)
+
+    assert [m.id for m in before] == ["u-1", "out-m1"]
+    assert [m.id for m in after] == ["u-sum", "out-m1", kept.id, "out-m2"]
+    assert span_messages(events) == [*before, *after]
+
+
+@pytest.mark.parametrize("compaction", ["last", 1])
+def test_last_region_is_only_the_last_model_call(
+    compaction: Literal["last"] | int,
+) -> None:
+    events: list[Event] = [
+        _make_calling_event([_user1], "c1", uuid="m1"),
+        _make_result_event("c1"),
+    ]
+
+    assert [m.id for m in span_messages(events, compaction=compaction)] == [
+        "u-1",
+        "out-m1",
+    ]
+    assert span_messages(events, compaction=compaction, split_compactions=True) == [
+        span_messages(events, compaction=compaction)
+    ]
+
+
+@pytest.mark.parametrize(
+    "fields,expected",
+    [
+        pytest.param({}, _make_result_message("c1"), id="text"),
+        pytest.param(
+            {"result": "", "error": ToolCallError("timeout", "Too slow")},
+            _make_result_message(
+                "c1", content="", error=ToolCallError("timeout", "Too slow")
+            ),
+            id="error",
+        ),
+        pytest.param(
+            # as importers record a failed call
+            {"result": "exit 1", "error": ToolCallError("unknown", "exit 1")},
+            _make_result_message("c1", content="exit 1"),
+            id="error_is_the_result",
+        ),
+        pytest.param(
+            {"function": "renamed"}, _make_result_message("c1"), id="other_function"
+        ),
+        pytest.param(
+            {"result": ""}, _make_result_message("c1", content=""), id="empty"
+        ),
+        pytest.param(
+            {"result": 42}, _make_result_message("c1", content="42"), id="number"
+        ),
+        pytest.param(
+            {"result": ContentText(text="part")},
+            _make_result_message("c1", content=[ContentText(text="part")]),
+            id="content",
+        ),
+        pytest.param(
+            {"message_id": None}, _make_result_message("c1", id="m1-c1"), id="no_id"
+        ),
+        pytest.param({"result": "", "pending": True}, None, id="pending"),
+        pytest.param({"result": "", "message_id": None}, None, id="never_answered"),
+        pytest.param({"result": "", "failed": True}, None, id="tool_raised"),
+        pytest.param(
+            {
+                "result": "",
+                "failed": True,
+                "error": ToolCallError("cancelled", "Tool call was cancelled."),
+                "message_id": None,
+            },
+            None,
+            id="run_stopped",
+        ),
+        pytest.param({"id": "c2"}, None, id="other_call"),
+    ],
+)
+def test_message_made_from_a_tool_event(
+    fields: dict[str, Any], expected: ChatMessageTool | None
+) -> None:
+    events: list[Event] = [
+        _make_calling_event([_user1], "c1", uuid="m1"),
+        _make_result_event("c1", **fields),
+    ]
+
+    added = span_messages(events)[2:]
+
+    assert added == ([expected] if expected is not None else [])
+
+
+def test_result_of_a_call_that_opened_an_agent_span_is_kept() -> None:
+    """The tool event is the first event of the span its call opened."""
+    agent = _make_timeline_span(
+        "Explore",
+        [
+            _make_result_event("c1"),
+            _make_calling_event([_user2], "c9", uuid="agent-m1"),
+            _make_result_event("c9"),
+        ],
+    )
+    span = _make_timeline_span(
+        "main", [_make_calling_event([_user1], "c1", uuid="m1")], [agent]
+    )
+    span.content.extend(
+        TimelineEvent(event=e)
+        for e in (
+            _make_compaction_event("summary"),
+            _make_calling_event([_summary], uuid="m2"),
+        )
+    )
+
+    assert [m.id for m in span_messages(span)] == [
+        "u-1",
+        "out-m1",
+        "msg-c1",
+        "u-sum",
+        "out-m2",
+    ]
+
+
+# -- failed compactions --
+
+
+def _make_failed_compaction_event(
+    type: Literal["summary", "trim", "edit"],
+) -> CompactionEvent:
+    """A compaction that failed, as inspect_ai's compaction handler logs it.
+
+    The shape (UKGovernmentBEIS/inspect_ai#6939) was captured from a trim
+    whose count of the trimmed input failed and a summary whose model call
+    failed. The handler's input, and so the next model call's, is unchanged.
+    """
+    strategies = {
+        "summary": "CompactionSummary",
+        "trim": "CompactionTrim",
+        "edit": "CompactionEdit",
+    }
+    metadata: dict[str, Any] = {
+        "strategy": strategies[type],
+        "messages_before": 13,
+        "trigger": "forced",
+        "error": "RuntimeError('token-count backend unavailable')",
+    }
+    if type == "summary":
+        metadata["error"] = "RuntimeError('summary model failed')"
+        metadata["model_events"] = ["summary-call"]
+    return CompactionEvent.model_validate(
+        {
+            "event": "compaction",
+            "timestamp": "2024-01-01T00:00:00",
+            "type": type,
+            "source": "inspect",
+            "tokens_before": 1336,
+            "tokens_after": None,
+            "metadata": metadata,
+        }
+    )
+
+
+def test_failed_trim_that_ends_the_span_keeps_the_conversation() -> None:
+    """A trim that failed after trimming is not a boundary: the conversation stays."""
+    events: list[Event] = [
+        _make_model_event([_user1], output_content="Hi there", uuid="m1"),
+        _make_failed_compaction_event("trim"),
+    ]
+
+    assert [m.text for m in span_messages(events)] == ["Hello", "Hi there"]
+    assert span_messages(events, split_compactions=True) == [span_messages(events)]
+
+
+@pytest.mark.parametrize("type", ["summary", "trim", "edit"])
+def test_failed_compaction_does_not_split_the_conversation(
+    type: Literal["summary", "trim", "edit"],
+) -> None:
+    """The calls on both sides of a failed compaction are one region."""
+    events: list[Event] = [
+        _make_model_event([_user1], output_content="Hi there", uuid="m1"),
+        _make_failed_compaction_event(type),
+        _make_model_event([_user1, _asst1, _user2], output_content="More", uuid="m2"),
+    ]
+    conversation = ["Hello", "Hi there", "Continue", "More"]
+
+    assert [m.text for m in span_messages(events)] == conversation
+    (region,) = span_messages(events, split_compactions=True)
+    assert [m.text for m in region] == conversation
+
+
+def test_failed_compaction_does_not_count_as_a_region() -> None:
+    """compaction=N counts only the compactions that happened."""
+    events: list[Event] = [
+        _make_model_event([_user1], output_content="Seg 0", uuid="m1"),
+        _make_compaction_event(type="summary"),
+        _make_model_event([_user2], output_content="Seg 1", uuid="m2"),
+        _make_failed_compaction_event("summary"),
+        _make_model_event([_user2, _asst2, _user3], output_content="Seg 2", uuid="m3"),
+    ]
+
+    result = span_messages(events, compaction=2)
+
+    assert [m.text for m in result] == [
+        "Hello",
+        "Seg 0",
+        "Continue",
+        "Here is more",
+        "Elaborate",
+        "Seg 2",
+    ]
+    assert result == span_messages(events, compaction="all")
+
+
+def test_edit_does_not_count_as_a_region_when_merging() -> None:
+    """compaction=N counts the boundaries the merge uses: an edit is transparent.
+
+    Split regions are still separated at an edit.
+    """
+    events: list[Event] = [
+        _make_model_event([_user1], output_content="Seg 0", uuid="m1"),
+        _make_compaction_event(type="summary"),
+        _make_model_event([_user2], output_content="Seg 1", uuid="m2"),
+        _make_compaction_event(type="edit"),
+        _make_model_event([_user2, _asst2, _user3], output_content="Seg 2", uuid="m3"),
+    ]
+
+    result = span_messages(events, compaction=2)
+
+    assert [m.text for m in result] == [
+        "Hello",
+        "Seg 0",
+        "Continue",
+        "Here is more",
+        "Elaborate",
+        "Seg 2",
+    ]
+    assert result == span_messages(events, compaction="all")
+    split = span_messages(events, compaction=2, split_compactions=True)
+    assert [[m.text for m in region] for region in split] == [
+        ["Continue", "Seg 1"],
+        ["Continue", "Here is more", "Elaborate", "Seg 2"],
+    ]
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        pytest.param(
+            [
+                _make_model_event([_user1], uuid="m1"),
+                _make_failed_compaction_event("trim"),
+            ],
+            id="failed_trim_at_end",
+        ),
+        pytest.param(
+            [
+                _make_model_event([_user1], uuid="m1"),
+                _make_failed_compaction_event("summary"),
+                _make_model_event([_user1, _asst1, _user2], uuid="m2"),
+            ],
+            id="failed_summary",
+        ),
+        pytest.param(
+            [
+                _make_model_event([_user1], uuid="m1"),
+                _make_compaction_event(type="summary"),
+                _make_model_event([_user2], uuid="m2"),
+                _make_failed_compaction_event("trim"),
+                _make_model_event([_user2, _asst2, _user3], uuid="m3"),
+            ],
+            id="failed_trim_between_regions",
+        ),
+        pytest.param(
+            [
+                _make_model_event([_user1], uuid="m1"),
+                _make_compaction_event(type="summary"),
+                _make_model_event([_user2], uuid="m2"),
+                _make_compaction_event(type="edit"),
+                _make_model_event([_user2, _asst2, _user3], uuid="m3"),
+            ],
+            id="edit_between_regions",
+        ),
+    ],
+)
+@pytest.mark.parametrize("compaction", ["all", "last", 2])
+def test_selective_loader_reads_the_events_the_merge_uses(
+    events: list[Event], compaction: Literal["all", "last"] | int
+) -> None:
+    """The streaming path loads exactly the model calls `span_messages` reads."""
+    from inspect_scout._transcript.timeline_stream import _needed_uuids_for_span
+
+    used = span_conversation(events, compaction=compaction).model_events
+    needed = _needed_uuids_for_span(events, compaction=compaction)
+
+    assert needed == {e.uuid for e in used}
 
 
 def _tool(name: str, description: str = "") -> ToolInfo:

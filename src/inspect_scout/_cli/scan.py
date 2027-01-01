@@ -1,6 +1,7 @@
+import types
 from functools import reduce
 from logging import getLogger
-from typing import Any, Callable, Literal, TypeVar, cast
+from typing import Any, Callable, Literal, TypeVar, cast, get_args, get_origin
 
 import click
 from click.core import ParameterSource
@@ -13,6 +14,7 @@ from inspect_ai._cli.util import (
 from inspect_ai._util.config import parse_cli_args, resolve_args
 from inspect_ai._util.constants import DEFAULT_CACHE_DAYS
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.generate_config_args import parse_extra_headers
 from inspect_ai._util.logger import warn_once
 from inspect_ai.model import (
     BatchConfig,
@@ -24,14 +26,16 @@ from inspect_ai.model import (
 from typing_extensions import Unpack
 
 from inspect_scout._project._project import read_project
+from inspect_scout._util.type_hints import is_union_type
 from inspect_scout._validation import validation_set
 from inspect_scout._validation.predicates import PREDICATES, ValidationPredicate
 from inspect_scout._validation.types import ValidationSet
 
-from .._scan import scan
+from .._scan import _project_already_merged, scan
 from .._scanjob import (
     ScanJob,
     merge_project_into_scanjob,
+    project_model_roles,
     scanjob_from_cli_spec,
     scanjob_from_file,
 )
@@ -62,7 +66,7 @@ class ScanGroup(click.Group):
         # logic from incorrectly consuming positional args as their values.
         optional_value_flags = {"--shuffle", "--cache", "--batch"}
 
-        def _looks_like_optional_flag_value(value: str) -> bool:
+        def _looks_like_optional_flag_value(flag: str, value: str) -> bool:
             """Check if value looks like a valid value for optional-value flags."""
             if value.startswith("-"):
                 return False
@@ -77,6 +81,10 @@ class ScanGroup(click.Group):
             # Config files for --cache and --batch
             if lower.endswith((".yaml", ".yml", ".json")):
                 return True
+            # Cache expiry such as 1h or 6M. An unknown unit is a value too, so
+            # that it is rejected rather than read as FILE.
+            if flag == "--cache" and _looks_like_duration(value):
+                return True
             return False
 
         # First pass: normalize optional-value flags by inserting "true" if needed
@@ -89,7 +97,7 @@ class ScanGroup(click.Group):
             # Check if this is an optional-value flag without an explicit value
             if arg in optional_value_flags:
                 # If no next arg, or next arg doesn't look like a valid value, insert "true"
-                if i >= len(args) or not _looks_like_optional_flag_value(args[i]):
+                if i >= len(args) or not _looks_like_optional_flag_value(arg, args[i]):
                     normalized_args.append("true")
 
         # Second pass: reorder args to put options before positional arguments
@@ -102,6 +110,12 @@ class ScanGroup(click.Group):
             if isinstance(param, click.Option) and param.is_flag
             for opt in param.opts + param.secondary_opts
         }
+        value_options = {
+            opt
+            for param in self.get_params(ctx)
+            if isinstance(param, click.Option) and not param.is_flag
+            for opt in param.opts
+        }
         file_args: list[str] = []
         option_args = []
         i = 0
@@ -111,13 +125,18 @@ class ScanGroup(click.Group):
             if arg.startswith("-"):
                 option_args.append(arg)
                 i += 1
-                # For options that take values, check if next arg exists and is not a flag
-                # (--opt=value already carries its value)
-                if (
-                    arg not in boolean_flags
-                    and "=" not in arg
-                    and i < len(normalized_args)
-                    and not normalized_args[i].startswith("-")
+                # An option that takes a value consumes the next arg, as click does,
+                # even if it starts with - (e.g. --temperature -0.5). For an unknown
+                # option, check that the next arg is not a flag.
+                # (--opt=value and -Tvalue already carry their value)
+                if i < len(normalized_args) and (
+                    arg in value_options
+                    or (
+                        arg not in boolean_flags
+                        and "=" not in arg
+                        and arg[:2] not in value_options
+                        and not normalized_args[i].startswith("-")
+                    )
                 ):
                     option_args.append(normalized_args[i])
                     i += 1
@@ -308,7 +327,7 @@ cache_option = click.option(
     flag_value="true",
     default=None,
     callback=int_bool_or_str_flag_callback(DEFAULT_CACHE_DAYS, None),
-    help="Policy for caching of model generations. Specify --cache to cache with 7 day expiration (7D). Specify an explicit duration (e.g. (e.g. 1h, 3d, 6M) to set the expiration explicitly (durations can be expressed as s, m, h, D, W, M, or Y). Alternatively, pass the file path to a YAML or JSON config file with a full `CachePolicy` configuration.",
+    help="Policy for caching of model generations. Specify --cache to cache with 7 day expiration (7D). Specify an explicit duration (e.g. 1h, 3D, 6M) to set the expiration explicitly (durations can be expressed as s, m, h, D, W, M, or Y). Alternatively, pass the file path to a YAML or JSON config file with a full `CachePolicy` configuration.",
     envvar="SCOUT_SCAN_CACHE",
 )
 
@@ -371,10 +390,47 @@ top_k_option = click.option(
     envvar="SCOUT_SCAN_TOP_K",
 )
 
+seed_option = click.option(
+    "--seed",
+    type=int,
+    help="Random seed. OpenAI, Google, Groq, Mistral, HuggingFace, and vLLM only.",
+    envvar="SCOUT_SCAN_SEED",
+)
+
+extra_headers_option = click.option(
+    "--extra-headers",
+    type=str,
+    help='Extra headers to send with requests, as a JSON or YAML mapping (e.g. \'{"X-Trace-Id": "abc"}\'). Not supported by all providers.',
+    envvar="SCOUT_SCAN_EXTRA_HEADERS",
+)
+
+
+def _generate_config_choice_type(field_name: str) -> "click.ParamType[str, Any]":
+    """Derive click.Choice for a GenerateConfig string-Literal field.
+
+    Falls back to click.STRING if upstream changes the field's annotation shape
+    so importing the CLI never fails; Pydantic still validates the value.
+    """
+    field = GenerateConfig.model_fields.get(field_name)
+    if field is None:
+        return click.STRING
+    annotation = field.annotation
+    if is_union_type(annotation):
+        non_none = [arg for arg in get_args(annotation) if arg is not types.NoneType]
+        if len(non_none) != 1:
+            return click.STRING
+        annotation = non_none[0]
+    if get_origin(annotation) is Literal:
+        args = get_args(annotation)
+        if args and all(isinstance(arg, str) for arg in args):
+            return click.Choice(args)
+    return click.STRING
+
+
 reasoning_effort_option = click.option(
     "--reasoning-effort",
-    type=click.Choice(["minimal", "low", "medium", "high"]),
-    help="Constrains effort on reasoning for reasoning models (defaults to `medium`). Open AI o-series and gpt-5 models only.",
+    type=_generate_config_choice_type("reasoning_effort"),
+    help="Constrains effort on reasoning. Defaults vary by provider and model and not all models support all values (please consult provider documentation for details).",
     envvar="SCOUT_SCAN_REASONING_EFFORT",
 )
 
@@ -387,14 +443,14 @@ reasoning_tokens_option = click.option(
 
 reasoning_summary_option = click.option(
     "--reasoning-summary",
-    type=click.Choice(["concise", "detailed", "auto"]),
-    help="Provide summary of reasoning steps (defaults to no summary). Use 'auto' to access the most detailed summarizer available for the current model. OpenAI reasoning models only.",
+    type=_generate_config_choice_type("reasoning_summary"),
+    help="Provide summary of reasoning steps (OpenAI reasoning models only). Use 'auto' to access the most detailed summarizer available for the current model (defaults to 'auto' if your organization is verified by OpenAI).",
     envvar="SCOUT_SCAN_REASONING_SUMMARY",
 )
 
 reasoning_history_option = click.option(
     "--reasoning-history",
-    type=click.Choice(["none", "all", "last", "auto"]),
+    type=_generate_config_choice_type("reasoning_history"),
     help='Include reasoning in chat message history sent to generate (defaults to "auto", which uses the recommended default for each provider)',
     envvar="SCOUT_SCAN_REASONING_HISTORY",
 )
@@ -444,6 +500,8 @@ SCAN_OPTIONS: list[Callable[..., Any]] = [
     temperature_option,
     top_p_option,
     top_k_option,
+    seed_option,
+    extra_headers_option,
     reasoning_effort_option,
     reasoning_tokens_option,
     reasoning_summary_option,
@@ -502,9 +560,14 @@ def scan_command(
     temperature: float | None,
     top_p: float | None,
     top_k: int | None,
-    reasoning_effort: Literal["minimal", "low", "medium", "high"] | None,
+    seed: int | None,
+    extra_headers: str | None,
+    reasoning_effort: Literal[
+        "none", "minimal", "low", "medium", "high", "xhigh", "max"
+    ]
+    | None,
     reasoning_tokens: int | None,
-    reasoning_summary: Literal["concise", "detailed", "auto"] | None,
+    reasoning_summary: Literal["none", "concise", "detailed", "auto"] | None,
     reasoning_history: Literal["none", "all", "last", "auto"] | None,
     response_schema: str | None,
     dry_run: bool,
@@ -559,7 +622,11 @@ def scan_command(
                 scanjob = ScanJob(transcripts=None, scanners=scanners)
 
     # need to resolve project against scanjob here so it can override env vars
-    merge_project_into_scanjob(read_project(), scanjob)
+    project = read_project()
+    explicit_model = ctx.get_parameter_source("model") == ParameterSource.COMMANDLINE
+    merge_project_into_scanjob(
+        project, scanjob, model=model if explicit_model else None
+    )
 
     # resolve transcripts from cli/env
     tx = transcripts_from(transcripts) if len(transcripts) > 0 else None
@@ -598,15 +665,26 @@ def scan_command(
         parse_cli_config(m, model_config),
         scanjob.model_args,
     )
-    scan_model_roles = cast(
-        ModelRoles | None,
-        resolve_scan_option(
-            ctx,
-            "model_role",
-            parse_model_role_cli_args(model_role),
-            scanjob.model_roles,
-        ),
-    )
+    # choose the source before parsing it (parsing can load a provider): the
+    # flag, then the job's roles (None leaves them to scan()), then the
+    # project's roles from this project read, then the environment; {} when
+    # none has roles, so scan() does not read the project again
+    model_role_source = ctx.get_parameter_source("model_role")
+    if model_role_source == ParameterSource.ENVIRONMENT:
+        _scan_environment_variable_warning("model_role")
+    scan_model_roles: ModelRoles | None = None
+    if model_role_source == ParameterSource.COMMANDLINE:
+        if any("=" not in binding for binding in model_role or ()):
+            raise click.BadParameter(
+                "Expected role=model, e.g. --model-role grader=openai/gpt-4o.",
+                param_hint="'--model-role'",
+            )
+        scan_model_roles = parse_model_role_cli_args(model_role)
+    elif scanjob.model_roles is None:
+        if project.model_roles is not None:
+            scan_model_roles = project_model_roles(project)
+        else:
+            scan_model_roles = parse_model_role_cli_args(model_role)
 
     # resolve cache
     cache_config: bool | CachePolicy | None = None
@@ -616,7 +694,17 @@ def scan_command(
             if policy is not None:
                 cache_config = policy
             else:
-                cache_config = CachePolicy.model_validate(resolve_args(cache))
+                try:
+                    cache_config = CachePolicy.model_validate(resolve_args(cache))
+                except PrerequisiteError:
+                    if not _looks_like_duration(cache):
+                        raise
+                    # not a config file either, so report it as an expiry
+                    raise click.BadParameter(
+                        f"'{cache}' is not a valid expiry. Use a number followed by "
+                        "s, m, h, D, W, M or Y (e.g. 1h).",
+                        param_hint="'--cache'",
+                    ) from None
         case int():
             cache_config = CachePolicy(expiry=f"{cache}D")
         case _:
@@ -669,6 +757,13 @@ def scan_command(
         ),
         top_p=resolve_scan_option(ctx, "top_p", top_p, scanjob_model_config.top_p),
         top_k=resolve_scan_option(ctx, "top_k", top_k, scanjob_model_config.top_k),
+        seed=resolve_scan_option(ctx, "seed", seed, scanjob_model_config.seed),
+        extra_headers=resolve_scan_option(
+            ctx,
+            "extra_headers",
+            extra_headers_from_option(ctx, extra_headers),
+            scanjob_model_config.extra_headers,
+        ),
         reasoning_effort=resolve_scan_option(
             ctx,
             "reasoning_effort",
@@ -736,34 +831,47 @@ def scan_command(
         ctx, "log_level", common.get("log_level", None), scanjob.log_level
     )
 
-    # run scan
-    status = scan(
-        scanners=scanjob,
-        transcripts=tx,
-        scans=scans,
-        worklist=scan_worklist,
-        validation=scan_validation,
-        model=scan_model,
-        model_config=scan_model_config,
-        model_base_url=scan_model_base_url,
-        model_args=scan_model_args,
-        model_roles=scan_model_roles,
-        max_transcripts=scan_max_transcripts,
-        max_processes=scan_max_processes,
-        limit=scan_limit,
-        shuffle=scan_shuffle,
-        results_buffer=scan_results_buffer,
-        tags=scan_tags,
-        metadata=scan_metadata,
-        fail_on_error=common["fail_on_error"],
-        log_level=scan_log_level,
-        dry_run=dry_run,
-    )
+    # run scan (the project was already merged into `scanjob` above so CLI
+    # resolution could honor CLI > job/project > env precedence)
+    with _project_already_merged(scanjob):
+        status = scan(
+            scanners=scanjob,
+            transcripts=tx,
+            scans=scans,
+            worklist=scan_worklist,
+            validation=scan_validation,
+            model=scan_model,
+            model_config=scan_model_config,
+            model_base_url=scan_model_base_url,
+            model_args=scan_model_args,
+            model_roles=scan_model_roles,
+            max_transcripts=scan_max_transcripts,
+            max_processes=scan_max_processes,
+            limit=scan_limit,
+            shuffle=scan_shuffle,
+            results_buffer=scan_results_buffer,
+            tags=scan_tags,
+            metadata=scan_metadata,
+            fail_on_error=common["fail_on_error"],
+            log_level=scan_log_level,
+            dry_run=dry_run,
+        )
 
     # exit non-zero when the user asked us to fail on error and the scan
     # didn't complete cleanly
     if common["fail_on_error"] and not status.complete:
         ctx.exit(1)
+
+
+def _looks_like_duration(value: str) -> bool:
+    """Whether value is a number followed by one letter, such as 1h or 3d."""
+    if not value[-1:].isalpha():
+        return False
+    try:
+        int(value[:-1])
+        return True
+    except ValueError:
+        return False
 
 
 def _parse_comma_separated(value: str | None) -> list[str] | None:
@@ -876,6 +984,23 @@ def _parse_validation(
         return single_validation
     else:
         return None
+
+
+# the values are credentials, and the errors of the parsers quote their input
+_NOT_SHOWN = "The value is not shown because it can hold credentials."
+
+
+def extra_headers_from_option(
+    ctx: click.Context, extra_headers: str | None
+) -> dict[str, str] | None:
+    try:
+        return parse_extra_headers(extra_headers) if extra_headers else None
+    except Exception:
+        raise click.UsageError(
+            "Could not read --extra-headers: pass a JSON or YAML mapping of header "
+            f'names to text values, e.g. \'{{"X-Api-Key": "value"}}\'. {_NOT_SHOWN}',
+            ctx,
+        ) from None
 
 
 T = TypeVar("T")

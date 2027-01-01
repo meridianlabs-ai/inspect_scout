@@ -6,8 +6,13 @@ from typing import Any, AsyncIterator
 
 import pytest
 import pytest_asyncio
+from inspect_ai import Task, eval
+from inspect_ai.dataset import Sample
+from inspect_ai.solver import Generate, Solver, TaskState, solver
+from inspect_ai.util import LimitExceededError
 from inspect_scout import columns as c
-from inspect_scout import transcripts_from
+from inspect_scout import transcripts_db, transcripts_from
+from inspect_scout._query.condition import Condition
 from inspect_scout._transcript.database.parquet import ParquetTranscriptsDB
 from inspect_scout._transcript.transcripts import Transcripts
 from inspect_scout._transcript.types import Transcript, TranscriptContent
@@ -55,6 +60,39 @@ def parquet_transcripts(
 ) -> Transcripts:
     """Get Transcripts interface to the populated Parquet database."""
     return transcripts_from(str(test_db_location))
+
+
+@solver
+def outcome_from_sample_id() -> Solver:
+    """End each sample the way its id says: clean, crashed or limited."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if state.sample_id == "crashed":
+            raise RuntimeError("boom")
+        if state.sample_id == "limited":
+            raise LimitExceededError("custom", value=2, limit=1)
+        return state
+
+    return solve
+
+
+@pytest.fixture(scope="module")
+def outcomes_log_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Eval log with one clean, one crashed and one limited sample."""
+    log_dir = tmp_path_factory.mktemp("outcomes")
+    eval(
+        Task(
+            dataset=[
+                Sample(input="hi", id=id) for id in ("clean", "crashed", "limited")
+            ],
+            solver=outcome_from_sample_id(),
+        ),
+        model="mockllm/model",
+        log_dir=str(log_dir),
+        fail_on_error=False,
+        display="none",
+    )
+    return log_dir
 
 
 async def get_transcript_ids(transcripts: Transcripts) -> list[str]:
@@ -184,18 +222,35 @@ async def test_query_in_operator(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["log", "parquet"])
+@pytest.mark.parametrize(
+    "condition,expected",
+    [
+        (c.error.is_null(), ["clean", "limited"]),
+        (c.error.is_not_null(), ["crashed"]),
+        (c.limit.is_null(), ["clean", "crashed"]),
+        (c.limit.is_not_null(), ["limited"]),
+    ],
+    ids=["no_error", "error", "no_limit", "limit"],
+)
 async def test_query_null_check(
-    log_transcripts: Transcripts, parquet_transcripts: Transcripts
+    outcomes_log_dir: Path,
+    test_db_location: Path,
+    source: str,
+    condition: Condition,
+    expected: list[str],
 ) -> None:
-    """Test NULL check works the same on both sources."""
-    log_filtered = log_transcripts.where(c.error.is_null())
-    parquet_filtered = parquet_transcripts.where(c.error.is_null())
+    """A sample without an error or limit has NULL there, not an empty string."""
+    transcripts = transcripts_from(str(outcomes_log_dir))
+    if source == "parquet":
+        async with transcripts_db(str(test_db_location)) as db:
+            await db.insert(transcripts)
+        transcripts = transcripts_from(str(test_db_location))
 
-    log_ids = await get_transcript_ids(log_filtered)
-    parquet_ids = await get_transcript_ids(parquet_filtered)
+    async with transcripts.where(condition).reader() as reader:
+        task_ids = [str(info.task_id) async for info in reader.index()]
 
-    # Sort for platform-independent comparison (file system ordering differs)
-    assert sorted(log_ids) == sorted(parquet_ids), "Should return same IDs"
+    assert sorted(task_ids) == expected
 
 
 @pytest.mark.asyncio

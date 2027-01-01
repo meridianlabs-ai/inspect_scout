@@ -8,7 +8,7 @@ from inspect_ai.model import ChatMessageUser
 from inspect_scout._query import Query
 from inspect_scout._query.order_by import OrderBy
 from inspect_scout._transcript.database.parquet import ParquetTranscriptsDB
-from inspect_scout._transcript.types import Transcript
+from inspect_scout._transcript.types import Transcript, TranscriptContent
 
 
 def _minimal_transcript_table(transcript_id: str) -> pa.Table:
@@ -98,5 +98,54 @@ async def test_metacharacter_database_path_and_index_round_trip(
             )
             == 1
         )
+    finally:
+        await read_db.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("read_location", "absolute"),
+    [
+        ("./real/transcripts", False),
+        ("real/sub/../transcripts", False),
+        ("link/../transcripts", False),
+        ("real/sub/../transcripts", True),
+    ],
+)
+async def test_read_only_relative_location_reads_content(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    read_location: str,
+    absolute: bool,
+) -> None:
+    (tmp_path / "real" / "sub").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "real" / "sub")
+    monkeypatch.chdir(tmp_path)
+    db = ParquetTranscriptsDB("real/transcripts")
+    await db.connect()
+    await db.insert(
+        [
+            Transcript(
+                transcript_id="relative",
+                source_type="test",
+                source_id="source",
+                source_uri="test://source",
+                messages=[ChatMessageUser(content="hello")],
+                events=[],
+            )
+        ]
+    )
+    await db.disconnect()
+
+    if absolute:
+        read_location = str(tmp_path / read_location)
+    read_db = ParquetTranscriptsDB(read_location, read_only=True)
+    await read_db.connect()
+    try:
+        [info] = [item async for item in read_db.select()]
+        transcript = await read_db.read(
+            info, TranscriptContent(messages="all"), max_bytes=1_000_000
+        )
+        assert transcript.messages[0].text == "hello"
     finally:
         await read_db.disconnect()

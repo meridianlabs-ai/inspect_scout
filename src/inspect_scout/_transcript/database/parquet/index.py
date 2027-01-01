@@ -68,6 +68,9 @@ from .types import (
 
 logger = getLogger(__name__)
 
+# Unlike "./lake/", this prefix cannot come from a normalized folder name.
+RELATIVE_PATH_PREFIX = ".//"
+
 # Parquet key-value metadata of a manifest: JSON list of the index file names
 # it replaces (the files its writer listed before writing it).
 _REPLACES_KEY = "inspect_scout.replaces"
@@ -284,7 +287,7 @@ async def create_index(
         )
 
     # Convert absolute filenames to relative paths (relative to database location)
-    result = _make_filenames_relative(result, storage.location)
+    result = _make_filenames_relative(result, storage)
 
     # Write as manifest file (this is a full rebuild, so use manifest naming).
     # It replaces every index file listed above, including any that cannot be
@@ -592,7 +595,7 @@ def _generate_manifest_filename() -> str:
     return f"{MANIFEST_PREFIX}{timestamp}_{unique_id}{INDEX_EXTENSION}"
 
 
-def _make_filenames_relative(table: pa.Table, location: str) -> pa.Table:
+def _make_filenames_relative(table: pa.Table, storage: IndexStorage) -> pa.Table:
     """Convert absolute filenames in a table to paths relative to location.
 
     The index stores filenames relative to the database root so they work
@@ -601,7 +604,7 @@ def _make_filenames_relative(table: pa.Table, location: str) -> pa.Table:
 
     Args:
         table: PyArrow table with a 'filename' column containing absolute paths.
-        location: Database location to strip from filenames.
+        storage: Storage whose location is stripped from filenames.
 
     Returns:
         Table with filename column containing relative paths.
@@ -609,19 +612,23 @@ def _make_filenames_relative(table: pa.Table, location: str) -> pa.Table:
     if "filename" not in table.column_names:
         return table
 
-    # Normalize location to ensure consistent trailing slash handling
+    location = storage.location
+    if not storage.is_remote():
+        # Match fsspec discovery, which returns absolute local paths.
+        location = str(filesystem(location).fs._strip_protocol(location))
     location_prefix = location.rstrip("/") + "/"
 
-    # Get current filename column
     filenames = table.column("filename")
-
-    # Strip the location prefix from each filename
-    # PyArrow's replace_substring works well for this
-    relative_filenames = pc.replace_substring(
+    relative = pc.utf8_slice_codeunits(filenames, start=len(location_prefix))
+    if not storage.is_remote():
+        # Any subdirectory could match the location after moving the database.
+        relative = pc.replace_substring_regex(
+            relative, pattern=r"^([^/]+/)", replacement=RELATIVE_PATH_PREFIX + r"\1"
+        )
+    relative_filenames = pc.if_else(
+        pc.starts_with(filenames, pattern=location_prefix),
+        relative,
         filenames,
-        pattern=location_prefix,
-        replacement="",
-        max_replacements=1,  # Only replace the prefix once
     )
 
     # Replace the filename column with relative paths

@@ -63,6 +63,7 @@ from ..database import TranscriptsDB
 from ..reader import TranscriptsViewReader
 from ..schema import CONTENT_COLUMNS, TRANSCRIPT_SCHEMA_FIELDS, reserved_columns
 from .index import (
+    RELATIVE_PATH_PREFIX,
     _discover_index_files,
     append_index,
     compact_index,
@@ -2226,14 +2227,14 @@ class ParquetTranscriptsDB(TranscriptsDB):
         assert self._location is not None
         location = self._location.rstrip("/")
 
-        # Backward compat: check if filename already starts with location prefix
-        # (handles databases created before the fix where full path was stored)
         location_prefix = location + "/"
-        full_path = (
-            filename
-            if filename.startswith(location_prefix)
-            else f"{location}/{filename}"
-        )
+        if filename.startswith(RELATIVE_PATH_PREFIX):
+            full_path = location_prefix + filename.removeprefix(RELATIVE_PATH_PREFIX)
+        elif filename.startswith(location_prefix):
+            # Older indexes can include the location in the stored filename.
+            full_path = filename
+        else:
+            full_path = location_prefix + filename
         if "://" in full_path:
             return full_path
         # Normalize as discovery does (~, file:, relative paths) so the path
@@ -2253,7 +2254,11 @@ class ParquetTranscriptsDB(TranscriptsDB):
         result = self._conn.execute(
             "SELECT DISTINCT filename FROM transcript_index"
         ).fetchall()
-        indexed_filenames = {row[0] for row in result}
+        indexed_filenames = {
+            row[0].removeprefix(RELATIVE_PATH_PREFIX)
+            for row in result
+            if row[0] is not None
+        }
 
         actual_files = await self._discover_parquet_files()
         # Match fsspec discovery for "~/" and file URIs.

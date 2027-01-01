@@ -1,16 +1,26 @@
 """Tests for parquet_index module."""
 
+import json
 import time
 from pathlib import Path
 from typing import Any
 
 import duckdb
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+from inspect_ai.model import ChatMessageUser
+from inspect_scout import (
+    Transcript,
+    TranscriptContent,
+    transcripts_db,
+)
+from inspect_scout._transcript.database.parquet import ParquetTranscriptsDB
 from inspect_scout._transcript.database.parquet.index import (
     _discover_data_files,
     _discover_index_files,
     _generate_manifest_filename,
+    _make_filenames_relative,
     append_index,
     compact_index,
     create_index,
@@ -56,20 +66,44 @@ def create_sample_index_table(
     return pa.table(data)
 
 
-def create_sample_data_file(path: Path, transcript_ids: list[str]) -> None:
+def create_sample_data_file(
+    path: Path, transcript_ids: list[str], message: str = "test"
+) -> None:
     """Create a sample parquet data file with messages/events."""
     table = pa.table(
         {
             "transcript_id": transcript_ids,
             "task": ["test_task"] * len(transcript_ids),
             "model": ["test_model"] * len(transcript_ids),
-            "messages": ['[{"role": "user", "content": "test"}]'] * len(transcript_ids),
+            "messages": [json.dumps([{"role": "user", "content": message}])]
+            * len(transcript_ids),
             "events": ["[]"] * len(transcript_ids),
         }
     )
     import pyarrow.parquet as pq
 
     pq.write_table(table, str(path))
+
+
+def indexed_filenames(location: Path) -> list[str]:
+    """Return the filenames stored in the only index file of a database."""
+    [index_file] = (location / INDEX_DIR).glob("*.idx")
+    table = pq.ParquetFile(index_file).read()
+    return sorted(str(name) for name in table.column("filename").to_pylist())
+
+
+async def read_message_text(location: str, read_only: bool = True) -> dict[str, str]:
+    """Read the text of the first message of every transcript in a database."""
+    content = TranscriptContent(messages="all")
+    db = ParquetTranscriptsDB(location, read_only=read_only)
+    await db.connect()
+    try:
+        return {
+            info.transcript_id: (await db.read(info, content)).messages[0].text
+            async for info in db.select()
+        }
+    finally:
+        await db.disconnect()
 
 
 # --- Helper Function Tests ---
@@ -496,7 +530,7 @@ class TestCreateIndex:
             )
 
         # Verify expected relative paths
-        assert "task_set=test/agent=foo/data1.parquet" in filenames
+        assert ".//task_set=test/agent=foo/data1.parquet" in filenames
         assert "data2.parquet" in filenames
 
     @pytest.mark.asyncio
@@ -559,6 +593,200 @@ class TestCreateIndex:
             .fetchall()
             == expected
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cwd, location",
+        [
+            (".", "lake"),
+            (".", "lake/"),
+            (".", "./lake"),
+            ("lake", "."),
+            ("other", "../lake"),
+            (".", "{tmp_path}/lake"),
+            (".", "{tmp_path}/lake/"),
+        ],
+    )
+    async def test_create_index_location_forms(
+        self,
+        tmp_path: Path,
+        conn: duckdb.DuckDBPyConnection,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        cwd: str,
+        location: str,
+    ) -> None:
+        """Every way to write a local location gives the same readable index."""
+        lake = tmp_path / "lake"
+        (lake / "sub").mkdir(parents=True)
+        (tmp_path / "other").mkdir()
+        create_sample_data_file(lake / "a.parquet", ["t1"])
+        create_sample_data_file(lake / "sub" / "b.parquet", ["t2"])
+        monkeypatch.chdir(tmp_path / cwd)
+        location = location.format(tmp_path=tmp_path)
+
+        await create_index(conn, IndexStorage(location=location))
+
+        assert indexed_filenames(lake) == [".//sub/b.parquet", "a.parquet"]
+        assert await read_message_text(location) == {"t1": "test", "t2": "test"}
+        assert "Index is stale" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_create_index_strips_only_leading_location(
+        self,
+        tmp_path: Path,
+        conn: duckdb.DuckDBPyConnection,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A folder name that repeats above and below the location is kept."""
+        cwd = tmp_path / "lake" / "x"
+        lake = cwd / "lake"
+        (lake / "y" / "lake").mkdir(parents=True)
+        create_sample_data_file(lake / "a.parquet", ["t1"])
+        create_sample_data_file(lake / "y" / "lake" / "b.parquet", ["t2"])
+        monkeypatch.chdir(cwd)
+
+        await create_index(conn, IndexStorage(location="lake"))
+
+        assert indexed_filenames(lake) == [".//y/lake/b.parquet", "a.parquet"]
+        assert await read_message_text("lake") == {"t1": "test", "t2": "test"}
+
+    def test_make_filenames_relative_ignores_later_match(self, tmp_path: Path) -> None:
+        """The location is stripped from the start of a filename, nowhere else."""
+        location = tmp_path.as_posix()
+        filenames = [f"{location}/a.parquet", f"/archive{location}/b.parquet"]
+
+        result = _make_filenames_relative(
+            pa.table({"filename": filenames}), IndexStorage(location=location)
+        )
+
+        assert result.column("filename").to_pylist() == [
+            "a.parquet",
+            filenames[1],
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("read_only", [True, False])
+    @pytest.mark.parametrize("opened_as", ["lake", "./lake", "{tmp_path}/lake"])
+    @pytest.mark.parametrize("indexed_as", ["lake", "./lake"])
+    async def test_subfolder_named_like_location_is_readable(
+        self,
+        tmp_path: Path,
+        conn: duckdb.DuckDBPyConnection,
+        monkeypatch: pytest.MonkeyPatch,
+        indexed_as: str,
+        opened_as: str,
+        read_only: bool,
+    ) -> None:
+        """A relative filename that starts with the location is still relative."""
+        inner = tmp_path / "lake" / "lake"
+        inner.mkdir(parents=True)
+        create_sample_data_file(inner / "a.parquet", ["inner", "shared"], "inside")
+        create_sample_data_file(
+            inner.parent / "a.parquet", ["outer", "shared"], "outside"
+        )
+        monkeypatch.chdir(tmp_path)
+        location = opened_as.format(tmp_path=tmp_path)
+
+        await create_index(conn, IndexStorage(location=indexed_as))
+
+        assert await read_message_text(location, read_only) == {
+            "inner": "inside",
+            "shared": "inside",
+            "outer": "outside",
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("read_only", [True, False])
+    async def test_filename_stored_with_location_is_readable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool
+    ) -> None:
+        """Indexes from versions that stored the location in filenames still read."""
+        lake = tmp_path / "lake"
+        lake.mkdir()
+        create_sample_data_file(lake / "a.parquet", ["t1"])
+        monkeypatch.chdir(tmp_path)
+        await append_index(
+            create_sample_index_table(["t1"], ["lake/a.parquet"]),
+            IndexStorage(location="lake"),
+            "_manifest_20250101T100000_abc12345.idx",
+        )
+
+        assert await read_message_text("lake", read_only) == {"t1": "test"}
+
+    @pytest.mark.asyncio
+    async def test_rebuild_index_with_location_prefix(
+        self,
+        tmp_path: Path,
+        conn: duckdb.DuckDBPyConnection,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The old index selects the outer file and a rebuild selects the inner one."""
+        lake = tmp_path / "lake"
+        (lake / "lake").mkdir(parents=True)
+        create_sample_data_file(lake / "a.parquet", ["shared"], "outside")
+        create_sample_data_file(lake / "lake" / "a.parquet", ["shared"], "inside")
+        monkeypatch.chdir(tmp_path)
+        storage = IndexStorage(location="lake")
+        await append_index(
+            create_sample_index_table(["shared"], ["lake/a.parquet"]),
+            storage,
+            "_manifest_20250101T100000_abc12345.idx",
+        )
+
+        assert await read_message_text("lake") == {"shared": "outside"}
+        await create_index(conn, storage)
+        assert await read_message_text("lake") == {"shared": "inside"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored", ["a.parquet", "lake/a.parquet"])
+    async def test_create_index_repairs_absolute_filenames(
+        self,
+        tmp_path: Path,
+        conn: duckdb.DuckDBPyConnection,
+        monkeypatch: pytest.MonkeyPatch,
+        stored: str,
+    ) -> None:
+        """A rebuild replaces the absolute filenames earlier versions stored."""
+        lake = tmp_path / "lake"
+        lake.mkdir()
+        create_sample_data_file(lake / "a.parquet", ["t1"])
+        monkeypatch.chdir(tmp_path)
+        storage = IndexStorage(location="lake")
+        await append_index(
+            create_sample_index_table(["t1"], [str(tmp_path / stored)]),
+            storage,
+            "_manifest_20250101T100000_abc12345.idx",
+        )
+
+        await create_index(conn, storage)
+
+        assert indexed_filenames(lake) == ["a.parquet"]
+        assert await read_message_text("lake") == {"t1": "test"}
+
+    @pytest.mark.asyncio
+    async def test_insert_indexes_existing_files_in_relative_location(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Files present before the first insert stay readable after it."""
+        lake = tmp_path / "lake"
+        lake.mkdir()
+        create_sample_data_file(lake / "a.parquet", ["t1"])
+        monkeypatch.chdir(tmp_path)
+
+        async with transcripts_db("lake") as db:
+            await db.insert(
+                [
+                    Transcript(
+                        transcript_id="t2",
+                        messages=[ChatMessageUser(content="inserted")],
+                    )
+                ]
+            )
+
+        [inserted] = lake.glob("transcripts_*.parquet")
+        assert indexed_filenames(lake) == ["a.parquet", inserted.name]
+        assert await read_message_text("lake") == {"t1": "test", "t2": "inserted"}
 
 
 # --- Maintenance Tests ---

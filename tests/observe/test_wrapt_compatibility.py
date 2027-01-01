@@ -363,3 +363,228 @@ def test_proxy_attribute_isolation_and_unwrapping() -> None:
     assert not hasattr(counter, "_self_marker")
     assert proxy.__wrapped__ is counter
     assert isinstance(proxy, _Counter)
+
+
+def _chat_chunk(content: str, finish_reason: str | None) -> dict[str, Any]:
+    return {
+        "id": "chat-test",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "test",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"content": content},
+                "finish_reason": finish_reason,
+            }
+        ],
+    }
+
+
+def _raw_stream_response(
+    provider: Literal["openai", "anthropic"], *, fail: bool = False
+) -> httpx2.Response:
+    if provider == "anthropic":
+        return _anthropic_response(fail=fail)
+    if fail:
+        return _response(
+            _sse(_chat_chunk("hello", None), {"error": {"message": "overloaded"}})
+        )
+    return _response(_sse(_chat_chunk("hel", None), _chat_chunk("lo", "stop")))
+
+
+def _sync_raw_capture(
+    provider: Literal["openai", "anthropic"],
+    response: httpx2.Response,
+    captures: list[dict[str, Any]],
+) -> OpenAIChatStreamCapture | AnthropicStreamCapture:
+    http_client = httpx2.Client(transport=_transport(response))
+    if provider == "openai":
+        return OpenAIChatStreamCapture(
+            openai.OpenAI(
+                api_key="test", http_client=http_client
+            ).chat.completions.create(model="test", messages=[], stream=True),
+            {},
+            captures.append,
+        )
+    return AnthropicStreamCapture(
+        anthropic.Anthropic(api_key="test", http_client=http_client).messages.create(
+            model="test", max_tokens=5, messages=[], stream=True
+        ),
+        {},
+        captures.append,
+    )
+
+
+async def _async_raw_capture(
+    provider: Literal["openai", "anthropic"],
+    response: httpx2.Response,
+    captures: list[dict[str, Any]],
+) -> OpenAIChatAsyncStreamCapture | AnthropicAsyncStreamCapture:
+    http_client = httpx2.AsyncClient(transport=_transport(response))
+    if provider == "openai":
+        return OpenAIChatAsyncStreamCapture(
+            await openai.AsyncOpenAI(
+                api_key="test", http_client=http_client
+            ).chat.completions.create(model="test", messages=[], stream=True),
+            {},
+            captures.append,
+        )
+    return AnthropicAsyncStreamCapture(
+        await anthropic.AsyncAnthropic(
+            api_key="test", http_client=http_client
+        ).messages.create(model="test", max_tokens=5, messages=[], stream=True),
+        {},
+        captures.append,
+    )
+
+
+def _captured_text(data: dict[str, Any]) -> str:
+    response = data["response"]
+    message = response["choices"][0]["message"] if "api" in data else response
+    content = message["content"]
+    return content if isinstance(content, str) else str(content[0]["text"])
+
+
+RAW_STREAM_PROVIDERS = pytest.mark.parametrize("provider", ["openai", "anthropic"])
+RAW_STREAM_READS = pytest.mark.parametrize("read", ["iter", "next", "break", "resume"])
+
+
+@RAW_STREAM_PROVIDERS
+@RAW_STREAM_READS
+@pytest.mark.parametrize("managed", [True, False])
+def test_raw_sync_stream_reads(
+    provider: Literal["openai", "anthropic"], read: str, managed: bool
+) -> None:
+    response = _raw_stream_response(provider)
+    captures: list[dict[str, Any]] = []
+    stream = _sync_raw_capture(provider, response, captures)
+
+    def consume(s: Any) -> None:
+        if read == "next":
+            next(s)
+        elif read != "iter":
+            for _ in s:
+                break
+        if read != "break":
+            list(s)
+
+    if managed:
+        with stream as s:
+            consume(s)
+        assert len(captures) == 1
+        assert response.is_closed
+    else:
+        consume(stream)
+    assert "error" not in captures[-1]
+    if read != "break":
+        assert _captured_text(captures[-1]) == "hello"
+
+
+@pytest.mark.asyncio
+@RAW_STREAM_PROVIDERS
+@RAW_STREAM_READS
+@pytest.mark.parametrize("managed", [True, False])
+async def test_raw_async_stream_reads(
+    provider: Literal["openai", "anthropic"], read: str, managed: bool
+) -> None:
+    response = _raw_stream_response(provider)
+    captures: list[dict[str, Any]] = []
+    stream = await _async_raw_capture(provider, response, captures)
+
+    async def consume(s: Any) -> None:
+        if read == "next":
+            await anext(s)
+        elif read != "iter":
+            iterator = aiter(s)
+            await anext(iterator)
+            await iterator.aclose()
+        if read != "break":
+            async for _ in s:
+                pass
+
+    if managed:
+        async with stream as s:
+            await consume(s)
+        assert len(captures) == 1
+        assert response.is_closed
+    else:
+        await consume(stream)
+    assert "error" not in captures[-1]
+    if read != "break":
+        assert _captured_text(captures[-1]) == "hello"
+
+
+@RAW_STREAM_PROVIDERS
+def test_raw_sync_stream_error_in_context_manager(
+    provider: Literal["openai", "anthropic"],
+) -> None:
+    response = _raw_stream_response(provider, fail=True)
+    captures: list[dict[str, Any]] = []
+    with pytest.raises((openai.APIError, anthropic.APIError)) as exc_info:
+        with _sync_raw_capture(provider, response, captures) as stream:
+            list(stream)
+    assert len(captures) == 1
+    assert captures[0]["error"] is exc_info.value
+    assert _captured_text(captures[0]) == "hello"
+    assert response.is_closed
+
+
+@pytest.mark.asyncio
+@RAW_STREAM_PROVIDERS
+async def test_raw_async_stream_error_in_context_manager(
+    provider: Literal["openai", "anthropic"],
+) -> None:
+    response = _raw_stream_response(provider, fail=True)
+    captures: list[dict[str, Any]] = []
+    with pytest.raises((openai.APIError, anthropic.APIError)) as exc_info:
+        async with await _async_raw_capture(provider, response, captures) as stream:
+            async for _ in stream:
+                pass
+    assert len(captures) == 1
+    assert captures[0]["error"] is exc_info.value
+    assert _captured_text(captures[0]) == "hello"
+    assert response.is_closed
+
+
+def _unusable_chunk_response() -> httpx2.Response:
+    return _response(
+        _sse(
+            _chat_chunk("hel", None),
+            _chat_chunk("", None) | {"choices": None},
+            _chat_chunk("lo", "stop"),
+        )
+    )
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_sync_stream_survives_a_chunk_that_cannot_be_recorded(managed: bool) -> None:
+    captures: list[dict[str, Any]] = []
+    stream = _sync_raw_capture("openai", _unusable_chunk_response(), captures)
+    if managed:
+        with stream as s:
+            chunks = list(s)
+    else:
+        chunks = list(stream)
+    assert len(chunks) == 3
+    assert len(captures) == 1
+    assert isinstance(captures[0]["error"], TypeError)
+    assert _captured_text(captures[0]) == "hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [True, False])
+async def test_async_stream_survives_a_chunk_that_cannot_be_recorded(
+    managed: bool,
+) -> None:
+    captures: list[dict[str, Any]] = []
+    stream = await _async_raw_capture("openai", _unusable_chunk_response(), captures)
+    if managed:
+        async with stream as s:
+            chunks = [chunk async for chunk in s]
+    else:
+        chunks = [chunk async for chunk in stream]
+    assert len(chunks) == 3
+    assert len(captures) == 1
+    assert isinstance(captures[0]["error"], TypeError)
+    assert _captured_text(captures[0]) == "hello"

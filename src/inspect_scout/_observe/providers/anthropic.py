@@ -8,7 +8,13 @@ from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.tool._tool_choice import ToolChoice
 from inspect_ai.tool._tool_info import ToolInfo
 
-from .provider import ObjectProxyBase, ObserveEmit
+from .provider import (
+    AsyncStreamCapture,
+    ObjectProxyBase,
+    ObserveEmit,
+    StreamCapture,
+    StreamCaptureState,
+)
 
 
 class AnthropicProvider:
@@ -299,70 +305,37 @@ class AnthropicStreamAccumulator:
                 self.accumulated["usage"]["output_tokens"] = event.usage.output_tokens
 
 
-class AnthropicStreamCapture(ObjectProxyBase):
+class _AnthropicStreamState(StreamCaptureState):
+    """Capture state for Anthropic streams (with stream=True)."""
+
+    def __init__(self, request_kwargs: dict[str, Any], emit: ObserveEmit) -> None:
+        super().__init__(request_kwargs, emit)
+        self.accumulator = AnthropicStreamAccumulator()
+
+    def record_item(self, item: Any) -> None:
+        self.accumulator.accumulate_event(item)
+        self.has_unemitted = True
+
+    def response_data(self) -> dict[str, Any]:
+        return {"response": self.accumulator.accumulated}
+
+
+class AnthropicStreamCapture(StreamCapture):
     """Capture wrapper for Anthropic sync streams (with stream=True)."""
 
     def __init__(
-        self,
-        stream: Any,
-        request_kwargs: dict[str, Any],
-        emit: ObserveEmit,
+        self, stream: Any, request_kwargs: dict[str, Any], emit: ObserveEmit
     ) -> None:
-        super().__init__(stream)
-        self._self_request_kwargs = request_kwargs
-        self._self_emit = emit
-        self._self_accumulator = AnthropicStreamAccumulator()
-
-    def __iter__(self) -> Iterator[Any]:
-        error: Exception | None = None
-        try:
-            for event in self.__wrapped__:
-                self._self_accumulator.accumulate_event(event)
-                yield event
-        except Exception as e:
-            error = e
-            raise
-        finally:
-            data: dict[str, Any] = {
-                "request": self._self_request_kwargs,
-                "response": self._self_accumulator.accumulated,
-            }
-            if error is not None:
-                data["error"] = error
-            self._self_emit(data)
+        super().__init__(stream, _AnthropicStreamState(request_kwargs, emit))
 
 
-class AnthropicAsyncStreamCapture(ObjectProxyBase):
+class AnthropicAsyncStreamCapture(AsyncStreamCapture):
     """Capture wrapper for Anthropic async streams (with stream=True)."""
 
     def __init__(
-        self,
-        stream: Any,
-        request_kwargs: dict[str, Any],
-        emit: ObserveEmit,
+        self, stream: Any, request_kwargs: dict[str, Any], emit: ObserveEmit
     ) -> None:
-        super().__init__(stream)
-        self._self_request_kwargs = request_kwargs
-        self._self_emit = emit
-        self._self_accumulator = AnthropicStreamAccumulator()
-
-    async def __aiter__(self) -> AsyncIterator[Any]:
-        error: Exception | None = None
-        try:
-            async for event in self.__wrapped__:
-                self._self_accumulator.accumulate_event(event)
-                yield event
-        except Exception as e:
-            error = e
-            raise
-        finally:
-            data: dict[str, Any] = {
-                "request": self._self_request_kwargs,
-                "response": self._self_accumulator.accumulated,
-            }
-            if error is not None:
-                data["error"] = error
-            self._self_emit(data)
+        super().__init__(stream, _AnthropicStreamState(request_kwargs, emit))
 
 
 class AnthropicStreamManagerCapture(ObjectProxyBase):

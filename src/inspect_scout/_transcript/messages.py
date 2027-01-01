@@ -25,6 +25,7 @@ from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
+    ChatMessageUser,
     Content,
     Model,
     get_model,
@@ -703,7 +704,10 @@ def _step_messages(steps: Sequence[_CompactionStep]) -> list[list[ChatMessage]]:
     originals: dict[int, ChatMessage] = {}
     kept: list[list[ChatMessage]] = []
     for messages, alignment in results:
-        messages = [originals.get(i, message) for i, message in enumerate(messages)]
+        messages = [
+            originals.get(i, m) if m.role == "assistant" else m
+            for i, m in enumerate(messages)
+        ]
         end = len(messages) if alignment is None else alignment.end
         kept.append([m for i, m in enumerate(messages[:end]) if i not in shown])
         if alignment is None:
@@ -1089,7 +1093,9 @@ def _align_trim(before: list[ChatMessage], after: list[ChatMessage]) -> _TrimAli
     IDs do not name one message (older logs share one ID between messages with
     the same content). So from the end, each message after the trim is the
     latest unmatched message before it that it can be (``_same``), or was added.
-    If a tool result after the trim matches nothing, the trim adds nothing.
+    If a tool result after the trim matches nothing, though its call has a
+    result before the trim, the trim adds nothing. (An agent that runs its own
+    tools records no result for the last output's calls.)
     """
     prefix = next(
         (i for i, m in enumerate(after) if m.role != "system" and m.source != "input"),
@@ -1100,15 +1106,17 @@ def _align_trim(before: list[ChatMessage], after: list[ChatMessage]) -> _TrimAli
     start = {i: i for i in range(min(prefix, len(before)))}
     kept = dict(start)
     results = {m.tool_call_id for m in after if isinstance(m, ChatMessageTool)}
+    answered = {m.tool_call_id for m in before if isinstance(m, ChatMessageTool)}
     candidates = [
         i
         for i, m in enumerate(before[prefix:], prefix)
         if not isinstance(m, ChatMessageTool) or m.tool_call_id in results
     ]
     for after_index in range(len(after) - 1, prefix - 1, -1):
-        if candidates and _same(before[candidates[-1]], after[after_index]):
+        message = after[after_index]
+        if candidates and _same(before[candidates[-1]], message):
             kept[candidates.pop()] = after_index
-        elif after[after_index].role == "tool":
+        elif isinstance(message, ChatMessageTool) and message.tool_call_id in answered:
             return _TrimAlignment(0, start)
     dropped = [i for i in range(prefix, len(before)) if i not in kept]
     return _TrimAlignment(dropped[-1] + 1 if dropped else 0, kept)
@@ -1119,7 +1127,9 @@ def _same(before: ChatMessage, after: ChatMessage) -> bool:
 
     A tool result can be rewritten (Inspect moves images out of results). An
     assistant message can lose calls or their arguments (Inspect clears
-    ``memory`` calls and removes orphaned ones), and its reasoning.
+    ``memory`` calls and removes orphaned ones), and its reasoning. A provider
+    can merge a user message added after the trim into a kept one, joining
+    their text with a newline.
     """
     match before, after:
         case ChatMessageTool(), ChatMessageTool():
@@ -1128,6 +1138,12 @@ def _same(before: ChatMessage, after: ChatMessage) -> bool:
             calls = {call.id for call in before.tool_calls or []}
             return before.text == after.text and all(
                 call.id in calls for call in after.tool_calls or []
+            )
+        case ChatMessageUser(), ChatMessageUser() if after.metadata and (
+            "combined_from" in after.metadata
+        ):
+            return before.text == after.text or (
+                before.text != "" and after.text.startswith(f"{before.text}\n")
             )
         case _:
             return before.role == after.role and before.text == after.text

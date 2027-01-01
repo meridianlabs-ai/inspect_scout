@@ -22,6 +22,7 @@ from inspect_ai.model import (
 from inspect_ai.model._compaction.memory import clear_memory_content
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model import (
+    collapse_consecutive_user_messages,
     resolve_reasoning_history,
     tool_result_media_as_user_message,
 )
@@ -872,6 +873,43 @@ def _overflow_events() -> list[Event]:
     ]
 
 
+def _results_without_tool_events() -> list[Event]:
+    """An agent that runs its own tools records no `ToolEvent`s.
+
+    The results are only in the next input, after the trim.
+    """
+    m1 = _make_calling_event([_sys, _user1], "c1", uuid="m1")
+    m2 = _make_calling_event(
+        [*m1.input, m1.output.message, _make_result_message("c1")], "c2", uuid="m2"
+    )
+    kept: list[ChatMessage] = [m2.output.message, _make_result_message("c2")]
+    events: list[Event] = [m1, m2, _make_compaction_event("trim")]
+    return [*events, _make_calling_event([_sys, _user1, *kept], uuid="m3")]
+
+
+def _overflow_then_user_message_events(merged: bool) -> list[Event]:
+    """After a forced trim, the input ends with a prompt that starts as `u-2` does.
+
+    With `merged`, a provider merged a new prompt into the kept `u-2`.
+    Otherwise the trim dropped `u-2`, and the prompt is another message.
+    """
+    m1 = _make_calling_event([_sys, _user1], "c1", uuid="m1")
+    conversation = [*m1.input, m1.output.message, _make_result_message("c1"), _user2]
+    failed = _make_model_event(conversation, uuid="m2", output_id="failed")
+    failed.output.choices[0].stop_reason = "model_length"
+    added = ChatMessageUser(content="Continue, and save to memory", id="u-3")
+    after: list[ChatMessage] = [added]
+    if merged:
+        after = collapse_consecutive_user_messages([_user2, added])
+        after[0].id = "merged"
+    events: list[Event] = [m1, _make_result_event("c1"), failed]
+    events.append(_make_compaction_event("trim"))
+    return [
+        *events,
+        _make_model_event([_sys, _user1, *after], uuid="m3", output_id="good"),
+    ]
+
+
 def _no_choices_before_trim_events() -> list[Event]:
     """The last model call before the trim has an output with no choices."""
     m1 = _make_calling_event([_sys, _user1], "c1", uuid="m1")
@@ -1032,6 +1070,24 @@ def _memory_kept_by_two_trims_events() -> list[Event]:
             "all",
             ["sys-1", "u-1", "out-m1", "msg-c1", "good"],
             id="output_discarded_on_overflow",
+        ),
+        pytest.param(
+            _results_without_tool_events(),
+            "all",
+            ["sys-1", "u-1", "out-m1", "msg-c1", "out-m2", "msg-c2", "out-m3"],
+            id="results_only_in_the_next_input",
+        ),
+        pytest.param(
+            _overflow_then_user_message_events(merged=True),
+            "all",
+            ["sys-1", "u-1", "out-m1", "msg-c1", "merged", "good"],
+            id="user_message_merged_after_the_trim",
+        ),
+        pytest.param(
+            _overflow_then_user_message_events(merged=False),
+            "all",
+            ["sys-1", "u-1", "out-m1", "msg-c1", "u-2", "u-3", "good"],
+            id="user_message_that_starts_with_a_dropped_one",
         ),
         *(
             pytest.param(

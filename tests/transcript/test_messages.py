@@ -17,6 +17,7 @@ from inspect_ai.model import (
     ModelOutput,
     get_model,
 )
+from inspect_ai.model._compaction.memory import clear_memory_content
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_output import ChatCompletionChoice
 from inspect_ai.tool import ToolCall, ToolCallError, ToolInfo
@@ -848,6 +849,40 @@ def test_messages_a_trim_dropped_are_kept(
     result = span_messages(events, compaction=compaction)
 
     assert [m.id for m in result] == expected
+
+
+def test_message_a_trim_edited_appears_once() -> None:
+    """Inspect's trim clears the content of a `memory` call it keeps."""
+    m1 = _make_calling_event([_sys, _user1], "c1", uuid="m1")
+    m2 = _make_calling_event(
+        [*m1.input, m1.output.message, _make_result_message("c1")], uuid="m2"
+    )
+    m2.output.message.tool_calls = [
+        ToolCall(
+            id="m1",
+            function="memory",
+            arguments={"command": "create", "path": "/memories/a", "file_text": "x"},
+        )
+    ]
+    post_input = clear_memory_content(
+        [_sys, _user1, m2.output.message, _make_result_message("m1")]
+    )
+    edited = post_input[2]
+    events: list[Event] = [
+        m1,
+        _make_result_event("c1"),
+        m2,
+        _make_result_event("m1"),
+        _make_compaction_event("trim"),
+        _make_calling_event(post_input, uuid="m3"),
+    ]
+
+    result = span_messages(events)
+
+    assert edited.id != m2.output.message.id
+    assert [m.id for m in result] == (
+        ["sys-1", "u-1", "out-m1", "msg-c1", edited.id, "msg-m1", "out-m3"]
+    )
 
 
 @pytest.mark.parametrize("compaction", ["last", 1])

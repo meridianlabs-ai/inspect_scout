@@ -30,6 +30,7 @@ from inspect_ai.model import (
     get_model,
 )
 from inspect_ai.model._chat_message import ChatMessageBase
+from inspect_ai.model._message_ids import content_hash, edit_id
 from inspect_ai.model._model_info import get_model_info
 from inspect_ai.tool import ToolCall, ToolInfo
 
@@ -1052,6 +1053,8 @@ def _trim_prefix(
 
     A trim drops messages from the start of a conversation, or after the start
     it keeps (Inspect's ``CompactionTrim`` keeps the system and input messages).
+    A message the trim kept but edited, such as a ``memory`` call with its
+    content cleared, is taken as its edit.
 
     Args:
         pre_messages: The conversation before the trim.
@@ -1061,9 +1064,30 @@ def _trim_prefix(
         The messages of ``pre_messages`` up to and including the last one that
         is not in ``post_input``. Empty if the trim dropped none of them.
     """
+    edits = _trim_edits(pre_messages, post_input)
+    messages = [edits.get(m.id, m) if m.id is not None else m for m in pre_messages]
     kept = set(map(_message_key, post_input))
-    dropped = [i for i, m in enumerate(pre_messages) if _message_key(m) not in kept]
-    return pre_messages[: dropped[-1] + 1] if dropped else []
+    dropped = [i for i, m in enumerate(messages) if _message_key(m) not in kept]
+    return messages[: dropped[-1] + 1] if dropped else []
+
+
+def _trim_edits(
+    pre_messages: list[ChatMessage], post_input: list[ChatMessage]
+) -> dict[str, ChatMessage]:
+    """Inspect's edits of messages a trim kept, by the ID of the message edited."""
+    pre_ids = {m.id for m in pre_messages}
+    new = [
+        (message, content_hash(message))
+        for message in post_input
+        if message.id is not None and message.id not in pre_ids
+    ]
+    return {
+        source.id: edited
+        for source in pre_messages
+        if source.id is not None
+        for edited, digest in new
+        if edit_id(source.id, digest) == edited.id
+    }
 
 
 _MessageKey = str | tuple[str, str]

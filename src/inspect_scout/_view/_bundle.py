@@ -48,10 +48,6 @@ DEFAULT_SHARD_SIZE = 2000
 MAX_COLUMN_VALUES = 1000
 SCOUT_CONTEXT_PLACEHOLDER = "</head>"
 
-# Heavy per-row columns served via details/<uuid>.json.zst rather than the
-# scanner dataframe (the viewer always excludes them from grid fetches).
-DATAFRAME_EXCLUDE_COLUMNS = ["input", "scan_events"]
-
 # Columns in each details/<uuid>.json.zst file (the columns the viewer asks
 # the live /scans/{dir}/{scan}/{scanner}/{uuid} endpoint for).
 DETAIL_COLUMNS = ["input", "input_type", "input_data", "scan_events"]
@@ -985,7 +981,7 @@ def _write_scanner(
         all_columns = reader.schema.names
 
     with (
-        arrow.reader(scanner, exclude_columns=DATAFRAME_EXCLUDE_COLUMNS) as reader,
+        arrow.reader(scanner) as reader,
         frame_path.open("wb") as sink,
         pa_ipc.new_stream(
             sink,

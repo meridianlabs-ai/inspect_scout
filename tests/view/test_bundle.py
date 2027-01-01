@@ -565,6 +565,7 @@ class TestScans:
         frame = _read_arrow(item / "scanners" / "bundle_test_scanner.arrow")
         assert frame.num_rows == 3
         assert "input" not in frame.column_names
+        assert "input_data" not in frame.column_names
         assert "scan_events" not in frame.column_names
         details = item / "details" / "bundle_test_scanner"
         assert sorted(p.name for p in details.iterdir()) == sorted(
@@ -573,6 +574,7 @@ class TestScans:
         detail = json.loads(_decompress(next(details.iterdir())))
         assert set(detail) == {"input", "input_type", "input_data", "scan_events"}
         assert detail["input_type"] == "transcript"
+        assert isinstance(detail["input_data"], dict)
         assert isinstance(detail["scan_events"], list)
 
         # older scan without a uuid column: dataframes, no details

@@ -946,6 +946,37 @@ async def test_message_a_trim_edited_appears_once(
     assert result[4] is m2.output.message
 
 
+@pytest.mark.asyncio
+async def test_messages_a_trim_kept_are_shown_when_calls_reuse_an_id() -> None:
+    """Some OpenAI-compatible servers give every call the same ID."""
+
+    def result(n: int) -> ChatMessageTool:
+        return _make_result_message("call_0", id=f"msg-{n}", content=f"result {n}")
+
+    conversation: list[ChatMessage] = [_sys, _user1]
+    for n in range(1, 4):
+        call = _make_calling_event([], "call_0", uuid=f"m{n}").output.message
+        conversation += [call, result(n)]
+    m4 = _make_calling_event(conversation, "call_0", uuid="m4")
+    post_input = await trim_messages(
+        [*conversation, m4.output.message, result(4)], preserve=0.6
+    )
+    events: list[Event] = [
+        m4,
+        _make_result_event("call_0", message_id="msg-4", result="result 4"),
+        _make_compaction_event("trim"),
+        _make_calling_event(post_input, uuid="m5"),
+    ]
+
+    result_ids = [m.id for m in span_messages(events)]
+
+    assert "out-m1" not in [m.id for m in post_input]
+    assert result_ids == [
+        *["sys-1", "u-1", "out-m1", "msg-1", "out-m2", "msg-2", "out-m3", "msg-3"],
+        *["out-m4", "msg-4", "out-m5"],
+    ]
+
+
 @pytest.mark.parametrize("compaction", ["last", 1])
 def test_last_region_is_only_the_last_model_call(
     compaction: Literal["last"] | int,

@@ -676,27 +676,30 @@ def _step_messages(steps: Sequence[_CompactionStep]) -> list[list[ChatMessage]]:
     the trim's edits of them.
     """
     results: list[list[ChatMessage]] = []
+    edits: list[set[str]] = []
     later: list[_Answer] = []
     for step in reversed(steps):
         match step:
             case _TrimPrefix(pre=pre, post=post):
-                messages = _trim_prefix(_region_messages(pre, later), list(post.input))
+                conversation = _region_messages(pre, later)
+                messages = _trim_prefix(conversation, list(post.input))
+                edits.append(_trim_edits(conversation, list(post.input)))
             case _FullSegment():
                 messages = _region_messages(step, later)
+                edits.append(set())
             case _:
                 assert_never(step)
         results.append(messages)
         later.extend(_match_answers(messages)[0])
     results.reverse()
+    edits.reverse()
 
     kept: list[list[ChatMessage]] = []
     trimmed: set[_MessageKey] = set()
-    for step, messages in zip(steps, results, strict=True):
+    for step, messages, step_edits in zip(steps, results, edits, strict=True):
         kept.append([m for m in messages if _message_key(m) not in trimmed])
         trimmed = (
-            trimmed
-            | set(map(_message_key, messages))
-            | _trim_edits(messages, step.post.input)
+            trimmed | set(map(_message_key, messages)) | step_edits
             if isinstance(step, _TrimPrefix)
             else set()
         )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never, overload
@@ -17,13 +17,21 @@ from inspect_ai.event import (
     Timeline,
     TimelineEvent,
     TimelineSpan,
+    ToolEvent,
     event_sequence,
     event_tree,
 )
-from inspect_ai.model import ChatMessage, Model, get_model
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageAssistant,
+    ChatMessageTool,
+    Content,
+    Model,
+    get_model,
+)
 from inspect_ai.model._chat_message import ChatMessageBase
 from inspect_ai.model._model_info import get_model_info
-from inspect_ai.tool import ToolInfo
+from inspect_ai.tool import ToolCall, ToolInfo
 
 from inspect_scout._scanner.extract import MessagesAsStr
 
@@ -509,19 +517,29 @@ def span_messages(
 ) -> list[ChatMessage] | list[list[ChatMessage]]:
     """Extract messages from a span or event list, handling compaction.
 
-    Filters for ``ModelEvent`` and ``CompactionEvent``, then merges
-    messages into a single list based on the ``compaction`` strategy.
+    Takes the input and output of the last ``ModelEvent`` before each
+    compaction boundary and at the end, then merges them into a single
+    list based on the ``compaction`` strategy.
+
+    Tool results recorded after that ``ModelEvent`` are in no input of its
+    region. They are added from their ``ToolEvent``s, unless a later region
+    has them. (When regions are merged, a trim adds only its trimmed
+    prefix.) An added message has the ``ToolEvent``'s ``message_id``, or an
+    ID made from the ``ModelEvent``'s ``uuid`` and the tool call's ID if it
+    has none.
 
     Args:
         source: A ``Timeline`` (extracts ``.root``), ``TimelineSpan``
             (events extracted from its content), or a raw list of events.
-            Non-Model/Compaction events are ignored.
+            Events other than model, tool and compaction events are
+            ignored.
         compaction: How to handle compaction boundaries:
             - ``"all"``: merge across boundaries for full coverage.
               Summary grafts pre + post messages. Trim prepends the
               trimmed prefix. Edit is transparent.
             - ``"last"``: ignore compaction history, return only the
-              last ``ModelEvent``'s input + output.
+              last ``ModelEvent``'s input + output, without tool results
+              recorded after it.
             - ``int``: keep the last *N* compaction regions.  ``1`` is
               equivalent to ``"last"``.  If *N* exceeds the number of
               regions the result is the same as ``"all"``.  An edit does
@@ -547,22 +565,25 @@ def span_messages(
     if events is None:
         return []
 
-    # One list per compaction region
-    regions: list[list[ChatMessage]] = []
-    current_model_events: list[ModelEvent] = []
+    # One segment per compaction region
+    regions: list[_FullSegment] = []
+    current: _FullSegment | None = None
 
     for event in events:
         if isinstance(event, ModelEvent):
-            current_model_events.append(event)
+            current = _FullSegment(event=event, tool_events=[])
+        elif isinstance(event, ToolEvent):
+            if current is not None:
+                current.tool_events.append(event)
         elif isinstance(event, CompactionEvent):
-            if current_model_events:
-                regions.append(_segment_messages(current_model_events[-1]))
-            current_model_events = []
+            if current is not None:
+                regions.append(current)
+            current = None
 
-    if current_model_events:
-        regions.append(_segment_messages(current_model_events[-1]))
+    if current is not None:
+        regions.append(current)
 
-    return regions
+    return _step_messages(regions)
 
 
 @dataclass
@@ -573,13 +594,20 @@ class SpanConversation:
     """Merged message list, as returned by `span_messages()`."""
 
     model_events: list[ModelEvent]
-    """The model events whose input and output `messages` is taken from, in order."""
+    """The model events whose input and output `messages` is taken from, in order.
+
+    Tool results recorded after one of them, which `messages` can also have,
+    come from `ToolEvent`s.
+    """
 
 
 class _FullSegment(NamedTuple):
-    """Emit the full input and output of ``event``."""
+    """Emit the full input and output of ``event``, then later tool results."""
 
     event: ModelEvent
+
+    tool_events: list[ToolEvent]
+    """The tool events between ``event`` and the end of its region."""
 
 
 class _TrimPrefix(NamedTuple):
@@ -596,13 +624,13 @@ def _plan_span_compaction(
     events: list[Event],
     compaction: Literal["all", "last"] | int = "all",
 ) -> list[_CompactionStep]:
-    """Plan the compaction merge steps for a span's direct events."""
+    """Plan the compaction merge steps for a span's own events."""
     sliced = _compaction_regions(events, compaction, split=False)
     if sliced is None:
         return []
 
     steps: list[_CompactionStep] = []
-    current: list[ModelEvent] = []
+    current: _FullSegment | None = None
     pending_trim_pre: ModelEvent | None = None
 
     for event in sliced:
@@ -610,26 +638,56 @@ def _plan_span_compaction(
             if pending_trim_pre is not None:
                 steps.append(_TrimPrefix(pre=pending_trim_pre, post=event))
                 pending_trim_pre = None
-            current.append(event)
+            current = _FullSegment(event=event, tool_events=[])
+        elif isinstance(event, ToolEvent):
+            if current is not None:
+                current.tool_events.append(event)
         elif isinstance(event, CompactionEvent):
             match event.type:
                 case "summary":
-                    if current:
-                        steps.append(_FullSegment(event=current[-1]))
-                    current = []
+                    if current is not None:
+                        steps.append(current)
+                    current = None
                 case "trim":
-                    if current:
-                        pending_trim_pre = current[-1]
-                    current = []
+                    if current is not None:
+                        pending_trim_pre = current.event
+                    current = None
                 case "edit":
                     pass
                 case _:
                     assert_never(event.type)
 
-    if current:
-        steps.append(_FullSegment(event=current[-1]))
+    if current is not None:
+        steps.append(current)
 
     return steps
+
+
+def _step_messages(steps: Sequence[_CompactionStep]) -> list[list[ChatMessage]]:
+    """The messages each step emits.
+
+    A tool result recorded after a region's last model call is left out if a
+    later step has it: a compaction can keep recent results.
+    """
+    results: list[list[ChatMessage]] = []
+    later: list[_Answer] = []
+    for step in reversed(steps):
+        match step:
+            case _TrimPrefix(pre=pre, post=post):
+                messages = _trim_prefix(list(pre.input), list(post.input))
+            case _FullSegment(event=event, tool_events=tool_events):
+                messages = _segment_messages(event)
+                messages.extend(
+                    answer.result
+                    for answer in _later_answers(event, messages, tool_events)
+                    if not any(_same_answer(answer, other) for other in later)
+                )
+            case _:
+                assert_never(step)
+        results.append(messages)
+        later.extend(_match_answers(messages)[0])
+    results.reverse()
+    return results
 
 
 def span_conversation(
@@ -646,15 +704,14 @@ def span_conversation(
     merged: list[ChatMessage] = []
     sources: list[ModelEvent] = []
 
-    for step in _plan_span_compaction(_span_events(source), compaction):
+    steps = _plan_span_compaction(_span_events(source), compaction)
+    for step, messages in zip(steps, _step_messages(steps), strict=True):
+        merged.extend(messages)
         match step:
-            case _TrimPrefix(pre=pre, post=post):
-                prefix = _trim_prefix(list(pre.input), list(post.input))
-                if prefix:
-                    merged.extend(prefix)
+            case _TrimPrefix(pre=pre):
+                if messages:
                     sources.append(pre)
             case _FullSegment(event=event):
-                merged.extend(_segment_messages(event))
                 sources.append(event)
             case _:
                 assert_never(step)
@@ -663,16 +720,49 @@ def span_conversation(
 
 
 def _span_events(source: Timeline | TimelineSpan | list[Event]) -> list[Event]:
+    """The events of a source's own conversation, in order.
+
+    For a span these are its direct events, and the tool event of each call
+    that opened a child span.
+    """
     # Normalize Timeline to TimelineSpan
     if isinstance(source, Timeline):
         source = source.root
 
     # Extract events from TimelineSpan if needed
     if isinstance(source, TimelineSpan):
-        return [
-            item.event for item in source.content if isinstance(item, TimelineEvent)
-        ]
+        events: list[Event] = []
+        for item in source.content:
+            if isinstance(item, TimelineEvent):
+                events.append(item.event)
+            else:
+                events.extend(_opening_tool_events(item))
+        return events
     return source
+
+
+def _opening_tool_events(span: TimelineSpan) -> list[ToolEvent]:
+    """The tool events of the calls that opened `span`, if the span holds them.
+
+    A call that starts an agent can be recorded inside the agent's span. Usually
+    that is one call. A timeline puts calls that reuse an ID in one span.
+    """
+    events = [item.event for item in span.content if isinstance(item, TimelineEvent)]
+    opening = [
+        event
+        for event in events
+        if isinstance(event, ToolEvent) and event.agent_span_id == span.id
+    ]
+    if opening:
+        return opening
+    # A tool that calls a model itself names no agent span. Its event comes
+    # before the model's.
+    for event in events:
+        if isinstance(event, ToolEvent):
+            return [event]
+        if isinstance(event, ModelEvent):
+            break
+    return []
 
 
 def _compaction_failed(event: CompactionEvent) -> bool:
@@ -809,6 +899,126 @@ def _segment_messages(model_event: ModelEvent) -> list[ChatMessage]:
     ):
         messages.append(model_event.output.choices[0].message)
     return messages
+
+
+class _Answer(NamedTuple):
+    """A tool result and the call it answers (None if that isn't known)."""
+
+    call: ToolCall | None
+    result: ChatMessageTool
+
+
+def _match_answers(
+    messages: Iterable[ChatMessage],
+) -> tuple[list[_Answer], dict[str, ToolCall]]:
+    """The tool results in `messages`, and the calls that have none, by ID."""
+    answers: list[_Answer] = []
+    unanswered: dict[str, ToolCall] = {}
+    for message in messages:
+        if isinstance(message, ChatMessageAssistant):
+            unanswered.update({call.id: call for call in message.tool_calls or []})
+        elif isinstance(message, ChatMessageTool):
+            call = unanswered.pop(message.tool_call_id or "", None)
+            answers.append(_Answer(call, message))
+    return answers, unanswered
+
+
+def _later_answers(
+    model_event: ModelEvent,
+    messages: Iterable[ChatMessage],
+    tool_events: Iterable[ToolEvent],
+) -> list[_Answer]:
+    """Answers to the calls in a conversation that it has no result for.
+
+    Usually these are calls in the model call's own output. An agent that runs
+    tools while a response is still arriving can record a part of the response,
+    with its calls, before the last model event. The answers are in the order of
+    their events.
+
+    Args:
+        model_event: The last model event of the conversation.
+        messages: The model event's input and output.
+        tool_events: The tool events recorded after the model event.
+    """
+    _, unanswered = _match_answers(messages)
+
+    # A timeline has all tool spans with one ID, which a reused call ID can
+    # give, in each one's place. This call's event is the first that is no
+    # older than the model event.
+    by_call: dict[str, ToolEvent] = {}
+    for event in tool_events:
+        known = by_call.get(event.id)
+        if known is None or known.timestamp < model_event.timestamp:
+            by_call[event.id] = event
+
+    answers: list[_Answer] = []
+    for event in by_call.values():
+        call = unanswered.get(event.id)
+        if call is not None and tool_event_has_result(event):
+            result = tool_event_message(event)
+            result.function = call.function
+            result.id = event.message_id or f"{model_event.uuid}-{event.id}"
+            answers.append(_Answer(call, result))
+    return answers
+
+
+def _same_answer(answer: _Answer, other: _Answer) -> bool:
+    """Whether both are one result, under the same message ID or another.
+
+    The tool call ID alone doesn't tell: some providers number calls from zero
+    again in a new context.
+    """
+    if answer.result.id == other.result.id:
+        return True
+    return (
+        answer.call is not None
+        and other.call is not None
+        and answer.call.id == other.call.id
+        and answer.call.function == other.call.function
+        and answer.call.arguments == other.call.arguments
+        and answer.result.content == other.result.content
+        and answer.result.error == other.result.error
+    )
+
+
+def tool_event_has_result(event: ToolEvent) -> bool:
+    """Whether the event holds a result the model was, or would be, sent.
+
+    No message was made for a tool that raised, or that was running when the run
+    was stopped, for example by a time limit. An event with an empty result, no
+    error and no `message_id` is taken as a call that was never answered:
+    importers record those this way.
+    """
+    if event.pending:
+        return False
+    if event.failed and (event.error is None or event.message_id is None):
+        return False
+    return event.message_id is not None or event.error is not None or event.result != ""
+
+
+def tool_event_message(event: ToolEvent) -> ChatMessageTool:
+    """The tool message that holds a tool event's result."""
+    content: str | list[Content]
+    if isinstance(event.result, str):
+        content = event.result
+    elif isinstance(event.result, list):
+        content = list(event.result)
+    elif isinstance(event.result, (int, float)):
+        content = str(event.result)
+    else:
+        content = [event.result]
+    # Importers record a failed call's output as its result and as its error.
+    # The message would show it twice, and the source's own message has no error.
+    error = event.error
+    if error is not None and error.message == content:
+        error = None
+    return ChatMessageTool(
+        id=event.message_id,
+        content=content,
+        tool_call_id=event.id,
+        function=event.function,
+        error=error,
+    )
 
 
 def _trim_prefix(

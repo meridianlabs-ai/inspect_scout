@@ -390,7 +390,7 @@ When given events or a `TimelineSpan`, it delegates to `span_messages()` interna
 
 ### `span_messages()`
 
-The lowest-level extraction function. It takes a `Timeline`, `TimelineSpan`, or raw `list[Event]`, extracts `ChatMessage` objects from `ModelEvent`s, and handles compaction boundaries---all synchronously, without rendering or segmentation:
+The lowest-level extraction function. It takes a `Timeline`, `TimelineSpan`, or raw `list[Event]`, extracts `ChatMessage` objects from `ModelEvent`s, and handles compaction boundaries---all synchronously, without rendering or segmentation. Tool results that no later `ModelEvent` has, such as those just before a compaction, come from their `ToolEvent`s:
 
 ``` python
 from inspect_scout import span_messages
@@ -408,7 +408,7 @@ regions = span_messages(span, split_compactions=True)
 |  |  |
 |------------------------------------|------------------------------------|
 | `source` | A `Timeline`, `TimelineSpan`, or `list[Event]`. |
-| `compaction` | How to handle compaction boundaries: `"all"` (default) merges across boundaries; `"last"` uses only the final `ModelEvent`'s messages; an `int` keeps the last *N* compaction regions. Summaries and trims start a region; an edit does only when `split_compactions` is `True`; a failed compaction never does. |
+| `compaction` | How to handle compaction boundaries: `"all"` (default) merges across boundaries; `"last"` uses only the final `ModelEvent`'s messages, without tool results recorded after it; an `int` keeps the last *N* compaction regions. Summaries and trims start a region; an edit does only when `split_compactions` is `True`; a failed compaction never does. |
 | `split_compactions` | When `True`, returns `list[list[ChatMessage]]` with one inner list per compaction region instead of a flat merged list. |
 
 : {tbl-colwidths=\[25,75\]}

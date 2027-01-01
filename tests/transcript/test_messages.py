@@ -46,6 +46,7 @@ def _make_model_event(
     output_content: str = "response",
     uuid: str | None = None,
     tools: list[ToolInfo] | None = None,
+    output_id: str | None = None,
 ) -> ModelEvent:
     """Create a ModelEvent with the given input and output."""
     return ModelEvent(
@@ -60,7 +61,7 @@ def _make_model_event(
             model="test-model",
             choices=[
                 ChatCompletionChoice(
-                    message=ChatMessageAssistant(content=output_content),
+                    message=ChatMessageAssistant(content=output_content, id=output_id),
                     stop_reason="stop",
                 )
             ],
@@ -188,27 +189,25 @@ def test_summary_compaction() -> None:
 
 def test_trim_compaction() -> None:
     """Trim compaction merges trimmed prefix + post-compaction messages."""
-    # Pre-compaction: [sys, u1, a1, u2] — full conversation
-    # Post-compaction: [a1, u2, u3] — sys and u1 were trimmed
-    pre_msgs: list[ChatMessage] = [_sys, _user1, _asst1, _user2]
-    post_msgs: list[ChatMessage] = [_asst1, _user2, _user3]
+    # Pre-compaction: [sys, u1, a1, u2] + output — full conversation
+    # Post-compaction: [a1, u2, output, u3] — sys and u1 were trimmed
+    pre = _make_model_event(
+        input=[_sys, _user1, _asst1, _user2], output_content="Before trim"
+    )
+    post_msgs: list[ChatMessage] = [_asst1, _user2, pre.output.message, _user3]
 
     events: list[Event] = [
-        _make_model_event(input=pre_msgs, output_content="Before trim"),
+        pre,
         _make_compaction_event(type="trim"),
         _make_model_event(input=post_msgs, output_content="After trim"),
     ]
 
     result = span_messages(events)
 
-    # Trimmed prefix [sys, u1] + post-compaction input [a1, u2, u3] + output
-    assert result[0] is _sys
-    assert result[1] is _user1
-    assert result[2] is _asst1
-    assert result[3] is _user2
-    assert result[4] is _user3
+    # Trimmed prefix [sys, u1] + post-compaction input + output
+    assert result[:6] == [_sys, _user1, *post_msgs]
     assert result[-1].text == "After trim"
-    assert len(result) == 6  # prefix(2) + post input(3) + post output(1)
+    assert len(result) == 7  # prefix(2) + post input(4) + post output(1)
 
 
 def test_edit_compaction() -> None:
@@ -280,11 +279,14 @@ def test_non_model_events_ignored() -> None:
 def test_trim_empty_prefix() -> None:
     """Trim where all messages survive — no prefix prepended."""
     msgs: list[ChatMessage] = [_sys, _user1]
+    pre = _make_model_event(input=msgs, output_content="Before trim")
 
     events: list[Event] = [
-        _make_model_event(input=msgs, output_content="Before trim"),
+        pre,
         _make_compaction_event(type="trim"),
-        _make_model_event(input=msgs + [_user2], output_content="After trim"),
+        _make_model_event(
+            input=msgs + [pre.output.message, _user2], output_content="After trim"
+        ),
     ]
 
     result = span_messages(events)
@@ -293,7 +295,8 @@ def test_trim_empty_prefix() -> None:
     assert result[-1].text == "After trim"
     assert result[0] is _sys
     assert result[1] is _user1
-    assert result[2] is _user2
+    assert result[2] is pre.output.message
+    assert result[3] is _user2
 
 
 def test_trim_prefix_id_matching() -> None:
@@ -304,23 +307,20 @@ def test_trim_prefix_id_matching() -> None:
     d = ChatMessageUser(content="Message D", id="id-d")
     e = ChatMessageUser(content="Message E", id="id-e")
 
-    # Pre: [a, b, c, d], Post: [c, d, e] — a and b were trimmed
+    # Pre: [a, b, c, d] + output, Post: [c, d, output, e] — a and b were trimmed
+    pre = _make_model_event(input=[a, b, c, d], output_content="Before")
     events: list[Event] = [
-        _make_model_event(input=[a, b, c, d], output_content="Before"),
+        pre,
         _make_compaction_event(type="trim"),
-        _make_model_event(input=[c, d, e], output_content="After"),
+        _make_model_event(input=[c, d, pre.output.message, e], output_content="After"),
     ]
 
     result = span_messages(events)
 
-    # prefix [a, b] + post [c, d, e] + output
-    assert result[0] is a
-    assert result[1] is b
-    assert result[2] is c
-    assert result[3] is d
-    assert result[4] is e
+    # prefix [a, b] + post [c, d, output, e] + output
+    assert result[:6] == [a, b, c, d, pre.output.message, e]
     assert result[-1].text == "After"
-    assert len(result) == 6
+    assert len(result) == 7
 
 
 def test_no_events() -> None:
@@ -517,9 +517,17 @@ def test_span_messages_compaction_last_with_trim() -> None:
         ),
         pytest.param(
             [
-                _make_model_event([_sys, _user1], uuid="m1"),
+                _make_model_event([_sys, _user1], uuid="m1", output_id="out-1"),
                 _make_compaction_event("trim"),
-                _make_model_event([_sys, _user1, _user2], uuid="m2"),
+                _make_model_event(
+                    [
+                        _sys,
+                        _user1,
+                        ChatMessageAssistant(content="response", id="out-1"),
+                        _user2,
+                    ],
+                    uuid="m2",
+                ),
             ],
             "all",
             ["m2"],
@@ -739,6 +747,107 @@ def test_tool_result_that_a_later_input_has_is_not_repeated(
     assert [m.id for m in before] == ["u-1", "out-m1"]
     assert [m.id for m in after] == ["u-sum", "out-m1", kept.id, "out-m2"]
     assert span_messages(events) == [*before, *after]
+
+
+def _trimmed_calls_events() -> list[Event]:
+    """Two trims that, like Inspect's, keep the system and input messages."""
+    m1 = _make_calling_event([_sys, _user1], "c1", "c2", uuid="m1")
+    m2 = _make_calling_event(
+        [*m1.input, m1.output.message, *map(_make_result_message, ["c1", "c2"])],
+        "c3",
+        uuid="m2",
+    )
+    m3 = _make_calling_event(
+        [_sys, _user1, m2.output.message, _make_result_message("c3")], "c4", uuid="m3"
+    )
+    m4 = _make_calling_event(
+        [_sys, _user1, m3.output.message, _make_result_message("c4")], uuid="m4"
+    )
+    return [
+        m1,
+        _make_result_event("c1"),
+        _make_result_event("c2"),
+        m2,
+        _make_result_event("c3"),
+        _make_compaction_event("trim"),
+        m3,
+        _make_result_event("c4"),
+        _make_compaction_event("trim"),
+        m4,
+    ]
+
+
+@pytest.mark.parametrize(
+    "events,compaction,expected",
+    [
+        pytest.param(
+            _trimmed_calls_events(),
+            "all",
+            [
+                *["sys-1", "u-1", "out-m1", "msg-c1", "msg-c2", "out-m2", "msg-c3"],
+                *["out-m3", "msg-c4", "out-m4"],
+            ],
+            id="two_trims",
+        ),
+        pytest.param(
+            _trimmed_calls_events(),
+            2,
+            ["sys-1", "u-1", "out-m2", "msg-c3", "out-m3", "msg-c4", "out-m4"],
+            id="two_trims_last_two_regions",
+        ),
+        pytest.param(
+            [
+                _make_calling_event([_sys, _user1], "c1", "c2", uuid="m1"),
+                _make_result_event("c1"),
+                _make_result_event("c2"),
+                _make_compaction_event("trim"),
+                _make_calling_event([_sys, _user1, _user2], uuid="m2"),
+            ],
+            "all",
+            ["sys-1", "u-1", "out-m1", "msg-c1", "msg-c2", "u-2", "out-m2"],
+            id="results_after_the_last_model_call",
+        ),
+        pytest.param(
+            [
+                _make_calling_event([_sys, _user1, _asst1, _user2], "c1", uuid="m1"),
+                _make_result_event("c1"),
+                _make_compaction_event("trim"),
+                _make_calling_event(
+                    [
+                        _sys,
+                        _user1,
+                        _make_calling_event([], "c1", uuid="m1").output.message,
+                        _make_result_message("c1"),
+                    ],
+                    uuid="m2",
+                ),
+            ],
+            "all",
+            ["sys-1", "u-1", "a-1", "u-2", "out-m1", "msg-c1", "out-m2"],
+            id="result_the_trim_kept",
+        ),
+        pytest.param(
+            [
+                _make_calling_event([_sys, _user1], "c1", uuid="m1"),
+                _make_result_event("c1"),
+                _make_compaction_event("trim"),
+                _make_calling_event([_sys, _user1], uuid="m2"),
+                _make_compaction_event("summary"),
+                _make_calling_event([_sys, _summary], uuid="m3"),
+            ],
+            "all",
+            ["sys-1", "u-1", "out-m1", "msg-c1", "out-m2", "sys-1", "u-sum", "out-m3"],
+            id="summary_after_trim",
+        ),
+    ],
+)
+def test_messages_a_trim_dropped_are_kept(
+    events: list[Event], compaction: Literal["all"] | int, expected: list[str]
+) -> None:
+    """A trim can keep the start of a conversation and drop messages after it."""
+    result = span_messages(events, compaction=compaction)
+
+    assert [m.id for m in result] == expected
 
 
 @pytest.mark.parametrize("compaction", ["last", 1])

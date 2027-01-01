@@ -523,8 +523,7 @@ def span_messages(
 
     Tool results recorded after that ``ModelEvent`` are in no input of its
     region. They are added from their ``ToolEvent``s, unless a later region
-    has them. (When regions are merged, a trim adds only its trimmed
-    prefix.) An added message has the ``ToolEvent``'s ``message_id``, or an
+    has them. An added message has the ``ToolEvent``'s ``message_id``, or an
     ID made from the ``ModelEvent``'s ``uuid`` and the tool call's ID if it
     has none.
 
@@ -535,8 +534,8 @@ def span_messages(
             ignored.
         compaction: How to handle compaction boundaries:
             - ``"all"``: merge across boundaries for full coverage.
-              Summary grafts pre + post messages. Trim prepends the
-              trimmed prefix. Edit is transparent.
+              Summary grafts pre + post messages. Trim adds the
+              messages it dropped, in order. Edit is transparent.
             - ``"last"``: ignore compaction history, return only the
               last ``ModelEvent``'s input + output, without tool results
               recorded after it.
@@ -611,9 +610,14 @@ class _FullSegment(NamedTuple):
 
 
 class _TrimPrefix(NamedTuple):
-    """Emit the trimmed prefix dropped between ``pre`` and ``post``."""
+    """Emit the conversation of ``pre`` up to the last message the trim dropped.
 
-    pre: ModelEvent
+    Messages a trim step emits are not emitted again by the steps after it that
+    continue the same conversation: a trim can keep the start of a conversation
+    (such as the system and input messages) and drop messages after it.
+    """
+
+    pre: _FullSegment
     post: ModelEvent
 
 
@@ -631,7 +635,7 @@ def _plan_span_compaction(
 
     steps: list[_CompactionStep] = []
     current: _FullSegment | None = None
-    pending_trim_pre: ModelEvent | None = None
+    pending_trim_pre: _FullSegment | None = None
 
     for event in sliced:
         if isinstance(event, ModelEvent):
@@ -650,7 +654,7 @@ def _plan_span_compaction(
                     current = None
                 case "trim":
                     if current is not None:
-                        pending_trim_pre = current.event
+                        pending_trim_pre = current
                     current = None
                 case "edit":
                     pass
@@ -667,27 +671,46 @@ def _step_messages(steps: Sequence[_CompactionStep]) -> list[list[ChatMessage]]:
     """The messages each step emits.
 
     A tool result recorded after a region's last model call is left out if a
-    later step has it: a compaction can keep recent results.
+    later step has it: a compaction can keep recent results. A step after a
+    trim leaves out the messages that the trim steps before it emitted.
     """
     results: list[list[ChatMessage]] = []
     later: list[_Answer] = []
     for step in reversed(steps):
         match step:
             case _TrimPrefix(pre=pre, post=post):
-                messages = _trim_prefix(list(pre.input), list(post.input))
-            case _FullSegment(event=event, tool_events=tool_events):
-                messages = _segment_messages(event)
-                messages.extend(
-                    answer.result
-                    for answer in _later_answers(event, messages, tool_events)
-                    if not any(_same_answer(answer, other) for other in later)
-                )
+                messages = _trim_prefix(_region_messages(pre, later), list(post.input))
+            case _FullSegment():
+                messages = _region_messages(step, later)
             case _:
                 assert_never(step)
         results.append(messages)
         later.extend(_match_answers(messages)[0])
     results.reverse()
-    return results
+
+    kept: list[list[ChatMessage]] = []
+    trimmed: set[_MessageKey] = set()
+    for step, messages in zip(steps, results, strict=True):
+        kept.append([m for m in messages if _message_key(m) not in trimmed])
+        trimmed = (
+            trimmed | set(map(_message_key, kept[-1]))
+            if isinstance(step, _TrimPrefix)
+            else set()
+        )
+    return kept
+
+
+def _region_messages(
+    segment: _FullSegment, later: Sequence[_Answer]
+) -> list[ChatMessage]:
+    """A region's last input and output, then the results no later step has."""
+    messages = _segment_messages(segment.event)
+    messages.extend(
+        answer.result
+        for answer in _later_answers(segment.event, messages, segment.tool_events)
+        if not any(_same_answer(answer, other) for other in later)
+    )
+    return messages
 
 
 def span_conversation(
@@ -710,7 +733,7 @@ def span_conversation(
         match step:
             case _TrimPrefix(pre=pre):
                 if messages:
-                    sources.append(pre)
+                    sources.append(pre.event)
             case _FullSegment(event=event):
                 sources.append(event)
             case _:
@@ -1022,41 +1045,30 @@ def tool_event_message(event: ToolEvent) -> ChatMessageTool:
 
 
 def _trim_prefix(
-    pre_input: list[ChatMessage],
+    pre_messages: list[ChatMessage],
     post_input: list[ChatMessage],
 ) -> list[ChatMessage]:
-    """Compute the messages trimmed by a trim compaction.
+    """The messages before a trim, up to the last one the trim dropped.
 
-    Finds the overlap point between pre-compaction and post-compaction
-    inputs, returning the prefix of pre-compaction messages that were
-    dropped.
-
-    Uses message ``id`` fields for matching. Falls back to content
-    equality (``message.text``) when IDs don't match.
+    A trim drops messages from the start of a conversation, or after the start
+    it keeps (Inspect's ``CompactionTrim`` keeps the system and input messages).
 
     Args:
-        pre_input: Full conversation before trim compaction.
-        post_input: Trimmed conversation after trim compaction.
+        pre_messages: The conversation before the trim.
+        post_input: The trimmed conversation, the input of the next model call.
 
     Returns:
-        Messages from pre_input that were dropped by the trim.
-        Empty list if no prefix was trimmed or inputs can't be aligned.
+        The messages of ``pre_messages`` up to and including the last one that
+        is not in ``post_input``. Empty if the trim dropped none of them.
     """
-    if not post_input or not pre_input:
-        return []
+    kept = set(map(_message_key, post_input))
+    dropped = [i for i, m in enumerate(pre_messages) if _message_key(m) not in kept]
+    return pre_messages[: dropped[-1] + 1] if dropped else []
 
-    # Try matching by message id
-    first_post_id = post_input[0].id
-    if first_post_id is not None:
-        for i, msg in enumerate(pre_input):
-            if msg.id == first_post_id:
-                return pre_input[:i]
 
-    # Fall back to content equality: find the first message in pre_input
-    # whose text matches the first post_input message
-    first_post_text = post_input[0].text
-    for i, msg in enumerate(pre_input):
-        if msg.text == first_post_text and msg.role == post_input[0].role:
-            return pre_input[:i]
+_MessageKey = str | tuple[str, str]
 
-    return []
+
+def _message_key(message: ChatMessage) -> _MessageKey:
+    """What identifies a message: its ID, or its role and text if it has none."""
+    return message.id if message.id is not None else (message.role, message.text)

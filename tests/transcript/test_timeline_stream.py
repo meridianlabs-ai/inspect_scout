@@ -267,6 +267,7 @@ async def test_stream_equals_materialized_segments(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("type", ["summary", "trim"])
 @pytest.mark.parametrize(
     "compaction,results",
     [
@@ -276,7 +277,9 @@ async def test_stream_equals_materialized_segments(
     ],
 )
 async def test_stream_restores_tool_results_no_later_call_saw(
-    compaction: Literal["all", "last"] | int, results: list[str]
+    compaction: Literal["all", "last"] | int,
+    results: list[str],
+    type: Literal["summary", "trim"],
 ) -> None:
     """Stubs have no tool results, so pass 2 puts back the ones messages use.
 
@@ -294,7 +297,7 @@ async def test_stream_restores_tool_results_no_later_call_saw(
         transcript_id="t",
         source_type="test",
         source_id="t",
-        events=compacted_tool_call_events(),
+        events=compacted_tool_call_events(type),
     )
 
     async def load() -> Transcript:

@@ -441,13 +441,10 @@ def agentic_events(*, big_payload: str = "x" * 200) -> list[Event]:
     # --- compaction: "trim" with ModelEvents before/after (exercises the
     # trim-first-event rule).
     #
-    # `_trim_prefix` (messages.py) reconstructs a trim's dropped prefix by
-    # aligning the pre-trim and post-trim inputs on a shared message. Here
-    # `trim-shared` is that alignment anchor: it is the FIRST message of
-    # post-trim and the THIRD message of pre-trim, so `_trim_prefix` returns
-    # pre-trim's first two messages (`System("MAIN")` + `User("trim-dropped")`)
-    # as the trimmed prefix -- `trim-dropped` is a distinctive marker tests can
-    # assert on. Both events still carry `System("MAIN")` so
+    # `_trim_prefix` (messages.py) reconstructs the messages a trim dropped by
+    # comparing the pre-trim conversation with the post-trim input. Here
+    # `trim-shared` is in both, and `User("trim-dropped")` is a distinctive
+    # marker of a dropped message that tests can assert on. Both events still carry `System("MAIN")` so
     # `_get_system_prompt_for_event` classification matches their siblings.
     trim_shared = ChatMessageUser(content="trim-shared-anchor")
     events.append(
@@ -511,11 +508,14 @@ def agentic_transcript() -> Transcript:
     )
 
 
-def compacted_tool_call_events() -> list[Event]:
+def compacted_tool_call_events(
+    type: Literal["summary", "trim"] = "summary",
+) -> list[Event]:
     """Three regions of one conversation, each ending with tool results.
 
     The calls are `a`; then `b` and `c`, where `c` opens an agent span holding
-    its own tool event; then `d`, which ends the transcript.
+    its own tool event; then `d`, which ends the transcript. The compactions
+    between the regions are of `type`.
     """
     reset_ids()
 
@@ -535,7 +535,7 @@ def compacted_tool_call_events() -> list[Event]:
     return [
         calling("region-1", "a"),
         result("a"),
-        _compaction_event(label="compact-1", type="summary", span_id=None),
+        _compaction_event(label="compact-1", type=type, span_id=None),
         calling("region-2", "b", "c"),
         result("b"),
         _span_begin(span_id="sub", name="sub", span_type="agent", parent_id=None),
@@ -547,7 +547,7 @@ def compacted_tool_call_events() -> list[Event]:
             for label in ("sub-1", "sub-2")
         ),
         _span_end(span_id="sub"),
-        _compaction_event(label="compact-2", type="summary", span_id=None),
+        _compaction_event(label="compact-2", type=type, span_id=None),
         calling("region-3", "d"),
         result("d"),
     ]

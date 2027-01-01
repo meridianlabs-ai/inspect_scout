@@ -301,7 +301,8 @@ def _needed_uuids_for_span(
     for step in _plan_span_compaction(span_events, compaction):
         match step:
             case _TrimPrefix(pre=pre, post=post):
-                needed.add(_require_uuid(pre))
+                needed.add(_require_uuid(pre.event))
+                needed.update(_require_uuid(event) for event in pre.tool_events)
                 needed.add(_require_uuid(post))
             case _FullSegment(event=event, tool_events=tool_events):
                 needed.add(_require_uuid(event))

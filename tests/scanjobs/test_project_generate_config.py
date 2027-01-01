@@ -195,19 +195,18 @@ def test_project_generate_config_merges_under_job_config(
 
 
 @pytest.mark.parametrize(
-    "model, job_overrides, expected_source, expected_temperature",
+    "model, job_overrides, expected_source",
     [
-        pytest.param("mockllm/other", False, None, None, id="different-model"),
-        pytest.param("mockllm/project", False, "project", 0.9, id="same-model"),
-        pytest.param("mockllm/other", True, "job", None, id="different-model-job-args"),
-        pytest.param(None, True, "job", 0.9, id="inherited-model-job-args"),
+        pytest.param("mockllm/other", False, None, id="different-model"),
+        pytest.param("mockllm/project", False, "project", id="same-model"),
+        pytest.param("mockllm/other", True, "job", id="different-model-job-args"),
+        pytest.param(None, True, "job", id="inherited-model-job-args"),
     ],
 )
 def test_project_model_defaults(
     model: str | None,
     job_overrides: bool,
     expected_source: str | None,
-    expected_temperature: float | None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -216,7 +215,7 @@ def test_project_model_defaults(
         "model: mockllm/project\n"
         "model_base_url: https://project.invalid/v1\n"
         "model_args: {region: project}\n"
-        "generate_config: {temperature: 0.9}\n"
+        "generate_config: {temperature: 0.9, max_connections: 5}\n"
     )
     job = ScanJob(
         scanners=[noop_proj_cfg()],
@@ -239,7 +238,7 @@ def test_project_model_defaults(
     )
     assert spec.model.args == ({"region": expected_source} if expected_source else {})
     assert spec.generate_config is not None
-    assert spec.generate_config.temperature == expected_temperature
+    assert spec.generate_config.temperature == 0.9
     assert spec.generate_config.max_connections == 7
 
 

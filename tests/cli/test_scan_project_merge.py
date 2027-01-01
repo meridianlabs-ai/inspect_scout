@@ -161,7 +161,7 @@ def test_cli_project_worklist_merge_once(
     assert status.spec.worklist == expected
 
 
-def test_cli_model_override_skips_project_model_defaults(
+def test_cli_model_override_keeps_generation_defaults_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _setup_project_dir(
@@ -179,7 +179,7 @@ def test_cli_model_override_skips_project_model_defaults(
     assert spec.model.model == "mockllm/model"
     assert spec.model.base_url is None
     assert spec.model.args == {}
-    assert spec.model.config.temperature is None
+    assert spec.model.config.temperature == 0.9
 
 
 def test_cli_project_scanner_instantiated_once(

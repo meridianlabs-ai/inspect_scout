@@ -710,6 +710,14 @@ def _merge_model(
 ) -> None:
     if scanjob._model is not None or proj.model is None:
         return
+
+    if proj.generate_config is not None:
+        scanjob._generate_config = proj.generate_config.merge(
+            scanjob._generate_config or GenerateConfig()
+        )
+    elif scanjob._generate_config is not None:
+        scanjob._generate_config = scanjob._generate_config.model_copy(deep=True)
+
     if model is not None and str(model) != proj.model:
         return
 
@@ -717,12 +725,6 @@ def _merge_model(
         scanjob._model_base_url = proj.model_base_url
     args = scanjob._model_args if scanjob._model_args is not None else proj.model_args
     scanjob._model_args = resolve_args(args) if args is not None else None
-    if proj.generate_config is not None:
-        scanjob._generate_config = proj.generate_config.merge(
-            scanjob._generate_config or GenerateConfig()
-        )
-    elif scanjob._generate_config is not None:
-        scanjob._generate_config = scanjob._generate_config.model_copy(deep=True)
 
     if model is None:
         scanjob._model = get_model(

@@ -3,16 +3,36 @@
 import json
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 import pytest
-from inspect_ai.model import ChatMessageUser
-from inspect_scout import Result, Scanner, scanner
+from inspect_ai.model import (
+    ChatMessageAssistant,
+    ChatMessageUser,
+    ModelOutput,
+    get_model,
+)
+from inspect_ai.tool import ToolCall
+from inspect_scout import (
+    AnswerStructured,
+    Result,
+    Scanner,
+    ValidationCase,
+    ValidationSet,
+    columns,
+    llm_scanner,
+    scan,
+    scan_results_batches,
+    scan_results_df,
+    scanner,
+    transcripts_from,
+)
 from inspect_scout._scanresults import _expand_resultset_rows
 from inspect_scout._transcript.types import Transcript
 from inspect_scout._validation.validate import _validate_labels, is_positive_value
 from inspect_scout._validation.validation import validation_set
+from pydantic import BaseModel, Field
 
 # Test data location
 LOGS_DIR = Path(__file__).parent.parent / "examples" / "scanner" / "logs"
@@ -597,3 +617,167 @@ class TestValidateLabelsBoolean:
             validation_results["jailbreak"] is True
         )  # Has negative value, expected false
         assert validation_results["phishing"] is True  # Missing label, expected false
+
+
+class _Finding(BaseModel):
+    label: str = Field(description="Finding name.")
+    value: bool | None = Field(description="Whether it was detected.")
+    explanation: str = Field(description="Reason.")
+
+
+@pytest.mark.parametrize("target", [True, False])
+def test_split_scan_validates_null_finding(target: bool, tmp_path: Path) -> None:
+    """A split llm_scanner scan validates a finding whose value is null.
+
+    The stored finding omits a null value, which validation reads as null
+    (a negative) rather than rejecting.
+    """
+    transcript_id = "2CZEXfodrBdbT2sJDevGfs"  # long enough to split at 600
+    calls = 0
+
+    def reply(*args: object) -> ModelOutput:
+        nonlocal calls
+        calls += 1
+        answer = ToolCall(
+            id=f"call-{calls}",
+            function="answer",
+            arguments={
+                "results": [{"label": "flag", "value": None, "explanation": "?"}]
+            },
+        )
+        return ModelOutput.from_message(
+            ChatMessageAssistant(content="", tool_calls=[answer]),
+            stop_reason="tool_calls",
+        )
+
+    status = scan(
+        [
+            (
+                "flag",
+                llm_scanner(
+                    question="Report flag.",
+                    answer=AnswerStructured(type=list[_Finding]),
+                    model=get_model(
+                        "mockllm/model", custom_outputs=reply, memoize=False
+                    ),
+                    context_window=600,
+                ),
+            )
+        ],
+        transcripts=transcripts_from(
+            str(next(LOGS_DIR.glob("*_theory-of-mind_*.eval")))
+        ).where(columns.transcript_id == transcript_id),
+        validation=ValidationSet(
+            cases=[ValidationCase(id=transcript_id, labels={"flag": target})]
+        ),
+        scans=str(tmp_path),
+        max_processes=1,
+        fail_on_error=True,
+        display="none",
+    )
+
+    assert status.complete
+    assert calls > 1
+    [row] = (
+        scan_results_df(status.location, rows="transcripts")
+        .scanners["flag"]
+        .to_dict("records")
+    )
+    assert json.loads(row["validation_result"]) == {"flag": not target}
+    results = scan_results_df(status.location).scanners["flag"]
+    batches = pd.concat(scan_results_batches(status.location, "flag"))
+    for frame in (results, batches):
+        assert frame["value_type"].tolist() == ["null"] * calls
+
+
+def test_partial_label_metrics(tmp_path: Path) -> None:
+    # The scanner returns only deception for these 22-character IDs.
+    first = "PFLvYdGKzczkKaQSqjpW3t"
+    second = "iQrrqst9bNU8Z7QTigbkat"
+    blank = "2CZEXfodrBdbT2sJDevGfs"
+    path = tmp_path / "labels.csv"
+    path.write_text(
+        f"id,label_deception,label_jailbreak\n{first},true,\n{second},,false\n{blank},,\n"
+    )
+    status = scan(
+        [("findings", multi_finding_scanner_factory())],
+        transcripts=transcripts_from(
+            str(next(LOGS_DIR.glob("*_theory-of-mind_*.eval")))
+        ).where(
+            (columns.transcript_id == first)
+            | (columns.transcript_id == second)
+            | (columns.transcript_id == blank)
+        ),
+        validation=validation_set(path),
+        scans=str(tmp_path),
+        max_processes=1,
+        fail_on_error=True,
+        display="none",
+    )
+    assert status.complete
+    validation = status.summary["findings"].validation
+    assert validation is not None
+    metrics = validation.metrics
+    assert metrics is not None
+    assert (metrics.tp, metrics.fp, metrics.tn, metrics.fn) == (1, 0, 1, 0)
+
+
+class _LabelOnlyFinding(BaseModel):
+    category: Literal["misconfiguration", "tool_error"] = Field(
+        alias="label", description="Category."
+    )
+    reason: str = Field(alias="explanation", description="Reason.")
+
+
+@pytest.mark.parametrize("expected", [True, False])
+@pytest.mark.parametrize("context_window", [None, 600])
+def test_finding_with_only_label_and_explanation_counts(
+    context_window: int | None, expected: bool, tmp_path: Path
+) -> None:
+    calls = 0
+
+    def reply(*args: object) -> ModelOutput:
+        nonlocal calls
+        calls += 1
+        return ModelOutput.for_tool_call(
+            "mockllm/model",
+            "answer",
+            {"results": [{"category": "tool_error", "reason": "It failed."}]},
+        )
+
+    transcript_id = "2CZEXfodrBdbT2sJDevGfs"  # long enough to split at 600
+    status = scan(
+        [
+            llm_scanner(
+                question="Report any issues.",
+                answer=AnswerStructured(type=list[_LabelOnlyFinding]),
+                name="lint",
+                model=get_model("mockllm/model", custom_outputs=reply, memoize=False),
+                context_window=context_window,
+            )
+        ],
+        transcripts=transcripts_from(
+            str(next(LOGS_DIR.glob("*_theory-of-mind_*.eval")))
+        ).where(columns.transcript_id == transcript_id),
+        validation=ValidationSet(
+            cases=[
+                ValidationCase(
+                    id=transcript_id,
+                    labels={"tool_error": expected, "misconfiguration": False},
+                )
+            ]
+        ),
+        scans=str(tmp_path),
+        display="none",
+        max_processes=1,
+        fail_on_error=True,
+    )
+
+    assert status.complete
+    summary = status.summary.scanners["lint"]
+    assert summary.results == calls
+    assert summary.validation is not None
+    metrics = summary.validation.metrics
+    assert metrics is not None
+    assert (metrics.tp, metrics.fp) == ((1, 0) if expected else (0, 1))
+    assert (metrics.tn, metrics.fn) == (1, 0)

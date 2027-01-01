@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Hashable
 from functools import partial
 from typing import NamedTuple, cast, get_args, get_origin
 
+from inspect_ai._util.json import jsonable_python
 from inspect_ai.model import (
     CachePolicy,
     ChatMessage,
@@ -190,6 +191,39 @@ def _any(results: list[Result]) -> _Reduced:
     )
 
 
+def _all(results: list[Result]) -> _Reduced:
+    selected: Result | None = None
+    value = True
+    for result in results:
+        boolean = result.parsed if isinstance(result.parsed, bool) else result.value
+        if not isinstance(boolean, bool):
+            continue
+        if not boolean:
+            # The first No decides. A parsed No replaces a failed parse's fallback.
+            if value or (
+                isinstance(result.parsed, bool)
+                and selected is not None
+                and not isinstance(selected.parsed, bool)
+            ):
+                selected = result
+            value = False
+        elif value and (
+            selected is None
+            or (
+                isinstance(result.parsed, bool)
+                and not isinstance(selected.parsed, bool)
+            )
+        ):
+            selected = result
+    if selected is None:
+        return _Reduced(value=False, answer="No")
+    return _Reduced(
+        value=selected.value,
+        answer="Yes" if value else "No",
+        parsed=value if isinstance(selected.parsed, bool) else None,
+    )
+
+
 PANEL_REDUCERS: dict[str, Callable[[list[Result]], _Reduced]] = {
     "majority": partial(_vote, strict=True),
     "mode": partial(_vote, strict=False),
@@ -200,6 +234,7 @@ PANEL_REDUCERS: dict[str, Callable[[list[Result]], _Reduced]] = {
     "union": _union,
     "intersection": _intersection,
     "any": _any,
+    "all": _all,
 }
 """The reducers `multi_scanner` accepts by name."""
 
@@ -246,6 +281,15 @@ class ResultReducer:
     async def any(results: list[Result]) -> Result:
         """Boolean OR, preserving the selected answer's numeric conversion."""
         return _build_result(results, _any(results))
+
+    @staticmethod
+    async def all(results: list[Result]) -> Result:
+        """Boolean AND, preserving the selected answer's numeric conversion.
+
+        Results without a boolean answer are left out. ``False`` if no
+        result has one.
+        """
+        return _build_result(results, _all(results))
 
     @staticmethod
     async def union(results: list[Result]) -> Result:
@@ -417,6 +461,39 @@ async def reduce_timeline_results(
     return as_resultset(per_span)
 
 
+def _is_segment_resultset(result: Result) -> bool:
+    """Whether a segment's result is its own unlabeled list of findings.
+
+    A labeled resultset is a named group, kept whole as one finding.
+    """
+    return result.type == "resultset" and result.label is None
+
+
+def _join_segment_resultsets(results: list[Result]) -> Result:
+    """Join the segments' findings into one single-level resultset."""
+    parsed = [
+        r.parsed
+        for r in results
+        if _is_segment_resultset(r) and isinstance(r.parsed, list)
+    ]
+    return Result(
+        value=[
+            entry
+            for r in results
+            for entry in (
+                r.value
+                if _is_segment_resultset(r) and isinstance(r.value, list)
+                else [jsonable_python(r)]
+            )
+        ],
+        type="resultset",
+        metadata=_merge_metadata(results),
+        parsed=[p for ps in parsed for p in ps]
+        if len(parsed) == len(results)
+        else None,
+    )
+
+
 async def aggregate_results(
     *,
     results: list[tuple[str | None, Result]],
@@ -433,8 +510,9 @@ async def aggregate_results(
     - ``(True,  False)``       → :func:`reduce_timeline_results`: group
       chunks by span and reduce within span; wrap multiple spans in a
       resultset.
-    - ``(_,     True)``        → :func:`as_resultset`: the answer is
-      inherently a list of findings, so each segment stays an entry.
+    - ``(_,     True)``        → :func:`_join_segment_resultsets`: the answer is
+      inherently a list of findings, so the segments' findings are joined
+      into one single-level resultset.
     - ``(False, False)``       → collapse all segments to one Result via
       ``reducer or default_reducer(answer)``.
 
@@ -461,7 +539,7 @@ async def aggregate_results(
         )
 
     if is_resultset_answer(answer):
-        return as_resultset(flat)
+        return _join_segment_resultsets(flat)
 
     effective_reducer = reducer or default_reducer(answer, cache)
     return await effective_reducer(flat)

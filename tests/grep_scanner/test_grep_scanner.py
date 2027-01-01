@@ -23,6 +23,7 @@ from inspect_ai.tool import ToolCall
 from inspect_scout import grep_scanner
 from inspect_scout._grep_scanner import PatternError
 from inspect_scout._scanner.result import Result
+from inspect_scout._scanner.scanner import config_for_scanner
 from inspect_scout._transcript.types import Transcript
 
 
@@ -839,3 +840,8 @@ async def test_word_boundaries_cover_alternation(
     )(transcript)
     assert isinstance(result, Result)
     assert result.value == expected
+
+
+def test_grep_scanner_declines_sample_metadata() -> None:
+    # sample metadata can run to GBs per transcript, and grep never searches it
+    assert config_for_scanner(grep_scanner("error")).content.metadata is False

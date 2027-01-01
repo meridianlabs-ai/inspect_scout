@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import pytest
 from inspect_ai.event._model import ModelEvent
 from inspect_scout import Result, Scanner, scan, scanner
 from inspect_scout._scanresults import _expand_events_in_df, scan_results_df
@@ -13,6 +14,14 @@ from inspect_scout._transcript.factory import transcripts_from
 from inspect_scout._transcript.types import Transcript
 
 LOGS_DIR = Path(__file__).parent.parent / "examples" / "scanner" / "logs"
+
+
+ATTACHMENT_IDS = [
+    pytest.param("0123456789abcdef" * 2, id="32-hex"),
+    pytest.param("0123456789abcdef" * 4, id="64-hex"),
+    pytest.param("image-01.png", id="non-hex"),
+    pytest.param("café", id="non-ascii"),
+]
 
 
 @scanner(name="events_scanner", events=["model"])  # type: ignore[type-var]
@@ -244,3 +253,28 @@ def test_unexpandable_row_does_not_poison_the_frame() -> None:
     assert "input_data" not in result.columns
     assert json.loads(result["input"].iloc[0])["events"][0]["data"] == "x"
     assert json.loads(result["input"].iloc[1]) == json.loads(unknown_kind)
+
+
+@pytest.mark.parametrize("attachment_id", ATTACHMENT_IDS)
+def test_recorded_attachment_ids_of_any_shape_resolve(attachment_id: str) -> None:
+    """The id is whatever follows the prefix; only an unknown id stays a ref."""
+    transcript = {
+        "events": [],
+        "messages": [
+            {"role": "user", "content": f"attachment://{attachment_id}"},
+            {"role": "user", "content": f"attachment://{attachment_id}x"},
+        ],
+    }
+    input_data = {"messages": [], "calls": [], "attachments": {attachment_id: "BODY"}}
+    df = pd.DataFrame(
+        {
+            "input": [json.dumps(transcript)],
+            "input_data": [json.dumps(input_data)],
+            "input_type": ["transcript"],
+        }
+    )
+
+    messages = json.loads(_expand_events_in_df(df)["input"].iloc[0])["messages"]
+
+    assert messages[0]["content"] == "BODY"
+    assert messages[1]["content"] == f"attachment://{attachment_id}x"

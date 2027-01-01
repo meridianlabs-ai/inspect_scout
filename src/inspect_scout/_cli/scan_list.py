@@ -1,4 +1,5 @@
 import shlex
+from json import dumps
 
 import click
 from rich.table import Column, Table
@@ -15,11 +16,19 @@ from .scan import scan_command
 
 @scan_command.command("list")
 @click.argument("scans_dir", default="")
+@click.option(
+    "--json",
+    type=bool,
+    is_flag=True,
+    default=False,
+    help="Output listing as JSON",
+)
 @common_options
 @click.pass_context
 def scan_list_command(
     ctx: click.Context,
     scans_dir: str,
+    json: bool,
     **common: Unpack[CommonOptions],
 ) -> None:
     """List the scans within the scans dir."""
@@ -31,13 +40,28 @@ def scan_list_command(
         scans_dir = read_project().scans or "./scans"
 
     # list the scans
-    scans = scan_list(scans_dir)
-
     scans = sorted(
         scan_list(scans_dir),
         key=lambda scan: scan.spec.timestamp.timestamp(),
         reverse=True,
     )
+
+    if json:
+        print(
+            dumps(
+                [
+                    dict(
+                        time=scan.spec.timestamp.astimezone().isoformat(),
+                        scan=scan.location,
+                        status="complete" if scan.complete else "pending",
+                        errors=len(scan.errors),
+                    )
+                    for scan in scans
+                ],
+                indent=2,
+            )
+        )
+        return
 
     # create table
     table = Table(

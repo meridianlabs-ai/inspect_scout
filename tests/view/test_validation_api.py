@@ -11,7 +11,9 @@ import pytest
 from fastapi.testclient import TestClient
 from inspect_scout import ValidationCase, validation_set
 from inspect_scout._validation.writer import ValidationFileWriter
+from inspect_scout._view import _api_v2_validations
 from inspect_scout._view._api_v2 import v2_api_app
+from pydantic import JsonValue
 from starlette.status import (
     HTTP_400_BAD_REQUEST,
     HTTP_404_NOT_FOUND,
@@ -1324,3 +1326,245 @@ def test_csv_whitespace_target_round_trips(
     assert [case.model_dump(exclude_none=True) for case in cases] == [
         {"id": "alpha", "target": target}
     ]
+
+
+def test_csv_case_with_numeric_task_id_can_be_updated(
+    client: TestClient, tmp_path: Path
+) -> None:
+    path = tmp_path / "cases.csv"
+    path.write_text("id,target,task_id\nabc,true,1\n")
+    route = f"/validations/{_base64url(path.as_uri())}/{_base64url('abc')}"
+
+    case = client.get(route).json()
+    assert case["task_id"] == "1"
+
+    updated = client.post(route, json={"target": False, "task_id": case["task_id"]})
+    assert updated.status_code == 200
+    assert client.get(route).json() == {"id": "abc", "target": False, "task_id": "1"}
+
+
+@pytest.fixture
+def no_trash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Delete files outright instead of filling the user's trash."""
+    monkeypatch.setattr(_api_v2_validations, "send2trash", lambda p: Path(p).unlink())
+
+
+NON_VALIDATION_FILES = {
+    "header_only.csv": "name,value\n",
+    "zero_bytes.csv": "",
+    "records.json": '[{"name": "foo"}]',
+    "records_with_ids.json": '[{"id": "t1", "name": "foo"}]',
+    "scalars.json": "[1, 2]",
+    "settings.json": '{"name": "foo"}',
+    "records.yaml": "- name: foo\n",
+    "settings.yml": "name: foo\n",
+    "records.jsonl": '{"name": "foo"}\n',
+    "split_counts.json": '[{"split": "dev", "cases": 42}]',
+    "partly_split.yaml": """
+- {split: dev, cases: [{id: t1, target: true}]}
+- {split: test, cases: 42}
+""",
+    "stray_scalar.json": '[{"id": "t1", "target": true}, 3]',
+    "stray_scalar.jsonl": '{"id": "t1", "target": true}\n3\n',
+    "stray_split_scalar.json": '[{"split": "dev", "cases": [{"id": "t1", "target": 1}, 3]}]',
+    "broken.json": "[",
+    "notes.txt": "id,target\nt1,true\n",
+}
+
+
+@pytest.mark.usefixtures("no_trash")
+@pytest.mark.parametrize(
+    ("method", "suffix", "body"),
+    [
+        ("GET", "", None),
+        ("GET", f"/{_base64url('t1')}", None),
+        ("POST", f"/{_base64url('t1')}", {"target": True}),
+        ("DELETE", f"/{_base64url('t1')}", None),
+        ("DELETE", "", None),
+        ("PUT", "/rename", {"name": "renamed"}),
+    ],
+    ids=["read", "read-case", "upsert-case", "delete-case", "delete", "rename"],
+)
+def test_routes_refuse_file_that_is_not_a_validation_set(
+    client: TestClient,
+    tmp_path: Path,
+    method: str,
+    suffix: str,
+    body: dict[str, JsonValue] | None,
+) -> None:
+    file_path = tmp_path / "data.csv"
+    file_path.write_text("name,value\nfoo,3\n")
+
+    response = client.request(
+        method, f"/validations/{_base64url(file_path.as_uri())}{suffix}", json=body
+    )
+
+    assert response.status_code == HTTP_400_BAD_REQUEST
+    assert response.json()["detail"] == "File is not a validation set"
+    assert [p.name for p in tmp_path.iterdir()] == ["data.csv"]
+    assert file_path.read_text() == "name,value\nfoo,3\n"
+
+
+@pytest.mark.usefixtures("no_trash")
+@pytest.mark.parametrize("name", NON_VALIDATION_FILES)
+def test_delete_refuses_files_that_are_not_validation_sets(
+    client: TestClient, tmp_path: Path, name: str
+) -> None:
+    file_path = tmp_path / name
+    file_path.write_text(NON_VALIDATION_FILES[name])
+
+    response = client.delete(f"/validations/{_base64url(file_path.as_uri())}")
+
+    assert response.status_code == HTTP_400_BAD_REQUEST
+    assert response.json()["detail"] == "File is not a validation set"
+    assert file_path.read_text() == NON_VALIDATION_FILES[name]
+
+
+@pytest.mark.usefixtures("no_trash")
+@pytest.mark.parametrize("extension", [".csv", ".yaml", ".yml", ".json", ".jsonl"])
+@pytest.mark.parametrize("stem", ["set", "my set", "50%", "a%20b"])
+def test_empty_validation_set_lifecycle(
+    client: TestClient, tmp_path: Path, stem: str, extension: str
+) -> None:
+    """An empty set, whether new or emptied, can be edited, renamed and deleted."""
+    path = (tmp_path / f"{stem}{extension}").as_uri()
+    response = client.post("/validations", json={"path": path, "cases": []})
+    assert response.status_code == 200
+    url = f"/validations/{_base64url(response.json())}"
+    case_url = f"{url}/{_base64url('t1')}"
+
+    for _ in range(2):
+        assert client.get(url).json() == []
+        assert client.get(case_url).status_code == HTTP_404_NOT_FOUND
+        assert client.post(case_url, json={"target": True}).status_code == 200
+        assert client.get(url).json() == [{"id": "t1", "target": True}]
+        assert client.delete(case_url).status_code == 204
+
+    response = client.put(f"{url}/rename", json={"name": f"{stem} 2"})
+    assert response.status_code == 200
+    assert [p.name for p in tmp_path.iterdir()] == [f"{stem} 2{extension}"]
+
+    response = client.delete(f"/validations/{_base64url(response.json())}")
+    assert response.status_code == 204
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_emptied_nested_split_set_accepts_cases(
+    client: TestClient, tmp_path: Path
+) -> None:
+    file_path = tmp_path / "nested.yaml"
+    file_path.write_text("- split: dev\n  cases:\n  - {id: t1, target: true}\n")
+    case_url = f"/validations/{_base64url(file_path.as_uri())}/{_base64url('t1')}"
+
+    assert client.delete(case_url).status_code == 204
+    assert client.post(case_url, json={"target": True}).status_code == 200
+
+
+@pytest.mark.parametrize("cases", ["[]", ""])
+def test_empty_split_group_accepts_cases(
+    client: TestClient, tmp_path: Path, cases: str
+) -> None:
+    file_path = tmp_path / "nested.yaml"
+    file_path.write_text(f"- split: dev\n  cases: {cases}\n")
+    url = f"/validations/{_base64url(file_path.as_uri())}"
+
+    assert client.get(url).json() == []
+    response = client.post(
+        f"{url}/{_base64url('t1')}", json={"target": True, "split": "dev"}
+    )
+
+    assert response.status_code == 200
+    assert client.get(url).json() == [{"id": "t1", "target": True, "split": "dev"}]
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("set.json", '[{"id": "t1"}, {"id": "t2", "target": true}]'),
+        ("set.yaml", "- {id: t1}\n- {id: t2, target: true}\n"),
+        ("set.jsonl", '{"id": "t1"}\n{"id": "t2", "target": true}\n'),
+    ],
+)
+def test_set_is_recognized_when_first_case_has_no_target(
+    client: TestClient, tmp_path: Path, name: str, content: str
+) -> None:
+    file_path = tmp_path / name
+    file_path.write_text(content)
+
+    response = client.get(f"/validations/{_base64url(file_path.as_uri())}")
+
+    assert response.status_code == 200
+    assert [case["id"] for case in response.json()] == ["t1", "t2"]
+
+
+@pytest.mark.usefixtures("no_trash")
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("set.json", '[{"id": "t1", "target": true}, {"id": "t2", "split": "dev"}]'),
+        ("set.yaml", "- {id: t1, target: true}\n- {id: t2, split: dev}\n"),
+        ("set.jsonl", '{"id": "t1", "target": true}\n{"id": "t2", "split": "dev"}\n'),
+    ],
+)
+def test_set_stays_editable_when_only_unlabeled_cases_remain(
+    client: TestClient, tmp_path: Path, name: str, content: str
+) -> None:
+    file_path = tmp_path / name
+    file_path.write_text(content)
+    url = f"/validations/{_base64url(file_path.as_uri())}"
+
+    assert client.delete(f"{url}/{_base64url('t1')}").status_code == 204
+
+    assert client.get(url).json() == [{"id": "t2", "split": "dev"}]
+    case_url = f"{url}/{_base64url('t2')}"
+    assert client.post(case_url, json={"target": True}).status_code == 200
+    assert client.delete(url).status_code == 204
+
+
+def test_symlink_is_checked_in_the_format_of_its_target(
+    client: TestClient, tmp_path: Path
+) -> None:
+    content = '[{"id": "t1", "target": true}]'
+    target = tmp_path / "data.csv"
+    target.write_text(content)
+    link = tmp_path / "data.json"
+    link.symlink_to(target)
+
+    response = client.post(
+        f"/validations/{_base64url(link.as_uri())}/{_base64url('t2')}",
+        json={"target": True},
+    )
+
+    assert response.status_code == HTTP_400_BAD_REQUEST
+    assert target.read_text() == content
+
+
+def test_malformed_record_error_names_the_file(tmp_path: Path) -> None:
+    file_path = tmp_path / "set.json"
+    file_path.write_text("[3]")
+
+    with pytest.raises(ValueError, match="set.json"):
+        ValidationFileWriter(file_path).read_cases()
+
+
+def test_empty_labels_are_rejected(client: TestClient, tmp_path: Path) -> None:
+    """Such a case would be saved without labels, leaving an unrecognized file."""
+    file_path = tmp_path / "set.json"
+    file_path.write_text("[]")
+
+    upsert = client.post(
+        f"/validations/{_base64url(file_path.as_uri())}/{_base64url('t1')}",
+        json={"labels": {}},
+    )
+    create = client.post(
+        "/validations",
+        json={
+            "path": (tmp_path / "new.json").as_uri(),
+            "cases": [{"id": "t1", "labels": {}}],
+        },
+    )
+
+    assert upsert.status_code == HTTP_400_BAD_REQUEST
+    assert file_path.read_text() == "[]"
+    assert create.status_code == HTTP_400_BAD_REQUEST
+    assert not (tmp_path / "new.json").exists()

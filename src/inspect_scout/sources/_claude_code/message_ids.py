@@ -1,13 +1,19 @@
 """Claude Code's own IDs for imported messages and model events."""
 
 import json
-from bisect import bisect_left
-from collections.abc import Callable, Sequence
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Iterator, Sequence
 from logging import getLogger
 from typing import NamedTuple
 
 import mmh3
-from inspect_ai.event import Event, ModelEvent, SpanBeginEvent, SpanEndEvent
+from inspect_ai.event import (
+    Event,
+    ModelEvent,
+    SpanBeginEvent,
+    SpanEndEvent,
+    ToolEvent,
+)
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageTool,
@@ -19,6 +25,11 @@ from inspect_swe._claude_code._events.models import (
     AssistantEvent,
     BaseEvent,
     UserEvent,
+)
+
+from inspect_scout._transcript.messages import (
+    tool_event_has_result,
+    tool_event_message,
 )
 
 from .._message_ids import edit_id
@@ -44,6 +55,8 @@ def apply_source_ids(
     - The messages a user line adds (its text, then its tool results) take the
       line's `uuid`, with `-1`, `-2`, ... added after the first. One that
       matches no line takes its call's `uuid` plus its position.
+    - A tool event's `message_id` is the ID of the message with its result.
+      It stays `None` for a call the session has no result for.
 
     Events from nested agents are left alone; they get their IDs when their
     own conversation is loaded.
@@ -85,6 +98,9 @@ def apply_source_ids(
         seen.update(id(message) for message in event.input)
         if event.output.choices:
             seen.add(id(event.output.message))
+    _apply_tool_event_ids(
+        events, {id(event): index for event, (index, _) in pairs}, sources
+    )
 
 
 HashIds = Callable[[Sequence[ChatMessage] | ModelEvent], None]
@@ -116,6 +132,21 @@ def apply_source_ids_or_hash_ids(
         hash_ids = stable_message_ids()
         for event in _own_model_events(events):
             hash_ids(event)
+        # A model input's copy can differ from the event: Claude Code sends only
+        # the start of a large result.
+        sent = {
+            message.tool_call_id: message.id
+            for event in _own_model_events(events)
+            for message in event.input
+            if isinstance(message, ChatMessageTool)
+        }
+        for tool_event in _own_tool_events(events):
+            if tool_event.id in sent:
+                tool_event.message_id = sent[tool_event.id]
+            elif tool_event_has_result(tool_event):
+                result = tool_event_message(tool_event)
+                hash_ids([result])
+                tool_event.message_id = result.id
         return hash_ids
 
 
@@ -229,6 +260,32 @@ def _apply_input_ids(
             message.id = f"{event.uuid}-{position}"
 
 
+def _apply_tool_event_ids(
+    events: Sequence[Event], call_lines: dict[int, int], sources: list[_LineMessage]
+) -> None:
+    """Match each tool event to the line message with its result.
+
+    The converter makes a tool event when it reads the result's line, so that
+    line is the first with the call's ID after the line of the last model event
+    before the tool event.
+
+    Args:
+        events: The conversation's events.
+        call_lines: Line index of each of its model events, by `id()`.
+        sources: The messages its user lines add.
+    """
+    own = {id(event) for event in _own_tool_events(events)}
+    lines = [source.line for source in sources]
+    start = 0
+    for event in events:
+        if id(event) in call_lines:
+            start = bisect_right(lines, call_lines[id(event)])
+        elif isinstance(event, ToolEvent) and id(event) in own:
+            key = _tool_key(event.id)
+            later = (sources[i] for i in range(start, len(sources)))
+            event.message_id = next((s.id for s in later if s.key == key), None)
+
+
 def _message_key(message: ChatMessage) -> str | None:
     if isinstance(message, ChatMessageTool):
         return _tool_key(str(message.tool_call_id))
@@ -254,13 +311,28 @@ def _content_key(message: ChatMessage) -> str:
 
 def _own_model_events(events: Sequence[Event]) -> list[ModelEvent]:
     """Model events outside the spans of nested tools and agents."""
-    own: list[ModelEvent] = []
+    return [
+        event
+        for event, depth in _with_depth(events)
+        if depth == 0 and isinstance(event, ModelEvent)
+    ]
+
+
+def _own_tool_events(events: Sequence[Event]) -> list[ToolEvent]:
+    """Tool events of the conversation's own calls, each in its call's span."""
+    return [
+        event
+        for event, depth in _with_depth(events)
+        if depth == 1 and isinstance(event, ToolEvent)
+    ]
+
+
+def _with_depth(events: Sequence[Event]) -> Iterator[tuple[Event, int]]:
+    """Each event with the number of spans it is in."""
     depth = 0
     for event in events:
         if isinstance(event, SpanBeginEvent):
             depth += 1
         elif isinstance(event, SpanEndEvent):
             depth -= 1
-        elif depth == 0 and isinstance(event, ModelEvent):
-            own.append(event)
-    return own
+        yield event, depth

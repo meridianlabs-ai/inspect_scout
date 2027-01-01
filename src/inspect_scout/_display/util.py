@@ -96,7 +96,8 @@ def scan_config_str(spec: ScanSpec) -> str:
         exclude_none=True,
         exclude={
             "max_transcripts": batch_in_use
-            and spec.options.max_transcripts == DEFAULT_MAX_CONNECTIONS_BATCH
+            and spec.options.max_transcripts == DEFAULT_MAX_CONNECTIONS_BATCH,
+            "record_input": spec.options.record_input == "copy",
         },
     )
 

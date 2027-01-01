@@ -1,0 +1,119 @@
+{
+  "format": "scout-static-bundle",
+  "version": 1,
+  "generated_at": "2026-01-01T00:00:00+00:00",
+  "transcripts": {
+    "dir": "file:///transcripts",
+    "id_column": "transcript_id",
+    "row_count": 217,
+    "default_order": {
+      "column": "date",
+      "direction": "DESC"
+    },
+    "shards": [
+      {
+        "path": "transcripts/catalog/shard-0000.json.zst",
+        "row_count": 16,
+        "min": "2025-09-23 12:09:58+00:00",
+        "max": "2025-09-23 12:09:58+00:00"
+      },
+      {
+        "path": "transcripts/catalog/shard-0001.json.zst",
+        "row_count": 16,
+        "min": "2025-09-23 12:09:58+00:00",
+        "max": "2025-09-23 12:09:58+00:00"
+      },
+      {
+        "path": "transcripts/catalog/shard-0002.json.zst",
+        "row_count": 16,
+        "min": "2025-09-23 12:09:58+00:00",
+        "max": "2025-09-23 12:09:58+00:00"
+      },
+      {
+        "path": "transcripts/catalog/shard-0003.json.zst",
+        "row_count": 16,
+        "min": "2025-09-23 12:09:58+00:00",
+        "max": "2025-09-23 12:09:58+00:00"
+      },
+      {
+        "path": "transcripts/catalog/shard-0004.json.zst",
+        "row_count": 16,
+        "min": "2025-09-23 12:09:58+00:00",
+        "max": "2025-09-23 12:09:58+00:00"
+      },
+      {
+        "path": "transcripts/catalog/shard-0005.json.zst",
+        "row_count": 16,
+        "min": "2025-09-23 12:09:58+00:00",
+        "max": "2025-09-23 12:09:58+00:00"
+      },
+      {
+        "path": "transcripts/catalog/shard-0006.json.zst",
+        "row_count": 16,
+        "min": "2025-09-23 12:09:58+00:00",
+        "max": "2025-09-23 12:09:58+00:00"
+      },
+      {
+        "path": "transcripts/catalog/shard-0007.json.zst",
+        "row_count": 16,
+        "min": "2025-09-23 12:09:58+00:00",
+        "max": "2025-09-23 12:09:58+00:00"
+      },
+      {
+        "path": "transcripts/catalog/shard-0008.json.zst",
+        "row_count": 16,
+        "min": "2025-09-23 12:09:58+00:00",
+        "max": "2025-09-23 12:09:58+00:00"
+      },
+      {
+        "path": "transcripts/catalog/shard-0009.json.zst",
+        "row_count": 16,
+        "min": "2025-09-23 12:09:58+00:00",
+        "max": "2025-09-23 12:09:58+00:00"
+      },
+      {
+        "path": "transcripts/catalog/shard-0010.json.zst",
+        "row_count": 16,
+        "min": "2025-09-23 12:09:58+00:00",
+        "max": "2025-09-23 12:09:58+00:00"
+      },
+      {
+        "path": "transcripts/catalog/shard-0011.json.zst",
+        "row_count": 16,
+        "min": "2025-09-23 12:09:58+00:00",
+        "max": "2025-09-23 12:09:58+00:00"
+      },
+      {
+        "path": "transcripts/catalog/shard-0012.json.zst",
+        "row_count": 16,
+        "min": "2025-09-23 12:09:58+00:00",
+        "max": "2025-09-23 12:09:58+00:00"
+      },
+      {
+        "path": "transcripts/catalog/shard-0013.json.zst",
+        "row_count": 9,
+        "min": "2025-09-23 12:09:58+00:00",
+        "max": "2025-11-07 15:59:47+00:00"
+      }
+    ],
+    "column_values": "transcripts/columns.json"
+  },
+  "scans": {
+    "dir": "file:///scans",
+    "id_column": "scan_id",
+    "row_count": 12,
+    "default_order": {
+      "column": "timestamp",
+      "direction": "DESC"
+    },
+    "shards": [
+      {
+        "path": "scans/catalog/shard-0000.json.zst",
+        "row_count": 12,
+        "min": "2024-12-31T19:00:00-05:00",
+        "max": "2025-01-31T00:00:00.000500+00:00"
+      }
+    ],
+    "column_values": "scans/columns.json"
+  }
+}

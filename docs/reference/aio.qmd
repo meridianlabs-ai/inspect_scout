@@ -18,6 +18,7 @@ Normal usage of Scout (e.g. in a script or notebook) should prefer the correspon
 ### scan_results_df_async
 ### scan_results_arrow_async
 ### scan_results_batches_async
+### resolve_input_reference_async
 
 
 

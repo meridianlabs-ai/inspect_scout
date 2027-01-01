@@ -15,7 +15,7 @@ from inspect_scout._llm_scanner._reducer import (
     reduce_timeline_results,
 )
 from inspect_scout._llm_scanner.types import AnswerMultiLabel, AnswerStructured
-from inspect_scout._scanner.result import Reference, Result
+from inspect_scout._scanner.result import Reference, Result, as_resultset
 from pydantic import BaseModel, JsonValue
 
 # ---------------------------------------------------------------------------
@@ -201,6 +201,96 @@ class TestAny:
         r = await ResultReducer.any(results)
         assert r.value is True
         assert r.answer == "Yes"
+
+
+class TestAll:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("values", "expected"),
+        [
+            pytest.param([True, True], True, id="every_yes"),
+            pytest.param([True, False, True], False, id="one_no"),
+            pytest.param([False, False], False, id="every_no"),
+            pytest.param([True, None, 1.0], True, id="non_boolean_left_out"),
+            pytest.param([None, 1.0], False, id="no_boolean_answer"),
+            pytest.param([], False, id="empty"),
+        ],
+    )
+    async def test_all(self, values: list[JsonValue], expected: bool) -> None:
+        r = await ResultReducer.all([Result(value=v) for v in values])
+        assert r.value is expected
+        assert r.answer == ("Yes" if expected else "No")
+
+    @pytest.mark.asyncio
+    async def test_converted_yes_keeps_its_value(self) -> None:
+        positive = Result(value=0.0, parsed=True, answer="Yes")
+        result = await ResultReducer.all([positive, positive])
+        assert result.value == 0.0
+        assert result.parsed is True
+        assert result.answer == "Yes"
+
+    @pytest.mark.asyncio
+    async def test_converted_no_decides(self) -> None:
+        positive = Result(value=0.0, parsed=True, answer="Yes")
+        negative = Result(value=3.0, parsed=False, answer="No")
+        result = await ResultReducer.all([positive, negative, positive])
+        assert result.value == 3.0
+        assert result.parsed is False
+        assert result.answer == "No"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fallback_first", [False, True])
+    async def test_parsed_no_replaces_parse_failure(self, fallback_first: bool) -> None:
+        negative = Result(value=3.0, parsed=False, answer="No")
+        fallback = Result(value=False)
+        results = [fallback, negative] if fallback_first else [negative, fallback]
+        result = await ResultReducer.all(results)
+        assert result.value == 3.0
+        assert result.parsed is False
+        assert result.answer == "No"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("inner_fallback_first", [False, True])
+    @pytest.mark.parametrize("outer_fallback_first", [False, True])
+    async def test_nested_reduction_keeps_converted_no(
+        self, inner_fallback_first: bool, outer_fallback_first: bool
+    ) -> None:
+        negative = Result(value=3.0, parsed=False, answer="No")
+        inner_results = [Result(value=False), negative]
+        if not inner_fallback_first:
+            inner_results.reverse()
+        inner = await ResultReducer.all(inner_results)
+        outer_results = [Result(value=False), inner]
+        if not outer_fallback_first:
+            outer_results.reverse()
+        result = await ResultReducer.all(outer_results)
+        assert result.value == 3.0
+        assert result.parsed is False
+        assert result.answer == "No"
+
+    @pytest.mark.asyncio
+    async def test_first_converted_no_is_kept(self) -> None:
+        first = Result(value=3.0, parsed=False, answer="No")
+        second = Result(value=7.0, parsed=False, answer="No")
+        result = await ResultReducer.all([first, second])
+        assert result.value == 3.0
+        assert result.parsed is False
+
+    @pytest.mark.asyncio
+    async def test_first_converted_yes_is_kept(self) -> None:
+        first = Result(value=0.0, parsed=True, answer="Yes")
+        second = Result(value=5.0, parsed=True, answer="Yes")
+        result = await ResultReducer.all([Result(value=True), first, second])
+        assert result.value == 0.0
+        assert result.parsed is True
+
+    @pytest.mark.asyncio
+    async def test_parse_failure_counts_as_no(self) -> None:
+        positive = Result(value=0.0, parsed=True, answer="Yes")
+        result = await ResultReducer.all([positive, Result(value=False)])
+        assert result.value is False
+        assert result.parsed is None
+        assert result.answer == "No"
 
 
 # ---------------------------------------------------------------------------
@@ -793,42 +883,79 @@ class TestAggregateResults:
         assert [e["value"] for e in entries] == [True, False]
 
     @pytest.mark.anyio
-    async def test_resultset_answer_returns_as_resultset(self) -> None:
-        """Resultset-shaped answer keeps each segment as its own entry."""
-        r1 = Result(value=[{"label": "a"}], answer="a")
-        r2 = Result(value=[{"label": "b"}], answer="b")
-        answer = AnswerStructured(type=list[_Finding])
+    @pytest.mark.parametrize(
+        ("timeline", "span_ids"),
+        [
+            (False, [None, None, None, None]),
+            (True, ["span-a", "span-a", "span-b", "span-b"]),
+        ],
+    )
+    async def test_resultset_answer_joins_segment_findings(
+        self, timeline: bool, span_ids: list[str | None]
+    ) -> None:
+        """Each segment's findings join one single-level resultset, unreduced.
+
+        Labeled groups stay intact and the segments' metadata is kept.
+        """
+        cite = Reference(type="message", cite="[M1]", id="m1")
+        stop = {"stop_reason": "tool_calls"}
+        segments = [
+            as_resultset(
+                [
+                    Result(value=True, label="a", explanation="x", references=[cite]),
+                    Result(value=None, label="b"),
+                ]
+            ).model_copy(update={"metadata": stop}),
+            as_resultset([]),
+            as_resultset([Result(value=True, label="a")]),
+            as_resultset([Result(value=True, label="inside")]).model_copy(
+                update={"label": "group"}
+            ),
+        ]
 
         out = await aggregate_results(
-            results=[(None, r1), (None, r2)],
-            timeline=False,
-            answer=answer,
+            results=list(zip(span_ids, segments, strict=True)),
+            timeline=timeline,
+            answer=AnswerStructured(type=list[_Finding]),
             reducer=None,
         )
 
         assert out.type == "resultset"
         assert isinstance(out.value, list)
-        assert len(out.value) == 2
+        entries = [
+            Result.model_validate({"value": None, **e})
+            for e in out.value
+            if isinstance(e, dict)
+        ]
+        assert [(e.label, e.type) for e in entries] == [
+            ("a", None),
+            ("b", None),
+            ("a", None),
+            ("group", "resultset"),
+        ]
+        assert [e.value for e in entries[:3]] == [True, None, True]
+        assert entries[0].explanation == "x"
+        assert entries[0].references == [cite]
+        assert out.metadata == stop
 
     @pytest.mark.anyio
-    async def test_timeline_resultset_answer_stays_disaggregated(self) -> None:
-        """Timeline + resultset answer: still as_resultset; no within-span reduction."""
-        r1 = Result(value=[{"label": "a"}], answer="a")
-        r2 = Result(value=[{"label": "b"}], answer="b")
-        answer = AnswerStructured(type=list[_Finding])
+    async def test_resultset_answer_joins_segment_parsed(self) -> None:
+        """The joined resultset's parsed models are the segments' in order."""
+        segments = [
+            as_resultset([Result(value=True, label=label)]).model_copy(
+                update={"parsed": [_Finding(label=label)]}
+            )
+            for label in ("a", "b")
+        ]
 
-        # Two chunks of the SAME span — they should NOT be reduced (because
-        # the answer is a list[Model]) and the resultset keeps both entries.
         out = await aggregate_results(
-            results=[("span-a", r1), ("span-a", r2)],
-            timeline=True,
-            answer=answer,
+            results=[(None, segment) for segment in segments],
+            timeline=False,
+            answer=AnswerStructured(type=list[_Finding]),
             reducer=None,
         )
 
-        assert out.type == "resultset"
-        assert isinstance(out.value, list)
-        assert len(out.value) == 2
+        assert out.parsed == [_Finding(label="a"), _Finding(label="b")]
 
     @pytest.mark.anyio
     async def test_plain_multi_segment_uses_reducer(self) -> None:

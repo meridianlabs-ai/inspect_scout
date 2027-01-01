@@ -321,7 +321,7 @@ def test_nested_json_fields() -> None:
 
     # DuckDB - uses json_extract_string with type casting
     sql, params = condition_as_sql(condition, "duckdb")
-    assert sql == "(json_extract_string(\"config\", '$.nested.value'))::BIGINT > ?"
+    assert sql == "(json_extract_string(\"config\", '$.nested.value'))::DOUBLE > ?"
     assert params == [10]
 
 

@@ -14,6 +14,7 @@ from ._api_v2_search import create_search_router
 from ._api_v2_topics import create_topics_router
 from ._api_v2_transcripts import create_transcripts_router
 from ._api_v2_validations import create_validation_router
+from ._input_reference import InputReferenceResolver
 from .types import ViewConfig
 
 API_VERSION = "2.0.0-alpha"
@@ -23,11 +24,15 @@ def v2_api_app(
     view_config: ViewConfig | None = None,
     streaming_batch_size: int = 1024,
     dist_path: PathlibPath | None = None,
+    input_reference_resolver: InputReferenceResolver | None = None,
 ) -> FastAPI:
     """Create V2 API FastAPI app.
 
     WARNING: This is an ALPHA API. Expect breaking changes without notice.
     Do not depend on this API for production use.
+
+    Without `input_reference_resolver`, reference inputs stay empty with a
+    `not_resolved` error. Hosts must authorize each source before reading it.
     """
     view_config = view_config or ViewConfig()
 
@@ -46,7 +51,12 @@ def v2_api_app(
     app.include_router(create_dist_router(dist_path=dist_path))
     app.include_router(create_topics_router())
     app.include_router(create_transcripts_router())
-    app.include_router(create_scans_router(streaming_batch_size=streaming_batch_size))
+    app.include_router(
+        create_scans_router(
+            streaming_batch_size=streaming_batch_size,
+            input_reference_resolver=input_reference_resolver,
+        )
+    )
     app.include_router(create_scanners_router())
     app.include_router(create_validation_router(PathlibPath.cwd()))
     app.include_router(create_search_router())

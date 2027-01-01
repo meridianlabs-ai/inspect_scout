@@ -2,16 +2,16 @@
 
 import json
 from pathlib import Path
-from typing import Any, AsyncIterator, Literal
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal
 
 import pyarrow as pa
 import pytest
 import pytest_asyncio
 from inspect_ai.event._event import Event
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageUser
+from inspect_scout import Transcripts, transcripts_db, transcripts_from
 from inspect_scout import columns as c
-from inspect_scout import transcripts_db, transcripts_from
-from inspect_scout._query import Query
+from inspect_scout._query import Condition, Query
 from inspect_scout._query.order_by import OrderBy
 from inspect_scout._transcript.database.parquet import (
     PARQUET_TRANSCRIPTS_GLOB,
@@ -493,6 +493,31 @@ async def test_shuffle_deterministic(populated_db: ParquetTranscriptsDB) -> None
     assert results1 != results3  # Shuffled vs ordered should differ
 
 
+async def _count(db: ParquetTranscriptsDB, info: TranscriptInfo) -> None:
+    await db.count()
+
+
+async def _read(db: ParquetTranscriptsDB, info: TranscriptInfo) -> None:
+    await db.read(info, TranscriptContent(messages="all"))
+
+
+async def _read_messages_events(db: ParquetTranscriptsDB, info: TranscriptInfo) -> None:
+    await db.read_messages_events(info)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", [_count, _read, _read_messages_events])
+async def test_shuffle_after_single_row_read(
+    populated_db: ParquetTranscriptsDB,
+    operation: Callable[[ParquetTranscriptsDB, TranscriptInfo], Awaitable[None]],
+) -> None:
+    """A shuffled query works after a read that fetches one row."""
+    info = [info async for info in populated_db.select(Query(limit=1))][0]
+    await operation(populated_db, info)
+    ids = await populated_db.transcript_ids(Query(shuffle=42))
+    assert len(ids) == 20
+
+
 @pytest.mark.asyncio
 async def test_order_by_empty_results(populated_db: ParquetTranscriptsDB) -> None:
     """Test order_by on empty result set."""
@@ -661,6 +686,74 @@ async def test_arbitrary_metadata(parquet_db: ParquetTranscriptsDB) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "condition,expected",
+    [
+        pytest.param(c["scores.value"] < 1, {"0.4", "0.886"}, id="lt"),
+        pytest.param(c["scores.value"] <= 1, {"0.4", "0.886", "1"}, id="le"),
+        pytest.param(c["scores.value"] > 1, {"1.2"}, id="gt"),
+        pytest.param(c["scores.value"] >= 1, {"1", "1.2"}, id="ge"),
+        pytest.param(c["scores.value"] == 1, {"1"}, id="eq"),
+        pytest.param(c["scores.value"] != 1, {"0.4", "0.886", "1.2"}, id="ne"),
+        pytest.param(c["scores.value"].in_([0, 1]), {"1"}, id="in"),
+        pytest.param(c["scores.value"].in_([1, 0.4]), {"0.4", "1"}, id="in-mixed"),
+        pytest.param(
+            c["scores.value"].not_in([0, 1]), {"0.4", "0.886", "1.2"}, id="not-in"
+        ),
+        pytest.param(
+            c["scores.value"].between(0, 1), {"0.4", "0.886", "1"}, id="between"
+        ),
+        pytest.param(
+            c["scores.value"].between(1, 1.5), {"1", "1.2"}, id="between-mixed"
+        ),
+        pytest.param(c["scores.value"].not_between(0, 1), {"1.2"}, id="not-between"),
+        pytest.param(
+            c["scores.value"].not_between(1, 1.5),
+            {"0.4", "0.886"},
+            id="not-between-mixed",
+        ),
+    ],
+)
+async def test_integer_filter_on_decimal_json_field(
+    parquet_db: ParquetTranscriptsDB, condition: Condition, expected: set[str]
+) -> None:
+    """Whole-number filters compare with the stored decimal, not a rounded copy."""
+    await parquet_db.insert(
+        [
+            create_sample_transcript(id=str(v), metadata={"scores": {"value": v}})
+            for v in (0.4, 0.886, 1, 1.2)
+        ]
+    )
+
+    results = [info async for info in parquet_db.select(Query(where=[condition]))]
+
+    assert {info.transcript_id for info in results} == expected
+
+
+@pytest.mark.asyncio
+async def test_large_integer_json_filter_is_exact(
+    parquet_db: ParquetTranscriptsDB,
+) -> None:
+    """Neighbouring integers beyond 2**53 share a DOUBLE and must stay distinct."""
+    values = [2**53 - 1, 2**53, 2**53 + 1]
+    await parquet_db.insert(
+        [
+            create_sample_transcript(id=str(v), metadata={"run": {"seed": v}})
+            for v in values
+        ]
+    )
+
+    async def ids(condition: Condition) -> set[str]:
+        query = Query(where=[condition])
+        return {info.transcript_id async for info in parquet_db.select(query)}
+
+    for value in values:
+        assert await ids(c["run.seed"] == value) == {str(value)}
+    assert await ids(c["run.seed"] > 2**53) == {str(2**53 + 1)}
+    assert await ids(c["run.seed"].in_([1, 2**53 + 1])) == {str(2**53 + 1)}
+
+
+@pytest.mark.asyncio
 async def test_null_handling(parquet_db: ParquetTranscriptsDB) -> None:
     """Test nullable metadata fields."""
     transcripts = [
@@ -745,6 +838,23 @@ async def test_shuffle_method(test_location: Path) -> None:
 
     # Should be same order
     assert results1 == results2
+
+
+@pytest.mark.asyncio
+async def test_shuffle_method_seed_zero(test_location: Path) -> None:
+    """Test .shuffle(0) gives the same order as .shuffle()."""
+    async with transcripts_db(str(test_location)) as db:
+        await db.insert(create_test_transcripts(10))
+    transcripts = transcripts_from(str(test_location))
+
+    async def ids(source: Transcripts) -> list[str]:
+        async with source.reader() as reader:
+            return [info.transcript_id async for info in reader.index()]
+
+    unshuffled = await ids(transcripts)
+    assert await ids(transcripts.shuffle(0)) == await ids(transcripts.shuffle())
+    assert await ids(transcripts.shuffle(0)) != unshuffled
+    assert await ids(transcripts.shuffle(False)) == unshuffled
 
 
 # Edge Cases & Error Handling
@@ -1115,8 +1225,17 @@ async def test_indexed_database_isolation(test_location: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_file_uri_discovery(test_location: Path) -> None:
-    """Test that parquet files are discovered when location is a file: URI."""
+@pytest.mark.parametrize("form", ["file:///", "file:/", "~/"])
+async def test_file_uri_discovery(
+    test_location: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    form: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Parquet files are discovered and read when the location is a URI or ~ path."""
+    monkeypatch.setenv("HOME", str(test_location.parent))
+    # A literal "~" directory left in the working tree can mask a failed lookup.
+    monkeypatch.chdir(test_location.parent)
     # Create and populate database using regular path
     db = ParquetTranscriptsDB(str(test_location))
     await db.connect()
@@ -1126,12 +1245,17 @@ async def test_file_uri_discovery(test_location: Path) -> None:
     await db.insert(transcripts)
     await db.disconnect()
 
-    # Now create a new database using file: URI
-    file_uri = test_location.as_uri()  # Converts to file:///path/to/dir
-    db_uri = ParquetTranscriptsDB(file_uri, read_only=True)
+    location = {
+        "file:///": test_location.as_uri(),
+        "file:/": f"file:{test_location}",
+        "~/": f"~/{test_location.name}",
+    }[form]
+    db_uri = ParquetTranscriptsDB(location, read_only=True)
     await db_uri.connect()
 
     try:
+        assert not (test_location.parent / "~").exists()
+        assert "Index is stale" not in caplog.text
         # Should discover and read all transcripts
         transcript_ids = await db_uri.transcript_ids(Query())
         assert len(transcript_ids) == 3
@@ -1141,8 +1265,40 @@ async def test_file_uri_discovery(test_location: Path) -> None:
             TranscriptContent(messages="all", events="all"),
         )
         assert transcript.messages
+        content = await db_uri.read_messages_events(info)
+        async with content.data as data:
+            assert b"".join([chunk async for chunk in data])
     finally:
         await db_uri.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arrow", [False, True])
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_session_id_with_double_colon(
+    test_location: Path, arrow: bool, read_only: bool
+) -> None:
+    """A session id containing "::" is part of the file name, not a protocol."""
+    db = ParquetTranscriptsDB(str(test_location))
+    await db.connect()
+    await db.insert(
+        create_record_batch_reader(["t1"])
+        if arrow
+        else [create_sample_transcript(id="t1")],
+        session_id="batch::draft::v2",
+    )
+    await db.disconnect()
+
+    reopened = ParquetTranscriptsDB(str(test_location), read_only=read_only)
+    await reopened.connect()
+    try:
+        [info] = [item async for item in reopened.select(Query())]
+        await reopened.read(info, TranscriptContent(messages="all", events="all"))
+        content = await reopened.read_messages_events(info)
+        async with content.data as data:
+            assert b"".join([chunk async for chunk in data])
+    finally:
+        await reopened.disconnect()
 
 
 # RecordBatchReader Tests
@@ -2262,3 +2418,21 @@ async def test_pool_dedup_content_size_includes_pools(
     assert size >= streamed_size * 0.9, (
         f"Content size {size} omits pool data (streamed {streamed_size} bytes)"
     )
+
+
+@pytest.mark.asyncio
+async def test_stream_external_messages_only(tmp_path: Path) -> None:
+    import pyarrow.parquet as pq
+
+    messages = '[{"role":"user","content":"こんにちは"}]'
+    pq.write_table(
+        pa.table({"transcript_id": ["one"], "messages": [messages]}),
+        tmp_path / "external.parquet",
+    )
+    async with ParquetTranscriptsDB(str(tmp_path), read_only=True) as db:
+        [info] = [item async for item in db.select()]
+        content = await db.read_messages_events(info)
+    assert content.uncompressed_size == len(messages.encode())
+    result = await _consume_messages_events(content)
+    assert result["messages"] == json.loads(messages)
+    assert result["events"] == []

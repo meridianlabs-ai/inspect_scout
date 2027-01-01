@@ -2,7 +2,7 @@ from datetime import datetime
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Type
 
-from inspect_ai.model import GenerateConfig
+from inspect_ai.model._generate_config import GenerateConfigForLog
 from inspect_ai.model._model_config import ModelConfig
 from pydantic import (
     BaseModel,
@@ -84,6 +84,13 @@ class ScanOptions(BaseModel):
     When None (the default) results are only written to the scan location
     when the scan completes (or is interrupted).
     """
+
+    record_input: Literal["copy", "reference"] = Field(default="copy")
+    """How a transcript input is recorded in results: a self-contained copy
+    (default), or a reference to the source transcript, which
+    `resolve_input_reference()` reads back. Inputs other than a transcript,
+    and a transcript yielded by a custom loader, are copied in either mode. A
+    reference scan also thins the transcript metadata every row records."""
 
 
 class TranscriptField(TypedDict, total=False):
@@ -188,8 +195,8 @@ class ScanSpec(BaseModel):
     model: ModelConfig | None = Field(default=None)
     """Model used for eval."""
 
-    generate_config: GenerateConfig | None = Field(default=None)
-    """Effective scan-level generate config for model calls."""
+    generate_config: GenerateConfigForLog | None = Field(default=None)
+    """Effective scan-level generate config for model calls (serialized with credentials redacted)."""
 
     model_roles: dict[str, ModelConfig | list[ModelConfig]] | None = Field(default=None)
     """Model roles."""

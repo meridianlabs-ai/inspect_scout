@@ -1,0 +1,98 @@
+{
+  "scan_id": [
+    "scan-000",
+    "scan-001",
+    "scan-002",
+    "scan-003",
+    "scan-004",
+    "scan-005",
+    "scan-006",
+    "scan-007",
+    "scan-008",
+    "scan-009",
+    "scan-010",
+    "scan-011"
+  ],
+  "scan_name": [
+    "alpha",
+    "beta",
+    "~tilde",
+    "Ålpha",
+    "😀"
+  ],
+  "scan_file": [
+    null
+  ],
+  "timestamp": [
+    "2024-12-31T19:00:00-05:00",
+    "2025-01-01T00:00:00+00:00",
+    "2025-01-01T00:00:01+00:00",
+    "2025-01-01T05:00:00+05:00",
+    "2025-01-31T00:00:00.000500+00:00"
+  ],
+  "metadata": [
+    null
+  ],
+  "scan_args": [
+    null
+  ],
+  "location": [
+    "/scans/nested/scan_id=scan-001",
+    "/scans/nested/scan_id=scan-003",
+    "/scans/nested/scan_id=scan-005",
+    "/scans/nested/scan_id=scan-007",
+    "/scans/nested/scan_id=scan-009",
+    "/scans/nested/scan_id=scan-011",
+    "/scans/scan_id=scan-000",
+    "/scans/scan_id=scan-002",
+    "/scans/scan_id=scan-004",
+    "/scans/scan_id=scan-006",
+    "/scans/scan_id=scan-008",
+    "/scans/scan_id=scan-010"
+  ],
+  "status": [
+    "complete",
+    "incomplete"
+  ],
+  "scanners": [
+    "deception",
+    "refusal",
+    "refusal,deception"
+  ],
+  "model": [
+    null,
+    "anthropic/Claude-É",
+    "mockllm/model",
+    "openai/gpt-4o"
+  ],
+  "tags": [
+    "",
+    "x",
+    "x,y",
+    "É"
+  ],
+  "revision_version": [
+    null
+  ],
+  "revision_commit": [
+    null
+  ],
+  "revision_origin": [
+    null
+  ],
+  "total_results": [
+    0
+  ],
+  "total_errors": [
+    0
+  ],
+  "total_tokens": [
+    0
+  ],
+  "active_completion_pct": [
+    null
+  ],
+  "transcript_count": [
+    0
+  ]
+}

@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import anyio
 import pyarrow.ipc as pa_ipc
@@ -31,6 +31,7 @@ from .._query import Query, ScalarValue
 from .._query.order_by import OrderBy
 from .._recorder.active_scans_store import ActiveScanInfo, active_scans_store
 from .._recorder.factory import scan_recorder_for_location
+from .._recorder.recorder import ScanResultsDF
 from .._scanjob_config import ScanJobConfig
 from .._scanjobs import scan_jobs_view
 from .._scanresults import scan_results_arrow_async, scan_results_df_async
@@ -43,6 +44,7 @@ from ._api_v2_types import (
     ScansResponse,
     ScanStatus,
 )
+from ._input_reference import InputReferenceResolver, InputReferenceUnavailable
 from ._pagination_helpers import build_pagination_context
 from ._server_common import InspectPydanticJSONResponse, decode_base64url
 from .invalidationTopics import notify_topics
@@ -50,6 +52,44 @@ from .invalidationTopics import notify_topics
 # Scan result columns that are stored as pre-serialized JSON strings in
 # parquet, in addition to the transcript-level JSON_COLUMNS.
 _SCAN_JSON_COLUMNS = frozenset(JSON_COLUMNS) | {"scan_events", "input_data"}
+
+_REFERENCE_COLUMNS = [
+    "input_storage",
+    "transcript_id",
+    "transcript_source_uri",
+    "transcript_task_id",
+    "transcript_task_repeat",
+    "input_content",
+]
+
+
+def encode_scan_row_json(row: dict[str, Any]) -> str:
+    """Encode scan result columns as a JSON object.
+
+    Columns in ``_SCAN_JSON_COLUMNS`` are pre-serialized JSON strings in
+    parquet and are embedded raw to avoid double-encoding; other columns
+    are serialized with ``json.dumps()``.
+    """
+    parts: list[str] = []
+    for col, value in row.items():
+        if value is None:
+            serialized = "null"
+        elif col in _SCAN_JSON_COLUMNS and isinstance(value, str) and value:
+            serialized = value
+        else:
+            serialized = json.dumps(value)
+        parts.append(json.dumps(col) + ":" + serialized)
+    return "{" + ",".join(parts) + "}"
+
+
+def strip_transcripts_data(status: ScanResultsDF) -> ScanResultsDF:
+    """Drop the inline transcripts data from a scan status before serving it."""
+    if status.spec.transcripts:
+        status.spec.transcripts = status.spec.transcripts.model_copy(
+            update={"data": None}
+        )
+    return status
+
 
 # TODO: temporary simulation tracking currently running scans (by location path)
 _running_scans: set[str] = set()
@@ -82,11 +122,13 @@ def _build_scan_zip(scan_path: UPath) -> Response:
 
 def create_scans_router(
     streaming_batch_size: int = 1024,
+    input_reference_resolver: InputReferenceResolver | None = None,
 ) -> APIRouter:
     """Create scans API router.
 
     Args:
         streaming_batch_size: Batch size for Arrow IPC streaming.
+        input_reference_resolver: Optional host resolver for reference inputs.
 
     Returns:
         Configured APIRouter with scans endpoints.
@@ -244,14 +286,7 @@ def create_scans_router(
                 str(scan_path), rows="transcripts"
             )
 
-            if recorder_status_with_df.spec.transcripts:
-                recorder_status_with_df.spec.transcripts = (
-                    recorder_status_with_df.spec.transcripts.model_copy(
-                        update={"data": None}
-                    )
-                )
-
-            return recorder_status_with_df
+            return strip_transcripts_data(recorder_status_with_df)
         except FileNotFoundError as err:
             raise HTTPException(
                 status_code=HTTP_404_NOT_FOUND,
@@ -324,6 +359,7 @@ def create_scans_router(
         "Repeat the `column` query parameter for each column.",
     )
     async def scanner_row(
+        request: Request,
         dir: str = Path(description="Scans directory (base64url-encoded)"),
         scan: str = Path(description="Scan path (base64url-encoded)"),
         scanner: str = Path(description="Scanner name"),
@@ -338,6 +374,9 @@ def create_scans_router(
         Columns in ``JSON_COLUMNS`` are pre-serialized JSON strings in
         parquet — embedded raw in the response without re-encoding.
         All other columns are serialized with ``json.dumps()``.
+
+        A reference row's failure to resolve is reported in ``input_error``
+        rather than as an error status, so the other columns still arrive.
         """
         if not column:
             raise HTTPException(
@@ -357,29 +396,47 @@ def create_scans_router(
                 detail=f"Scanner '{scanner}' not found in scan results",
             )
 
+        resolve_input = "input" in requested or "input_data" in requested
+        fetch = (
+            list(dict.fromkeys(requested + _REFERENCE_COLUMNS))
+            if resolve_input
+            else requested
+        )
         try:
-            row = result.get_fields(scanner, "uuid", uuid, requested)
+            row = await anyio.to_thread.run_sync(
+                result.get_fields, scanner, "uuid", uuid, fetch
+            )
         except (KeyError, ValueError) as err:
             raise HTTPException(
                 status_code=HTTP_404_NOT_FOUND,
                 detail=f"No row found for uuid: {uuid}",
             ) from err
 
-        # Build JSON manually: columns in JSON_COLUMNS are pre-serialized
-        # JSON strings in parquet and are embedded raw to avoid double-encoding.
-        parts: list[str] = []
-        for col in requested:
-            value = row[col]
-            if value is None:
-                serialized = "null"
-            elif col in _SCAN_JSON_COLUMNS and isinstance(value, str) and value:
-                serialized = value
+        values = {col: row[col] for col in requested}
+        if resolve_input and row.get("input_storage") == "reference":
+            # A refusal must never expose stale inline values in a reference row.
+            resolved = None
+            if input_reference_resolver is None:
+                values["input_error"] = {
+                    "reason": "not_resolved",
+                    "message": "This result's input is stored by reference, "
+                    "and this server does not resolve references.",
+                }
             else:
-                serialized = json.dumps(value)
-            parts.append(json.dumps(col) + ":" + serialized)
+                reference = {key: row[key] for key in _REFERENCE_COLUMNS}
+                try:
+                    resolved = await input_reference_resolver(
+                        request, reference, result.spec.transcripts
+                    )
+                except InputReferenceUnavailable as ex:
+                    values["input_error"] = {"reason": ex.reason, "message": ex.message}
+            if "input" in values:
+                values["input"] = resolved.input if resolved else None
+            if "input_data" in values:
+                values["input_data"] = resolved.input_data if resolved else None
 
         return Response(
-            content="{" + ",".join(parts) + "}",
+            content=encode_scan_row_json(values),
             media_type="application/json",
         )
 
@@ -425,7 +482,7 @@ def create_scans_router(
 
 def _build_scans_cursor(
     row: ScanRow,
-    order_columns: list[OrderBy],
+    order_columns: Sequence[OrderBy],
 ) -> dict[str, Any]:
     """Build cursor from ScanRow using sort columns."""
     cursor: dict[str, Any] = {}

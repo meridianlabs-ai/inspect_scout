@@ -16,9 +16,13 @@ See: https://stackoverflow.com/questions/75270606
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import multiprocessing
 import signal
+import sys
 import time
+import traceback
 from multiprocessing.context import SpawnProcess
 from types import FrameType
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -27,10 +31,6 @@ import anyio
 from anyio import create_task_group
 from inspect_ai.model._generate_config import active_generate_config
 from inspect_ai.model._model import active_model, model_roles
-from inspect_ai.model._model_config import (
-    model_roles_to_model_roles_config,
-    model_to_model_config,
-)
 from inspect_ai.util._anyio import inner_exception
 from inspect_ai.util._concurrency import init_concurrency
 
@@ -52,10 +52,11 @@ from ._mp_common import (
     WorkerReady,
     get_log_level,
     get_plugin_directory,
+    model_roles_to_worker_model_roles_config,
+    model_to_worker_model_config,
     run_sync_on_thread,
 )
 from ._mp_error import WorkerProcessError
-from ._mp_logging import find_inspect_log_handler
 from ._mp_registry import ParentSemaphoreRegistry
 from ._mp_shutdown import shutdown_subprocesses
 from .common import (
@@ -180,8 +181,6 @@ def multi_process_strategy(
             # when it receives SemaphoreRequest from children
             init_concurrency(parent_registry)
 
-            inspect_log_handler = find_inspect_log_handler()
-
             # Block SIGINT before creating processes - workers will inherit SIG_IGN
             original_sigint_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
 
@@ -205,8 +204,8 @@ def multi_process_strategy(
                 semaphore_condition=parent_registry.sync_manager_condition,
                 plugin_dir=get_plugin_directory(),
                 log_level=get_log_level(),
-                model_config=model_to_model_config(active_model()),  # type: ignore[arg-type]
-                model_roles=model_roles_to_model_roles_config(model_roles()),
+                model_config=model_to_worker_model_config(active_model()),  # type: ignore[arg-type]
+                model_roles=model_roles_to_worker_model_roles_config(model_roles()),
                 generate_config=active_generate_config(),
             )
 
@@ -293,7 +292,17 @@ def multi_process_strategy(
                                 update_metrics(sum_metrics(all_metrics.values()))
 
                         case LoggingItem(record):
-                            inspect_log_handler.emit(record)
+                            # Through the logger, so the application's handlers see
+                            # a worker's records too.
+                            try:
+                                logging.getLogger(record.name).handle(record)
+                            except Exception:
+                                # A failing handler or filter must not end the scan.
+                                # The record is lost for it and the handlers after it.
+                                if logging.raiseExceptions and sys.stderr:
+                                    # Nor must a stderr that cannot be written to.
+                                    with contextlib.suppress(Exception):
+                                        traceback.print_exc()
 
                         case SemaphoreRequest(name, concurrency, visible):
                             # Use parent registry to create and register semaphore

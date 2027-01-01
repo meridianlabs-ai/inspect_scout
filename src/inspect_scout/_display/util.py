@@ -87,13 +87,17 @@ def scan_config_str(spec: ScanSpec) -> str:
         if is_model_dict(value):
             scan_args[key] = value["model"]
 
-    batch_in_use = spec.model.config.batch is not None if spec.model else False
+    generate_config = spec.generate_config
+    batch_in_use = (
+        generate_config.batch is not None if generate_config else False
+    ) or (spec.model.config.batch is not None if spec.model else False)
 
     scan_options = spec.options.model_dump(
         exclude_none=True,
         exclude={
             "max_transcripts": batch_in_use
-            and spec.options.max_transcripts == DEFAULT_MAX_CONNECTIONS_BATCH
+            and spec.options.max_transcripts == DEFAULT_MAX_CONNECTIONS_BATCH,
+            "record_input": spec.options.record_input == "copy",
         },
     )
 
@@ -106,6 +110,11 @@ def scan_config_str(spec: ScanSpec) -> str:
             )
         )
         config["model"] = spec.model.model
+
+    if generate_config is not None:
+        config = config | generate_config.model_dump(
+            exclude_none=True, exclude={"max_connections": batch_in_use}
+        )
 
     if spec.tags:
         config["tags"] = ",".join(spec.tags)

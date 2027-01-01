@@ -38,8 +38,8 @@ if TYPE_CHECKING:
         ParseFunctionResult,
         ParseJob,
         ReaderCMFactory,
+        ScanFunction,
         ScanMetrics,
-        ScannerJob,
     )
 
 
@@ -66,7 +66,10 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 import io
+from inspect import isgenerator
+from typing import Iterator
 
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model import get_model
 from inspect_ai.model._model import Model
 from inspect_ai.model._model_config import model_to_model_config
@@ -82,9 +85,49 @@ def _reconstruct_model(config: ModelConfig) -> Model:
     )
 
 
+def model_to_worker_model_config(model: Model) -> ModelConfig:
+    """ModelConfig that rebuilds a Model in a worker process.
+
+    `model_to_model_config()` leaves out `api_key` and `aws_*` args, since it
+    also feeds the saved scan spec. A worker needs them, or the model falls back
+    to the provider's default credentials. Only for data pickled to a worker.
+    """
+    config = model_to_model_config(model)
+    auth = {
+        k: v
+        for k, v in model.model_args.items()
+        if k == "api_key" or k.startswith("aws_")
+    }
+    # the key passed to get_model(), not one read from the environment
+    if model.api.initial_api_key is not None:
+        auth["api_key"] = model.api.initial_api_key
+    for name, value in auth.items():
+        # can't be pickled, and a worker without it would use other credentials
+        if isgenerator(value) or isinstance(value, Iterator):
+            raise PrerequisiteError(
+                f"Model arg '{name}' of {model} is a generator or iterator, which "
+                "can't be passed to scan worker processes. Use max_processes=1."
+            )
+    return config.model_copy(update={"args": {**config.args, **auth}})
+
+
+def model_roles_to_worker_model_roles_config(
+    model_roles: dict[str, Model | list[Model]] | None,
+) -> dict[str, ModelConfig | list[ModelConfig]] | None:
+    """`model_to_worker_model_config()` for each model role."""
+    if model_roles is None:
+        return None
+    return {
+        role: [model_to_worker_model_config(m) for m in models]
+        if isinstance(models, list)
+        else model_to_worker_model_config(models)
+        for role, models in model_roles.items()
+    }
+
+
 def _reduce_model(model: Model) -> tuple[Callable[..., Any], tuple[ModelConfig]]:
     """Reduce a Model to picklable ModelConfig for cloudpickle serialization."""
-    return (_reconstruct_model, (model_to_model_config(model),))
+    return (_reconstruct_model, (model_to_worker_model_config(model),))
 
 
 class ScoutPickler(cloudpickle.Pickler):  # type: ignore[misc]
@@ -127,6 +170,7 @@ class DillCallable:
             func: The callable to wrap (can be closure, lambda, etc)
         """
         self._pickled_func: bytes = scout_dumps(func)
+        self._func: Callable[..., Any] | None = None
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Call the wrapped function.
@@ -138,8 +182,10 @@ class DillCallable:
         Returns:
             Result from calling the wrapped function
         """
-        func = cloudpickle.loads(self._pickled_func)
-        return func(*args, **kwargs)
+        # Cached: a worker calls this for every transcript.
+        if self._func is None:
+            self._func = cloudpickle.loads(self._pickled_func)
+        return self._func(*args, **kwargs)
 
     def __getstate__(self) -> bytes:
         """Get state for pickling.
@@ -156,6 +202,7 @@ class DillCallable:
             state: Pickled function bytes
         """
         self._pickled_func = state
+        self._func = None
 
 
 @dataclass(frozen=True)
@@ -263,8 +310,8 @@ class IPCContext:
     ]
     """Function that executes a parse job yielding scanner jobs."""
 
-    scan_function: Callable[[ScannerJob], Awaitable[list[ResultReport]]]
-    """Function that executes a scanner job and returns results."""
+    scan_function: ScanFunction
+    """Function that pulls a scanner job's loader items, one `LoaderItemJob` each."""
 
     reader_cm_factory: ReaderCMFactory
     """Factory that yields a context-managed `TranscriptsReader` for this worker."""

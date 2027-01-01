@@ -24,6 +24,7 @@ inspect-docs:
     - text: "Scanners"
       menu:
         - href: llm_scanner.qmd
+        - href: multi_scanner.qmd
         - href: grep_scanner.qmd
         - href: custom_scanner.qmd
         - href: scanner_tools.qmd

@@ -54,7 +54,7 @@ The **Validation** pane provides a top level view of all validation sets as well
 
 ![](images/validation-pane.png){.border}
 
-Use the validation pane to review and edit validation cases, manage [splits](#validation-splits), or copy and move validation cases between validation sets.
+Use the validation pane to review and edit validation cases, manage [splits](validation.qmd#validation-splits), or copy and move validation cases between validation sets.
 
 ### Validation Files {#validation-files}
 
@@ -71,7 +71,7 @@ If you are editing validation files directly you will need a way to discover tra
 
 ![](images/transcript-uuid-copy.png){.border}
 
-See the [File Formats](#file-formats) section below for complete details on validation set files.
+See [File Formats](validation.qmd#file-formats) for complete details on validation set files.
 
 ## Scanning
 
@@ -139,6 +139,8 @@ Validation results are reported using four standard classification metrics:
 | **F1** | Harmonic mean of precision and recall. Useful when you need to balance both concerns. |
 
 : {tbl-colwidths="[20,80]"}
+
+A validation case whose scan raised (a judge error, or a refusal once retries are exhausted) is not scored. It is left out of all four metrics and of `total`, which are computed over the scored cases only, and reported beside them as `errored`: the number of validations they leave out, one per case, or one per label for label targets, like the other counts. The scan summary shows the count next to the accuracy (for example `0.80 (2 errored)`), and the case's row keeps its `validation_target` with no `validation_result`.
 
 In practice, there's often a tradeoff between precision and recall. A conservative scanner may have high precision but miss cases (low recall), while an aggressive scanner catches more cases (high recall) but with more false positives (lower precision). The right balance depends on your use case. Here are some resources that cover this in more depth:
 

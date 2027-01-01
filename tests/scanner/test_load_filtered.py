@@ -28,6 +28,13 @@ from inspect_scout._transcript.json.load_filtered import (
 from inspect_scout._transcript.types import EventFilter, MessageFilter
 from inspect_scout._transcript.util import LazyJSONDict
 
+ATTACHMENT_IDS = [
+    pytest.param("0123456789abcdef" * 2, id="32-hex"),
+    pytest.param("0123456789abcdef" * 4, id="64-hex"),
+    pytest.param("image-01.png", id="non-hex"),
+    pytest.param("café", id="non-ascii"),
+]
+
 
 def create_json_stream(data: dict[str, Any]) -> io.BytesIO:
     """Create an async-compatible BytesIO stream from dictionary data."""
@@ -507,23 +514,23 @@ async def test_missing_attachments() -> None:
     assert "attachment://missingabcdef1234567890123456" in result.messages[0].content
 
 
+@pytest.mark.parametrize("attachment_id", ATTACHMENT_IDS)
+@pytest.mark.parametrize("events", ["all", None])
 @pytest.mark.asyncio
-async def test_malformed_attachments() -> None:
-    """Test handling of malformed attachment references."""
+async def test_attachment_ids_of_any_shape_resolve(
+    attachment_id: str, events: EventFilter | None
+) -> None:
+    """The id is whatever follows the prefix; only an unknown id stays a ref."""
     result = await load_filtered_transcript(
         create_json_stream(
             {
                 "id": "test",
                 "messages": [
-                    {"role": "user", "content": "attachment://short"},
-                    {
-                        "role": "user",
-                        "content": "attachment://toolong123456789012345678901234567890",
-                    },
-                    {"role": "user", "content": "Regular text without attachments"},
+                    {"role": "user", "content": f"attachment://{attachment_id}"},
+                    {"role": "user", "content": f"attachment://{attachment_id}x"},
                 ],
                 "events": [],
-                "attachments": {},
+                "attachments": {attachment_id: "BODY"},
             }
         ),
         TranscriptInfo(
@@ -533,16 +540,11 @@ async def test_malformed_attachments() -> None:
             source_uri="/test.json",
         ),
         "all",
-        "all",
+        events,
     )
 
-    # Malformed references should remain unchanged
-    assert result.messages[0].content == "attachment://short"
-    assert (
-        result.messages[1].content
-        == "attachment://toolong123456789012345678901234567890"
-    )
-    assert result.messages[2].content == "Regular text without attachments"
+    assert result.messages[0].content == "BODY"
+    assert result.messages[1].content == f"attachment://{attachment_id}x"
 
 
 @pytest.mark.asyncio

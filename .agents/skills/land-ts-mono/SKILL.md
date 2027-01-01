@@ -22,8 +22,9 @@ submodule gitlink (see the submodule guide in repo facts for background).
   (from repo root; requires `pnpm install` done in the submodule; it writes
   the schema then chains `pnpm --filter scout types:generate`)
 - Regeneration runs against the **installed** inspect_ai, and CI regenerates
-  against inspect_ai git `main` — so regenerate with inspect_ai at main (a
-  lagging editable install bakes in false drift)
+  against the locked inspect_ai in `uv.lock` — so regenerate after
+  `uv sync --locked --extra dev` (an editable inspect_ai install bakes in
+  false drift)
 - Generated artifacts:
   - `src/inspect_scout/_view/openapi.json` (this repo)
   - `apps/scout/src/types/generated.ts` (inside the submodule)
@@ -195,9 +196,10 @@ gate clears.
 
 - You need push access to the Python PR's head branch. GitHub's
   allow-maintainer-edits does NOT work for PRs from organization-owned
-  forks — if the head lives in one you can't push to, recreate the PR from
-  an in-repo branch (preserving the original description and crediting the
-  author) and close the original with a link.
+  forks, and even on a personal fork it covers git refs only, not Git LFS
+  uploads: a push that changes the LFS-tracked viewer `dist/` is refused
+  ("You need Push access to upload Git LFS objects"). See
+  [PR head on a contributor's fork](#pr-head-on-a-contributors-fork).
 - Never leave the gitlink pointing at an unpushed or local-only ts-mono
   commit — push the ts-mono branch before committing the bump.
 - After merging this repo's `origin/main` into your branch, check `git status` for
@@ -214,9 +216,9 @@ gate clears.
   checked-in viewer `dist/` — taking main's dist is correct when your ts-mono
   delta is types/tests only (type erasure leaves the build output identical);
   otherwise rebuild dist from your ts-mono branch.
-- Regenerate only from a venv with this repo installed AND inspect_ai at
-  main (CI regenerates against inspect_ai git main; an editable inspect_ai
-  install that lags main produces false drift). Stale submodule
+- Regenerate only from a venv with this repo installed AND the locked
+  inspect_ai (CI regenerates against `uv.lock`; an editable inspect_ai
+  install that differs from it produces false drift). Stale submodule
   `node_modules` breaks the TypeScript half — `pnpm install` in the submodule
   first.
 - Don't trust the branch's committed schema just because its CI once passed —
@@ -224,3 +226,35 @@ gate clears.
   `openapi.json` stale against the branch's *own* source. When
   resuming mid-flight, re-run the regeneration command and confirm it's a
   no-op before entering phase 2.
+
+### PR head on a contributor's fork
+
+If you can't push the gitlink bump and rebuilt dist to the fork, first ask
+the contributor to do it, with exact steps:
+
+1. Do the frontend setup in `CONTRIBUTING.md` (Git LFS and
+   `git lfs install` first: without the LFS filter the rebuilt dist is
+   committed as plain blobs and the push uploads no LFS objects).
+2. Fetch and merge `main` from `meridianlabs-ai/inspect_scout` (in their
+   clone, `origin/main` is the fork's), then `uv sync --locked --extra dev`.
+3. In the submodule, check out the paired ts-mono PR head and
+   `pnpm install`, then regenerate (step 2 of the procedure). If
+   `generated.ts` still changes, they send the diff to the ts-mono PR's
+   owner, who pushes it; they then discard their local `generated.ts`
+   edit and check out the new head, after confirming it has the change.
+4. Point the gitlink at that ts-mono head, rebuild dist, commit the
+   gitlink, dist and `openapi.json` if it changed, and push. Their own
+   push uploads the LFS objects.
+
+That is phase 1 only. Step 4.2 needs a second bump, to the merged ts-mono
+`main` SHA with dist rebuilt there, which can need another LFS upload.
+Before merging ts-mono, confirm who will push it to the fork.
+
+For both pushes, rebuild dist with `pnpm build --force` from the submodule
+root and check that the bundle was copied into `src/inspect_scout/_view/dist`
+before staging: a Turbo cache hit skips that copy (see the
+`sync-upstream-types` skill).
+
+Only as a last resort, recreate the PR from an in-repo branch (preserving
+the original description and crediting the author) and close the original
+with a link.

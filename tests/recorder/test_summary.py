@@ -1,6 +1,9 @@
 """Tests for summary module with ValidationEntry and precision/recall metrics."""
 
+from collections.abc import Sequence
+
 import pytest
+from inspect_ai.model import ModelUsage
 from inspect_scout._recorder.summary import ScannerSummary, Summary
 from inspect_scout._recorder.validation import (
     ValidationEntry,
@@ -8,7 +11,13 @@ from inspect_scout._recorder.validation import (
     ValidationResults,
     compute_validation_metrics,
 )
-from inspect_scout._scanner.result import Result, ResultReport, as_resultset
+from inspect_scout._scanner.result import (
+    Error,
+    Result,
+    ResultReport,
+    ResultValidation,
+    as_resultset,
+)
 from inspect_scout._transcript.types import Transcript
 from inspect_scout._validation.validate import is_positive_value
 
@@ -64,6 +73,11 @@ class TestValidationMetrics:
     def test_total(self) -> None:
         metrics = ValidationMetrics(tp=5, fp=2, tn=3, fn=1)
         assert metrics.total == 11
+
+    def test_errored_is_not_in_total(self) -> None:
+        metrics = ValidationMetrics(tp=5, fp=2, tn=3, fn=1, errored=4)
+        assert metrics.total == 11
+        assert metrics.errored == 4
 
     def test_precision(self) -> None:
         metrics = ValidationMetrics(tp=8, fp=2, tn=0, fn=0)
@@ -267,11 +281,80 @@ class TestComputeValidationMetrics:
         assert metrics.precision == 1.0
         assert metrics.recall == 1.0
 
+    def test_errored_entries_counted_outside_matrix(self) -> None:
+        """Errored entries are counted in `errored`, never as a verdict."""
+        validations = [
+            ValidationEntry(id="t1", target=True, valid=True),  # TP
+            ValidationEntry(id="t2", target=True, valid=False),  # FN
+            ValidationEntry(id="t3", target=True, valid=False, errored=True),
+            ValidationEntry(id="t4", target=False, valid=False, errored=True),
+        ]
+        result = compute_validation_metrics(validations)
+        assert result is not None
+        metrics, per_key = result
+        assert per_key is None
+        assert metrics.errored == 2
+        assert (metrics.tp, metrics.fp, metrics.tn, metrics.fn) == (1, 0, 0, 1)
+        assert metrics.total == 2
+        assert metrics.recall == 0.5
+
+    def test_all_errored_still_reports_metrics(self) -> None:
+        """A set where every scan errored reports the count, not None."""
+        validations = [
+            ValidationEntry(id="t1", target=True, valid=False, errored=True),
+            ValidationEntry(id="t2", target=False, valid=False, errored=True),
+        ]
+        result = compute_validation_metrics(validations)
+        assert result is not None
+        metrics, _ = result
+        assert metrics.errored == 2
+        assert metrics.total == 0
+        assert metrics.accuracy is None
+
+    def test_errored_dict_target_counts_per_key(self) -> None:
+        """An errored labels case counts against each key; a scalar target only on total."""
+        validations = [
+            ValidationEntry(
+                id="t1", target={"a": True, "b": False}, valid={"a": True, "b": True}
+            ),
+            ValidationEntry(
+                id="t2", target={"a": True, "b": False}, valid=False, errored=True
+            ),
+            ValidationEntry(id="t3", target=True, valid=False, errored=True),
+        ]
+        result = compute_validation_metrics(validations)
+        assert result is not None
+        metrics, per_key = result
+        assert per_key is not None
+        assert per_key["a"].errored == 1
+        assert per_key["b"].errored == 1
+        assert (per_key["a"].tp, per_key["b"].tn) == (1, 1)
+        assert metrics.errored == 3
+        assert metrics.total == 2
+
+    def test_all_errored_dict_targets_count_per_key(self) -> None:
+        """With no scored case, errored labels cases still count once per key."""
+        validations = [
+            ValidationEntry(
+                id="t1", target={"a": True, "b": False}, valid=False, errored=True
+            ),
+            ValidationEntry(id="t2", target={"a": True}, valid=False, errored=True),
+        ]
+        result = compute_validation_metrics(validations)
+        assert result is not None
+        metrics, per_key = result
+        assert per_key is not None
+        assert per_key["a"].errored == 2
+        assert per_key["b"].errored == 1
+        # same unit as a run where another case scored: keys, not cases
+        assert metrics.errored == 3
+        assert metrics.total == 0
+
 
 class TestSummaryResultsetCounting:
     """Tests that _report counts only positive resultset items."""
 
-    def _make_resultset_report(self, values: list[int]) -> ResultReport:
+    def _make_resultset_report(self, values: Sequence[int | None]) -> ResultReport:
         """Helper: create a ResultReport containing a resultset with given values."""
         results = [Result(value=v, label=f"label_{i}") for i, v in enumerate(values)]
         return ResultReport(
@@ -311,6 +394,118 @@ class TestSummaryResultsetCounting:
         summary._report(None, "scanner", [r3], None)  # type: ignore[arg-type]
         assert summary.scanners["scanner"].results == 4
         assert summary.scanners["scanner"].scans == 3
+
+    def test_none_items_are_not_unscored(self) -> None:
+        """None values inside a result set are not counted as unscored."""
+        summary = Summary(scanners=["scanner"])
+        report = self._make_resultset_report([None, None])
+        summary._report(Transcript(transcript_id="t1"), "scanner", [report], None)
+        assert summary.scanners["scanner"].unscored == 0
+        assert summary.scanners["scanner"].results == 0
+        assert summary.scanners["scanner"].scans == 1
+
+
+class TestSummaryUnscoredCounting:
+    """Tests that _report counts results with no value as unscored."""
+
+    def _make_report(
+        self, value: int | None, error: Error | None = None
+    ) -> ResultReport:
+        """Helper: create a ResultReport whose single Result has the given value."""
+        return ResultReport(
+            input_type="transcript",
+            input_ids=["t1"],
+            input=Transcript(transcript_id="t1"),
+            result=Result(value=value),
+            validation=None,
+            error=error,
+            events=[],
+            model_usage={},
+        )
+
+    @pytest.mark.parametrize(
+        "values, expected_unscored, expected_results",
+        [
+            ([7, None, 7], 1, 2),
+            ([None, None], 2, 0),
+            ([7, 0, 7], 0, 2),
+        ],
+        ids=["one_none", "all_none", "falsy_value_is_not_unscored"],
+    )
+    def test_counts_none_values_as_unscored(
+        self, values: list[int | None], expected_unscored: int, expected_results: int
+    ) -> None:
+        summary = Summary(scanners=["scanner"])
+        for value in values:
+            summary._report(
+                Transcript(transcript_id="t1"),
+                "scanner",
+                [self._make_report(value)],
+                None,
+            )
+        assert summary.scanners["scanner"].unscored == expected_unscored
+        assert summary.scanners["scanner"].results == expected_results
+        assert summary.scanners["scanner"].scans == len(values)
+
+    def test_counts_each_result_in_one_scan(self) -> None:
+        """Several None results reported for one scan are each counted."""
+        summary = Summary(scanners=["scanner"])
+        summary._report(
+            Transcript(transcript_id="t1"),
+            "scanner",
+            [self._make_report(None), self._make_report(None)],
+            None,
+        )
+        assert summary.scanners["scanner"].unscored == 2
+        assert summary.scanners["scanner"].scans == 1
+
+    def test_error_is_not_unscored(self) -> None:
+        """A report with an error and no result is counted as an error only."""
+        report = ResultReport(
+            input_type="transcript",
+            input_ids=["t1"],
+            input=Transcript(transcript_id="t1"),
+            result=None,
+            validation=None,
+            error=Error(
+                transcript_id="t1",
+                scanner="scanner",
+                error="boom",
+                traceback="",
+                refusal=False,
+            ),
+            events=[],
+            model_usage={},
+        )
+        summary = Summary(scanners=["scanner"])
+        summary._report(Transcript(transcript_id="t1"), "scanner", [report], None)
+        assert summary.scanners["scanner"].errors == 1
+        assert summary.scanners["scanner"].unscored == 0
+
+    def test_errored_none_result_is_unscored_and_error(self) -> None:
+        """A None-valued result that also carries an error is counted in both.
+
+        This happens when the scanner returned but validation, or reading the
+        transcript back for the record, then failed.
+        """
+        error = Error(
+            transcript_id="t1",
+            scanner="scanner",
+            error="boom",
+            traceback="",
+            refusal=False,
+        )
+        summary = Summary(scanners=["scanner"])
+        summary._report(
+            Transcript(transcript_id="t1"),
+            "scanner",
+            [self._make_report(None, error=error)],
+            None,
+        )
+        assert summary.scanners["scanner"].scans == 1
+        assert summary.scanners["scanner"].results == 0
+        assert summary.scanners["scanner"].unscored == 1
+        assert summary.scanners["scanner"].errors == 1
 
 
 class TestValidationResults:
@@ -352,3 +547,139 @@ class TestValidationResults:
         assert len(results.entries) == 2
         assert results.metrics is None
         assert results.metrics_by_key is None
+
+
+class TestSummaryModelUsage:
+    """Tests that _report aggregates model usage without losing fields."""
+
+    def _make_report(self, usage: ModelUsage) -> ResultReport:
+        return ResultReport(
+            input_type="transcript",
+            input_ids=["t1"],
+            input=Transcript(transcript_id="t1"),
+            result=Result(value=True),
+            validation=None,
+            error=None,
+            events=[],
+            model_usage={"provider/model": usage},
+        )
+
+    def test_total_cost_is_summed(self) -> None:
+        summary = Summary(scanners=["scanner"])
+        for cost in (0.5, 0.25):
+            report = self._make_report(
+                ModelUsage(
+                    input_tokens=10, output_tokens=1, total_tokens=11, total_cost=cost
+                )
+            )
+            summary._report(Transcript(transcript_id="t1"), "scanner", [report], None)
+        usage = summary.scanners["scanner"].model_usage["provider/model"]
+        assert usage.total_tokens == 22
+        assert usage.total_cost == 0.75
+
+    def test_unreported_fields_stay_none(self) -> None:
+        summary = Summary(scanners=["scanner"])
+        report = self._make_report(
+            ModelUsage(input_tokens=10, output_tokens=1, total_tokens=11)
+        )
+        summary._report(Transcript(transcript_id="t1"), "scanner", [report], None)
+        usage = summary.scanners["scanner"].model_usage["provider/model"]
+        assert usage.input_tokens_cache_read is None
+        assert usage.input_tokens_cache_write is None
+        assert usage.reasoning_tokens is None
+        assert usage.total_cost is None
+
+
+class TestSummaryErroredValidation:
+    """Tests that _report carries an errored validation case into the metrics."""
+
+    def test_errored_case_counted_outside_matrix(self) -> None:
+        error = Error(
+            transcript_id="t1",
+            scanner="scanner",
+            error="judge crashed",
+            traceback="",
+            refusal=True,
+        )
+        errored = ResultReport(
+            input_type="transcript",
+            input_ids=["t1"],
+            input=Transcript(transcript_id="t1"),
+            result=None,
+            validation=ResultValidation(target=True, valid=False, errored=True),
+            error=error,
+            events=[],
+            model_usage={},
+        )
+        scored = ResultReport(
+            input_type="transcript",
+            input_ids=["t2"],
+            input=Transcript(transcript_id="t2"),
+            result=Result(value=True),
+            validation=ResultValidation(target=True, valid=True),
+            error=None,
+            events=[],
+            model_usage={},
+        )
+        summary = Summary(scanners=["scanner"])
+        summary._report(
+            Transcript(transcript_id="t1"), "scanner", [errored, scored], None
+        )
+        scanner = summary.scanners["scanner"]
+        assert scanner.errors == 1
+        assert scanner.validation is not None
+        assert [e.errored for e in scanner.validation.entries] == [True, False]
+        assert scanner.validation.metrics is not None
+        assert scanner.validation.metrics.errored == 1
+        assert scanner.validation.metrics.tp == 1
+        assert scanner.validation.metrics.total == 1
+
+    @pytest.mark.parametrize(
+        ("first_errored", "then_errored"),
+        [(True, False), (False, True), (False, False)],
+        ids=["errored-then-scored", "scored-then-errored", "scored-twice"],
+    )
+    def test_later_entry_replaces_earlier_entry(
+        self, first_errored: bool, then_errored: bool
+    ) -> None:
+        """A case reported again (scan_resume re-runs its transcript) counts once."""
+
+        def report(input_id: str, errored: bool) -> ResultReport:
+            return ResultReport(
+                input_type="transcript",
+                input_ids=[input_id],
+                input=Transcript(transcript_id=input_id),
+                result=None if errored else Result(value=True),
+                validation=ResultValidation(
+                    target=True, valid=not errored, errored=errored
+                ),
+                error=None,
+                events=[],
+                model_usage={},
+            )
+
+        summary = Summary(scanners=["scanner"])
+        summary._report(
+            Transcript(transcript_id="t1"), "scanner", [report("t1", False)], None
+        )
+        summary._report(
+            Transcript(transcript_id="t2"),
+            "scanner",
+            [report("t2", first_errored)],
+            None,
+        )
+        summary._report(
+            Transcript(transcript_id="t2"),
+            "scanner",
+            [report("t2", then_errored)],
+            None,
+        )
+        validation = summary.scanners["scanner"].validation
+        assert validation is not None
+        assert [(e.id, e.errored) for e in validation.entries] == [
+            ("t1", False),
+            ("t2", then_errored),
+        ]
+        assert validation.metrics is not None
+        assert validation.metrics.errored == int(then_errored)
+        assert validation.metrics.total == 2 - int(then_errored)

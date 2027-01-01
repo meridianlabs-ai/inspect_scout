@@ -1,7 +1,8 @@
-from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+import json
+from collections.abc import AsyncIterable
+from dataclasses import asdict, dataclass, field
 from os import PathLike
-from typing import Any, Literal, Protocol, Sequence, TypeAlias
+from typing import Any, Literal, Protocol, Sequence, TypeAlias, cast
 
 from inspect_ai._util.zip_common import ZipCompressionMethod
 from inspect_ai.event import Timeline
@@ -10,7 +11,14 @@ from inspect_ai.log._file import (
     EvalLogInfo,
 )
 from inspect_ai.model._chat_message import ChatMessage
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    field_serializer,
+)
 
 MessageType = Literal["system", "user", "assistant", "tool"]
 """Message types."""
@@ -19,7 +27,7 @@ MessageType = Literal["system", "user", "assistant", "tool"]
 class BytesStreamContextManager(Protocol):
     """Protocol for async context managers that yield byte streams with explicit cleanup."""
 
-    async def __aenter__(self) -> AsyncIterator[bytes]: ...
+    async def __aenter__(self) -> AsyncIterable[bytes]: ...
 
     async def __aexit__(
         self,
@@ -41,6 +49,15 @@ class TranscriptTooLargeError(Exception):
         self.size = size
         self.max_size = max_size
         super().__init__(f"Transcript {transcript_id}: {size} bytes exceeds {max_size}")
+
+
+class TranscriptTooLargeToRecordError(Exception):
+    """A serialized input cell is too big for a parquet cell; the row degrades to a reference."""
+
+    def __init__(self, cell: str, size: int):
+        super().__init__(cell, size)
+        self.cell = cell
+        self.size = size
 
 
 EventType = Literal[
@@ -97,6 +114,24 @@ class TranscriptContent:
     honored when every scanner in the scan declines; a scanner sharing a
     read with one that wants metadata receives it anyway.
     """
+
+    def __post_init__(self) -> None:
+        # A bare string names one type. Left as a string it would be matched
+        # by substring ("score" is in "score_edit") and unioned by character.
+        for name in ("messages", "events", "timeline"):
+            value = getattr(self, name)
+            if isinstance(value, str) and value != "all":
+                setattr(self, name, [value])
+
+    def to_json(self) -> str:
+        """Filters as JSON, for the results `input_content` column."""
+        # A filter may be any Sequence; json only encodes list and tuple.
+        return json.dumps(asdict(self), default=list)
+
+    @classmethod
+    def from_json(cls, s: str) -> "TranscriptContent":
+        """Filters from the JSON that `to_json` writes."""
+        return cls(**json.loads(s))
 
 
 class BytesContextManager:
@@ -233,6 +268,12 @@ class TranscriptInfo(BaseModel):
     `False` shows it as plain text. `None` (the default) and `True` are trusted, subject to the viewer-wide `trust_content` setting. For eval logs this is the task's `ViewerConfig(trust_content=...)`.
     """
 
+    messages_from: list[str] | None = Field(default=None)
+    """`uuid`s of the `ModelEvent`s whose conversation `messages` is.
+
+    `messages` is taken from these calls' input and output, in order (a trimming compaction keeps only part of an earlier call's), possibly followed by messages added after the last call. Tool results that no later call's input has, such as those just before a compaction, are added after the call from the `ToolEvent`s, under their `message_id`. Usually one call; more than one when the conversation is spliced together across compactions or sessions. `None` when the source doesn't say (e.g. eval logs, where `messages` is the sample's own conversation).
+    """
+
     metadata: dict[str, Any] = Field(default_factory=dict)
     """Transcript source specific metadata."""
 
@@ -250,3 +291,16 @@ class Transcript(TranscriptInfo):
 
     timelines: list[Timeline] = Field(default_factory=list)
     """Timeline views over the transcript."""
+
+    @field_serializer("metadata", mode="wrap")
+    def _serialize_metadata(
+        self, metadata: dict[str, Any], handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        from .util import LazyJSONDict
+
+        return cast(
+            dict[str, Any],
+            handler(
+                metadata.to_dict() if isinstance(metadata, LazyJSONDict) else metadata
+            ),
+        )

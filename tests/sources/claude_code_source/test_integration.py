@@ -227,6 +227,7 @@ async def test_simple_conversation(fixtures_dir: Path) -> None:
     assert isinstance(transcript, Transcript)
     assert transcript.source_type == CLAUDE_CODE_SOURCE_TYPE
     assert transcript.transcript_id == "test-session-001"
+    assert [event.working_start for event in transcript.events] == [0.0, 4.0]
 
     # Should have 4 messages: 2 user + 2 assistant
     assert transcript.message_count == 4
@@ -1048,6 +1049,8 @@ async def test_slug_merge_with_clear_segments(slug_clear_fixtures_dir: Path) -> 
 
     # Merged transcript should have task_id = slug
     assert merged.task_id == "clear-merge-slug"
+    # The reset marker and the next model call share the same timestamp.
+    assert [event.working_start for event in merged.events] == [0.0, 60.0, 60.0]
 
     # Merged should combine messages from both primaries
     # file1-seg0 has 2 messages, file2 has 2 messages
@@ -1064,6 +1067,7 @@ async def test_slug_merge_with_clear_segments(slug_clear_fixtures_dir: Path) -> 
     assert standalone.message_count == 2
     # Standalone should have its own transcript_id (segment index 1)
     assert "-1" in standalone.transcript_id
+    assert [event.working_start for event in standalone.events] == [0.0]
 
 
 @pytest.mark.asyncio
@@ -1179,3 +1183,24 @@ async def test_multi_file_clear_limit_includes_standalones(
     assert len(transcripts) == 2
     assert transcripts[0].task_id == "multi-clear-slug"  # merged primary
     assert transcripts[1].source_id == "session-mc2"  # first chronological standalone
+
+
+@pytest.mark.asyncio
+async def test_subagent_calls_get_ids_from_their_own_lines(
+    streaming_events_with_subagent: list[dict[str, Any]],
+) -> None:
+    from inspect_ai.event import ModelEvent
+    from inspect_scout.sources._claude_code.events import claude_code_events
+
+    from tests.sources.message_id_checks import ids
+
+    events = [e async for e in claude_code_events(streaming_events_with_subagent)]
+
+    subagent = {
+        e.uuid: e
+        for e in events
+        if isinstance(e, ModelEvent) and e.uuid in ("sub-002", "sub-004")
+    }
+    assert ids(subagent["sub-002"].input) == ["sub-001"]
+    assert ids(subagent["sub-004"].input) == ["sub-001", "msg_sub_001", "sub-003"]
+    assert subagent["sub-004"].output.message.id == "msg_sub_002"

@@ -58,6 +58,8 @@ To learn more about using and developing scanners, see the following articles:
 
 - [LLM Scanner](llm_scanner.qmd): High level scanner for using models to read transcripts.
 
+- [Multi Scanner](multi_scanner.qmd): Run an LLM scanner as a panel of several models and repetitions.
+
 - [Grep Scanner](grep_scanner.qmd): High level scanner for pattern matching in transcripts.
 
 - [Custom Scanners](custom_scanner.qmd): Comprehensive documentation on creating custom scanners.

@@ -21,9 +21,10 @@ from inspect_ai.event._pool import (
 )
 from pydantic import JsonValue
 
+from ..._util import constants as constants_mod
 from ..._util._json import to_json_bytes_compact
-from ..types import Transcript, TranscriptInfo
-from ..util import LazyJSONDict
+from ..types import Transcript, TranscriptInfo, TranscriptTooLargeToRecordError
+from ..util import LazyJSONDict, merge_metadata
 from .pool import slice_positions
 from .reducer import ATTACHMENT_REF_JSON_BYTES
 from .spool import ByteSpool
@@ -108,7 +109,7 @@ def pooled_passthrough(
 
         def emit_bytes(data: bytes | memoryview) -> None:
             attachment_ids.update(
-                match.decode("ascii")
+                match.decode("utf-8")
                 for match in ATTACHMENT_REF_JSON_BYTES.findall(data)
             )
             envelope.write(data)
@@ -140,25 +141,22 @@ def pooled_passthrough(
             emit(",")
         merged = _merged_metadata(info, result)
         emit('"metadata":')
-        if isinstance(merged, LazyJSONDict):
-            # The uncopied index row: to_json_string() splices its unparsed JSON
-            # values verbatim, where iterating .items() would double-encode them.
-            emit(merged.to_json_string())
-        else:
-            emit("{")
-            for index, (key, value) in enumerate(merged.items()):
-                emit(("," if index else "") + _dumps(key) + ":")
-                if value is _SPOOLED_SAMPLE_METADATA:
-                    # Copied through without scanning for attachment refs:
-                    # `condense_sample` walks input, messages, events,
-                    # error_retries, attachments and events_data, never metadata,
-                    # so it writes no ref here -- and scanning would mean a regex
-                    # pass over the largest section of a metadata-heavy transcript.
-                    for chunk in result.metadata_json.chunks():
-                        envelope.write(chunk)
-                else:
-                    emit_bytes(to_json_bytes_compact(value))
-            emit("}")
+        emit("{")
+        for index, (key, value) in enumerate(merged.items()):
+            emit(("," if index else "") + _dumps(key) + ":")
+            if value is _SPOOLED_SAMPLE_METADATA:
+                # Sample metadata stays on disk until copied into the output.
+                # It contains no attachment refs from condense_sample.
+                for chunk in result.metadata_json.chunks():
+                    envelope.write(chunk)
+            elif (
+                isinstance(merged, LazyJSONDict)
+                and (raw := merged.unparsed_json(key)) is not None
+            ):
+                emit(raw)
+            else:
+                emit_bytes(to_json_bytes_compact(value))
+        emit("}")
         emit(',"messages":[')
         for index, message in enumerate(result.messages.items()):
             if index:
@@ -178,6 +176,9 @@ def pooled_passthrough(
                 )
             )
         emit('],"timelines":[]}')
+
+        if len(envelope) > constants_mod.RECORD_CELL_MAX_BYTES:
+            raise TranscriptTooLargeToRecordError("input", len(envelope))
 
         envelope_json = envelope.read()
     finally:
@@ -211,7 +212,7 @@ def _emit_input_data(
         def emit(text: str) -> None:
             data = text.encode("utf-8")
             attachment_ids.update(
-                match.decode("ascii")
+                match.decode("utf-8")
                 for match in ATTACHMENT_REF_JSON_BYTES.findall(data)
             )
             spool.write(data)
@@ -244,6 +245,10 @@ def _emit_input_data(
             spool.write(b"}")
 
         spool.write(b"}")
+
+        if len(spool) > constants_mod.RECORD_CELL_MAX_BYTES:
+            raise TranscriptTooLargeToRecordError("input_data", len(spool))
+
         return spool.read()
     finally:
         spool.close()
@@ -363,4 +368,4 @@ def _merged_metadata(info: TranscriptInfo, result: StreamParseResult) -> dict[st
         overrides["target"] = result.target
     if result.scores:
         overrides["scores"] = result.scores
-    return info.metadata.copy() | overrides if overrides else info.metadata
+    return merge_metadata(info.metadata, overrides)

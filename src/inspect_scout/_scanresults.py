@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from logging import getLogger
 from typing import Any, Literal
 
@@ -10,6 +10,7 @@ from inspect_ai._util.json import to_json_str_safe
 from inspect_ai.log import expand_events
 from upath import UPath
 
+from ._query import Column, Query
 from ._recorder.factory import scan_recorder_type_for_location
 from ._recorder.file import LazyScannerMapping, _cast_value_column
 from ._recorder.recorder import (
@@ -18,14 +19,137 @@ from ._recorder.recorder import (
     ScanResultsDF,
     Status,
 )
+from ._scanner.filter import validate_events_filter, validate_messages_filter
+from ._transcript.database.factory import transcripts_view
 from ._transcript.json.reducer import (
     ATTACHMENT_PREFIX,
     ATTACHMENT_PREFIX_LEN,
-    ATTACHMENT_REF_LEN,
 )
+from ._transcript.types import Transcript, TranscriptContent
+from ._transcript.util import filter_transcript
 from ._validation.validate import is_positive_value
 
 logger = getLogger(__name__)
+
+
+def _cell(row: "Mapping[str, Any] | pd.Series[Any]", column: str) -> Any:
+    """A row's value, reading the NA or NaN a DataFrame row holds for NULL as None."""
+    value = row.get(column)
+    return None if pd.api.types.is_scalar(value) and pd.isna(value) else value
+
+
+class _InvalidInputContent(ValueError):
+    """The reference row has malformed content filters."""
+
+
+class _InputReferenceNotFound(ValueError):
+    """The selected source has no matching transcript."""
+
+
+def resolve_input_reference(
+    row: "Mapping[str, Any] | pd.Series[Any]",
+    transcripts: str | None = None,
+    *,
+    max_bytes: int | None = None,
+    source_type: Literal["database", "eval_log"] | None = None,
+) -> Transcript:
+    """Resolve a reference row against the current contents of its source.
+
+    Args:
+        row: Scan result with the transcript ID and optional `input_content`
+            filters. Without filters, read the full transcript.
+        transcripts: Override `transcript_source_uri`. For database scans pass
+            the database location, since the URI names the original log.
+        max_bytes: Limit the stored content before filtering. For .eval logs
+            this is the uncompressed sample size.
+        source_type: Source type, inferred from the location if omitted.
+
+    Raises:
+        ValueError: If the reference is invalid or the transcript is missing.
+        TranscriptTooLargeError: If the source exceeds `max_bytes`.
+    """
+    return run_coroutine(
+        resolve_input_reference_async(
+            row, transcripts, max_bytes=max_bytes, source_type=source_type
+        )
+    )
+
+
+async def resolve_input_reference_async(
+    row: "Mapping[str, Any] | pd.Series[Any]",
+    transcripts: str | None = None,
+    *,
+    max_bytes: int | None = None,
+    source_type: Literal["database", "eval_log"] | None = None,
+) -> Transcript:
+    """Resolve a reference row against the current contents of its source.
+
+    Args:
+        row: Scan result with the transcript ID and optional `input_content`
+            filters. Without filters, read the full transcript.
+        transcripts: Override `transcript_source_uri`. For database scans pass
+            the database location, since the URI names the original log.
+        max_bytes: Limit the stored content before filtering. For .eval logs
+            this is the uncompressed sample size.
+        source_type: Source type, inferred from the location if omitted.
+
+    Raises:
+        ValueError: If the reference is invalid or the transcript is missing.
+        TranscriptTooLargeError: If the source exceeds `max_bytes`.
+    """
+    if _cell(row, "input_storage") != "reference":
+        raise ValueError("row is not a reference (input_storage != 'reference')")
+    source_uri = transcripts or _cell(row, "transcript_source_uri")
+    if not source_uri:
+        raise ValueError("reference row has no transcript_source_uri to resolve from")
+    transcript_id = _cell(row, "transcript_id")
+    content = _reference_content(_cell(row, "input_content"))
+    query = Query(where=[Column("transcript_id") == transcript_id])
+    async with transcripts_view(
+        str(source_uri), index_query=query, source_type=source_type
+    ) as view:
+        # Exhaust the index so it closes in this task, before the view.
+        infos = [info async for info in view.select(query)]
+        if not infos:
+            raise _InputReferenceNotFound(
+                f"transcript {transcript_id} not found in {source_uri} "
+                "(the source may have been replaced)"
+            )
+        transcript = await view.read(infos[0], content, max_bytes=max_bytes)
+        # The source may include stored timelines the scanner did not see.
+        return filter_transcript(transcript, content)
+
+
+def _reference_content(content_json: str | None) -> TranscriptContent:
+    if not content_json:
+        return TranscriptContent(messages="all", events="all", timeline="all")
+
+    try:
+        content = TranscriptContent.from_json(content_json)
+        for name in ("messages", "events", "timeline"):
+            value = getattr(content, name)
+            if (
+                value is None
+                or value == "all"
+                or (name == "timeline" and value is True)
+            ):
+                continue
+            if not isinstance(value, list) or not all(
+                isinstance(v, str) for v in value
+            ):
+                raise ValueError(f"invalid {name} filter in input_content")
+            if name == "messages":
+                validate_messages_filter(value)
+            elif name == "timeline":
+                validate_events_filter(value, "timeline")
+            # EventFilter also accepts custom event names such as score_edit.
+            elif not value or "" in value or "all" in value:
+                raise ValueError("invalid events filter in input_content")
+        if content.metadata is not None and not isinstance(content.metadata, bool):
+            raise ValueError("invalid metadata filter in input_content")
+    except (TypeError, ValueError, RecursionError) as ex:
+        raise _InvalidInputContent(f"invalid input_content: {ex}") from ex
+    return content
 
 
 def scan_status(scan_location: str) -> Status:
@@ -512,7 +636,7 @@ def _expand_events_in_df(df: pd.DataFrame) -> pd.DataFrame:
 def _input_data_attachments(input_data_json: str) -> dict[str, str]:
     """The `attachments` lookup table carried inside an `input_data` value.
 
-    The pooled-passthrough record path leaves `attachment://<hash>` refs in
+    The pooled-passthrough record path leaves `attachment://<id>` refs in
     `input` and ships their contents here. `expand_events` reads only
     `messages`/`calls`, so the refs have to be resolved separately or every
     value inspect_ai chose to externalize (any text over 100 chars) reaches
@@ -540,7 +664,7 @@ def _resolve_attachment_refs(value: Any, attachments: dict[str, str]) -> Any:
     if not attachments:
         return value
     if isinstance(value, str):
-        if len(value) != ATTACHMENT_REF_LEN or not value.startswith(ATTACHMENT_PREFIX):
+        if not value.startswith(ATTACHMENT_PREFIX):
             return value
         return attachments.get(value[ATTACHMENT_PREFIX_LEN:], value)
     if isinstance(value, dict):
@@ -591,9 +715,17 @@ def _expand_resultset_rows(
     # validation is scoped per resultset row)
     resultset_rows[_RESULTSET_INDEX] = range(len(resultset_rows))
 
-    # Parse JSON strings in value column to lists
-    resultset_rows["value"] = resultset_rows["value"].apply(
-        lambda x: json.loads(x) if isinstance(x, str) and x else []
+    # Parse JSON strings in value column to lists. Keep the column object
+    # dtype: pandas 3.1 infers an Arrow list type from the parsed lists, and
+    # exploding an Arrow list<null> column (every resultset empty) raises
+    # ArrowNotImplementedError.
+    resultset_rows["value"] = pd.Series(
+        [
+            json.loads(x) if isinstance(x, str) and x else []
+            for x in resultset_rows["value"]
+        ],
+        index=resultset_rows.index,
+        dtype=object,
     )
 
     # Explode the value column to create one row per Result

@@ -2,22 +2,29 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from dataclasses import dataclass, field
+from types import ModuleType
 from typing import Any, Generator, Literal, ParamSpec, Protocol
 
+import ijson
+from anyio.lowlevel import checkpoint
 from ijson import ObjectBuilder
 from ijson.utils import (
     coroutine as _ijson_coroutine,
 )
+from inspect_ai._util.async_bytes_reader import AsyncBytesReader
 
 # Public constants / prefixes
 ATTACHMENT_PREFIX = "attachment://"
 ATTACHMENT_PREFIX_LEN = len(ATTACHMENT_PREFIX)
-ATTACHMENT_REF_JSON_BYTES = re.compile(rb'(?<!\\)"attachment://([a-f0-9]{32})"')
+ATTACHMENT_REF_JSON_BYTES = re.compile(rb'(?<!\\)"attachment://([^"\\]*)"')
 """A whole-value ref as serialized JSON spells it, delimiters included.
 
-Scans serialized JSON without decoding it first (refs are ASCII). The quotes
+Scans serialized JSON without decoding it first. The id is whatever the value
+holds after the prefix: inspect_ai does not fix its length or alphabet, and an
+id that is not in the attachments dict is never resolved. (An id JSON must
+escape, holding a quote or a backslash, is not matched.) The quotes
 are load-bearing: a ref is only a ref when it is the entire string value, and
 JSON writes a value's own delimiters unescaped, so requiring them is what
 separates a ref from an id mentioned inside author-written text.
@@ -25,8 +32,6 @@ separates a ref from an id mentioned inside author-written text.
 The lookbehind rejects `\\"attachment://<id>"`, which is text whose content
 opens with a quote character, not a value. It can never reject a real ref: a
 value's opening delimiter follows `:`, `,` or `[`, never a backslash."""
-# A ref is the prefix plus a 32-char hex id, and nothing else.
-ATTACHMENT_REF_LEN = ATTACHMENT_PREFIX_LEN + 32
 ATTACHMENTS_PREFIX = "attachments."
 MESSAGES_ITEM_PREFIX = "messages.item"
 EVENTS_ITEM_PREFIX = "events.item"
@@ -165,9 +170,8 @@ def _item_coroutine(
             continue
         if event == "string" and isinstance(value, str):
             # A ref is the whole value, never a substring -- inspect_ai's
-            # create_attachment replaces the entire field. Length-first keeps
-            # this cheap in a loop that runs per ijson event.
-            if len(value) == ATTACHMENT_REF_LEN and value.startswith(ATTACHMENT_PREFIX):
+            # create_attachment replaces the entire field.
+            if value.startswith(ATTACHMENT_PREFIX):
                 attachments.add(value[ATTACHMENT_PREFIX_LEN:])
 
 
@@ -270,12 +274,9 @@ def attachments_coroutine(
                 not state.events_seen
                 or any(event_has_pool_refs(e) for e in state.events)
             )
-        end = prefix.find(".", attachments_prefix_len)
-        attachment_id = (
-            prefix[attachments_prefix_len:]
-            if end == -1
-            else prefix[attachments_prefix_len:end]
-        )
+        # The id is the rest of the prefix, dots included: attachment values
+        # are strings, so nothing nests below the id.
+        attachment_id = prefix[attachments_prefix_len:]
         if retain_all or attachment_id in state.attachment_refs:
             state.attachments[attachment_id] = value
 
@@ -308,6 +309,55 @@ def metadata_coroutine(state: ParseState) -> CoroutineGen:  # pragma: no cover
         except Exception:
             builder = None
             continue
+
+
+_READ_SIZE = 64 * 1024
+"""Bytes asked of the source per read: what ijson's own readers ask for."""
+
+
+async def json_event_batches(
+    reader: AsyncBytesReader, backend: ModuleType
+) -> AsyncGenerator[list[tuple[str, str, Any]], None]:
+    """Yield the events of ``backend.parse_async(reader, use_float=True)``, a batch per read.
+
+    Each read is awaited here, where a cancellation can be thrown into it.
+    ijson's C reader drives ``read()`` by hand and drops a read that is
+    cancelled, so its source is cleaned up with nothing to drive that.
+    `backend` is ``ijson`` or one of its backends.
+
+    A batch is the parser's own list, emptied when the next one is asked for:
+    use it up first. The loops over it are the parsers' hot path, and a copy
+    per read shows there. The generator holds nothing that needs closing, so
+    it is safe to abandon.
+    """
+    events = ijson.sendable_list()
+    parser = backend.parse_coro(events, use_float=True)
+    # ijson's C reader hands control back before its first read and after each
+    # read that completed no event; so does this, so a source that never waits
+    # still lets a cancellation in where it did
+    await checkpoint()
+    while True:
+        chunk = await reader.read(_READ_SIZE)
+        try:
+            # an empty read ends the parse, as it does in ijson's own readers
+            parser.send(chunk)
+            ended = not chunk
+        except StopIteration:
+            ended = True
+        except BaseException:
+            # the traceback keeps this frame alive through a caller's fallback
+            # parse: don't let it hold what the read parsed, which is not
+            # delivered, or the parser's buffer
+            del events[:]
+            del parser
+            raise
+        if events:
+            yield events
+            del events[:]
+        else:
+            await checkpoint()
+        if ended:
+            return
 
 
 class JsonTextWriter:
@@ -462,7 +512,6 @@ __all__ = [
     "TARGET_PREFIX",
     "ATTACHMENT_PREFIX",
     "ATTACHMENT_PREFIX_LEN",
-    "ATTACHMENT_REF_LEN",
     "ATTACHMENT_REF_JSON_BYTES",
     "JsonTextWriter",
     "spooling_metadata_coroutine",

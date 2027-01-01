@@ -57,6 +57,7 @@ class TestTranscriptSchemaFields:
             "error",
             "limit",
             "trust_content",
+            "messages_from",
             "messages",
             "events",
             "timelines",
@@ -71,6 +72,7 @@ class TestTranscriptSchemaFields:
             "agent_args",
             "model_options",
             "score",
+            "messages_from",
             "messages",
             "events",
             "timelines",
@@ -130,7 +132,7 @@ class TestTranscriptsDbSchema:
         """transcripts_db_schema('pyarrow') returns valid PyArrow Schema."""
         schema = transcripts_db_schema(format="pyarrow")
         assert isinstance(schema, pa.Schema)
-        assert len(schema) == 25
+        assert len(schema) == 26
         assert "transcript_id" in schema.names
 
     def test_pyarrow_field_types(self) -> None:
@@ -148,7 +150,7 @@ class TestTranscriptsDbSchema:
         assert schema["type"] == "record"
         assert schema["name"] == "Transcript"
         assert "fields" in schema
-        assert len(schema["fields"]) == 25
+        assert len(schema["fields"]) == 26
 
     def test_avro_field_structure(self) -> None:
         """Avro schema fields have correct structure."""
@@ -202,7 +204,7 @@ class TestTranscriptsDbSchema:
         df = transcripts_db_schema(format="pandas")
         assert isinstance(df, pd.DataFrame)
         assert len(df) == 0
-        assert len(df.columns) == 25
+        assert len(df.columns) == 26
 
     def test_pandas_column_dtypes(self) -> None:
         """Pandas DataFrame has correct column dtypes."""
@@ -238,9 +240,9 @@ class TestReservedColumns:
         assert "filename" in reserved
 
     def test_count(self) -> None:
-        """Should have correct count (24 schema fields + filename)."""
+        """Should have correct count (26 schema fields + filename)."""
         reserved = reserved_columns()
-        assert len(reserved) == 26
+        assert len(reserved) == 27
 
 
 class TestValidateTranscriptSchema:
@@ -535,7 +537,7 @@ class TestSchemaDuckDBConsistency:
         schema = transcripts_db_schema(format="pyarrow")
 
         # Create table with schema, writing null values
-        arrays = {f.name: pa.nulls(1, type=f.type) for f in schema}
+        arrays = {f.name: pa.array([None], type=f.type) for f in schema}
         table = pa.table(arrays, schema=schema)
 
         path = tmp_path / "test.parquet"
@@ -578,7 +580,7 @@ class TestSchemaRoundTrip:
         }
         for field in schema:
             if field.name not in data:
-                data[field.name] = pa.nulls(2, type=field.type)
+                data[field.name] = pa.array([None, None], type=field.type)
 
         table = pa.table(data, schema=schema)
 

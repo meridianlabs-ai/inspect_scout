@@ -11,6 +11,33 @@ from typing import Any
 
 from .condition import Condition, LogicalOperator, Operator, ScalarValue
 
+# NOT (x op y) is equivalent to x negated(op) y under SQL's three-valued logic.
+_NEGATED_OPERATORS: dict[Operator, Operator] = {
+    Operator.EQ: Operator.NE,
+    Operator.NE: Operator.EQ,
+    Operator.LT: Operator.GE,
+    Operator.GE: Operator.LT,
+    Operator.GT: Operator.LE,
+    Operator.LE: Operator.GT,
+    Operator.IN: Operator.NOT_IN,
+    Operator.NOT_IN: Operator.IN,
+    Operator.BETWEEN: Operator.NOT_BETWEEN,
+    Operator.NOT_BETWEEN: Operator.BETWEEN,
+}
+
+# DuckDB 2.x keeps CAST type names as written, so these include its aliases.
+_BOOLEAN_TYPES = ("BOOLEAN", "BOOL", "LOGICAL")
+_TIMESTAMP_TYPES = (
+    "TIMESTAMP",
+    "DATETIME",
+    "TIMESTAMP_US",
+    "TIMESTAMP_NS",
+    "TIMESTAMP_MS",
+    "TIMESTAMP_S",
+    "TIMESTAMP WITH TIME ZONE",
+    "TIMESTAMPTZ",
+)
+
 
 def convert_from_select(ast: dict[str, Any]) -> Condition:
     """Convert a SELECT statement AST, extracting the WHERE clause.
@@ -67,26 +94,8 @@ def _convert_expression(node: dict[str, Any]) -> Condition:
 
 
 def _convert_comparison(node: dict[str, Any]) -> Condition:
-    """Convert a comparison expression."""
+    """Convert a binary comparison expression."""
     comp_type = node.get("type", "")
-
-    # DuckDB uses left/right for binary comparisons
-    left_node = node.get("left")
-    right_node = node.get("right")
-
-    # Some nodes use children array instead
-    children = node.get("children", [])
-    if left_node is None and children:
-        left_node = children[0] if len(children) > 0 else None
-        right_node = children[1] if len(children) > 1 else None
-
-    if left_node is None:
-        raise ValueError("Comparison missing left operand")
-
-    # Extract column name (may be json_extract_string)
-    column = _extract_column(left_node)
-
-    # Map comparison type to operator
     operator_map = {
         "COMPARE_EQUAL": Operator.EQ,
         "COMPARE_NOTEQUAL": Operator.NE,
@@ -94,43 +103,13 @@ def _convert_comparison(node: dict[str, Any]) -> Condition:
         "COMPARE_LESSTHANOREQUALTO": Operator.LE,
         "COMPARE_GREATERTHAN": Operator.GT,
         "COMPARE_GREATERTHANOREQUALTO": Operator.GE,
-        "COMPARE_IN": Operator.IN,
-        "COMPARE_NOT_IN": Operator.NOT_IN,
-        "COMPARE_BETWEEN": Operator.BETWEEN,
-        "COMPARE_NOT_BETWEEN": Operator.NOT_BETWEEN,
     }
-
     operator = operator_map.get(comp_type)
     if operator is None:
         raise ValueError(f"Unsupported comparison type: {comp_type}")
 
-    # Handle special cases
-    if operator in (Operator.IN, Operator.NOT_IN):
-        # IN/NOT IN have a list of values
-        if right_node is None:
-            raise ValueError("IN/NOT IN missing values")
-        values = _extract_in_values(right_node)
-        return Condition(left=column, operator=operator, right=values)
-
-    if operator in (Operator.BETWEEN, Operator.NOT_BETWEEN):
-        # BETWEEN has upper and lower bounds
-        upper = node.get("upper")
-        lower = node.get("lower")
-        if upper is not None and lower is not None:
-            low = _extract_value(lower)
-            high = _extract_value(upper)
-            return Condition(left=column, operator=operator, right=(low, high))
-        # Fallback to children if upper/lower not present
-        if len(children) >= 3:
-            low = _extract_value(children[1])
-            high = _extract_value(children[2])
-            return Condition(left=column, operator=operator, right=(low, high))
-        raise ValueError("BETWEEN requires upper and lower bounds")
-
-    # Standard comparison
-    if right_node is None:
-        raise ValueError("Comparison missing right operand")
-    value = _extract_value(right_node)
+    column = _extract_column(node["left"])
+    value = _extract_value(node["right"])
     return Condition(left=column, operator=operator, right=value)
 
 
@@ -177,23 +156,17 @@ def _convert_operator(node: dict[str, Any]) -> Condition:
     if op_type == "OPERATOR_NOT":
         if len(children) < 1:
             raise ValueError("NOT requires at least 1 child")
-        # Check if this is NOT wrapping a BETWEEN - convert to NOT_BETWEEN
-        child_node = children[0]
-        if child_node.get("class") == "BETWEEN":
-            # This is NOT BETWEEN - handle as NOT_BETWEEN operator
-            input_node = child_node.get("input")
-            lower_node = child_node.get("lower")
-            upper_node = child_node.get("upper")
-
-            if input_node and lower_node and upper_node:
-                column = _extract_column(input_node)
-                low = _extract_value(lower_node)
-                high = _extract_value(upper_node)
-                return Condition(
-                    left=column, operator=Operator.NOT_BETWEEN, right=(low, high)
-                )
-        # Regular NOT expression
         child = _convert_expression(children[0])
+        # Fold NOT into a negatable operator (NOT (x < 1) becomes x >= 1). DuckDB
+        # parses `x NOT IN (...)` and `x NOT BETWEEN ...` as NOT around the
+        # positive form, so this is also how those become NOT_IN / NOT_BETWEEN.
+        negated = (
+            _NEGATED_OPERATORS.get(child.operator)
+            if isinstance(child.operator, Operator)
+            else None
+        )
+        if negated is not None:
+            return Condition(left=child.left, operator=negated, right=child.right)
         return Condition(
             left=child, operator=LogicalOperator.NOT, right=None, is_compound=True
         )
@@ -210,20 +183,15 @@ def _convert_operator(node: dict[str, Any]) -> Condition:
         column = _extract_column(children[0])
         return Condition(left=column, operator=Operator.IS_NOT_NULL, right=None)
 
-    # DuckDB puts IN/NOT IN under OPERATOR class
-    if op_type == "COMPARE_IN":
+    # DuckDB puts IN under OPERATOR class; 1.x also emits COMPARE_NOT_IN, where
+    # 2.x wraps COMPARE_IN in OPERATOR_NOT.
+    if op_type in ("COMPARE_IN", "COMPARE_NOT_IN"):
         if len(children) < 1:
             raise ValueError("IN requires at least 1 child")
         column = _extract_column(children[0])
         values = [_extract_value(c) for c in children[1:]]
-        return Condition(left=column, operator=Operator.IN, right=values)
-
-    if op_type == "COMPARE_NOT_IN":
-        if len(children) < 1:
-            raise ValueError("NOT IN requires at least 1 child")
-        column = _extract_column(children[0])
-        values = [_extract_value(c) for c in children[1:]]
-        return Condition(left=column, operator=Operator.NOT_IN, right=values)
+        operator = Operator.IN if op_type == "COMPARE_IN" else Operator.NOT_IN
+        return Condition(left=column, operator=operator, right=values)
 
     raise ValueError(f"Unsupported operator type: {op_type}")
 
@@ -231,7 +199,7 @@ def _convert_operator(node: dict[str, Any]) -> Condition:
 def _convert_function(node: dict[str, Any]) -> Condition:
     """Convert function calls (LIKE, ILIKE patterns)."""
     func_name = node.get("function_name", "")
-    children = node.get("children", [])
+    children = _function_args(node)
 
     # DuckDB represents LIKE as ~~ function
     like_map = {
@@ -262,27 +230,10 @@ def _convert_function(node: dict[str, Any]) -> Condition:
 
 def _convert_between(node: dict[str, Any]) -> Condition:
     """Convert BETWEEN expression."""
-    node_type = node.get("type", "")
-
-    # BETWEEN uses input, lower, upper fields
-    input_node = node.get("input")
-    lower_node = node.get("lower")
-    upper_node = node.get("upper")
-
-    if input_node is None or lower_node is None or upper_node is None:
-        raise ValueError("BETWEEN requires input, lower, and upper")
-
-    column = _extract_column(input_node)
-    low = _extract_value(lower_node)
-    high = _extract_value(upper_node)
-
-    # Determine operator based on type
-    if node_type == "COMPARE_NOT_BETWEEN":
-        operator = Operator.NOT_BETWEEN
-    else:
-        operator = Operator.BETWEEN
-
-    return Condition(left=column, operator=operator, right=(low, high))
+    column = _extract_column(node["input"])
+    low = _extract_value(node["lower"])
+    high = _extract_value(node["upper"])
+    return Condition(left=column, operator=Operator.BETWEEN, right=(low, high))
 
 
 def _extract_column(node: dict[str, Any]) -> str:
@@ -309,7 +260,7 @@ def _extract_column(node: dict[str, Any]) -> str:
         func_name = node.get("function_name", "")
         if func_name == "json_extract_string":
             # Convert back to dot notation
-            children = node.get("children", [])
+            children = _function_args(node)
             if len(children) >= 2:
                 base = _extract_column(children[0])
                 path = _extract_value(children[1])
@@ -353,12 +304,7 @@ def _extract_column(node: dict[str, Any]) -> str:
 
     # Handle cast expressions - extract the inner value
     if node_class == "CAST":
-        child = node.get("child")
-        if child is not None:
-            return _extract_column(child)
-        children = node.get("children", [])
-        if children:
-            return _extract_column(children[0])
+        return _extract_column(node["child"])
 
     raise ValueError(f"Cannot extract column from {node_class}/{node_type}")
 
@@ -369,101 +315,26 @@ def _extract_value(node: dict[str, Any]) -> ScalarValue:
     node_type = node.get("type", "")
 
     if node_class == "CONSTANT":
-        value_info = node.get("value", {})
-        type_info = value_info.get("type", {})
-        value_type = type_info.get("id", "")
-        value = value_info.get("value")
+        if "literal" in node:
+            return _literal_value(node["literal"])
+        return _typed_value(node["value"])
 
-        # Handle different value types
-        if value_type == "NULL" or value is None or value_info.get("is_null"):
-            return None
-        if value_type == "BOOLEAN":
-            return bool(value)
-        if value_type in ("INTEGER", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT"):
-            return int(value)
-        if value_type in ("FLOAT", "DOUBLE"):
-            return float(value)
-        if value_type == "DECIMAL":
-            # DECIMAL stores value as integer with scale
-            # e.g., 0.5 is stored as value=5, scale=1
-            type_details = type_info.get("type_info", {})
-            scale: int = type_details.get("scale", 0)
-            int_val: int = int(value) if value is not None else 0
-            if scale > 0:
-                result: float = float(int_val) / (10**scale)
-                return result
-            return float(int_val)
-        if value_type == "VARCHAR":
-            return str(value)
-        if value_type == "DATE":
-            if isinstance(value, str):
-                return date.fromisoformat(value)
-            elif isinstance(value, date):
-                return value
-            return None
-        if value_type in (
-            "TIMESTAMP",
-            "TIMESTAMP_NS",
-            "TIMESTAMP_MS",
-            "TIMESTAMP_S",
-        ):
-            if isinstance(value, str):
-                return datetime.fromisoformat(value)
-            elif isinstance(value, datetime):
-                return value
-            return None
-
-        # Default: convert to string or None
-        if value is not None:
-            return str(value)
-        return None
-
-    # Handle cast expressions
     if node_class == "CAST":
-        # Check if this is a boolean cast
-        cast_type = node.get("cast_type", {}).get("id", "")
-        child = node.get("child")
-        if child is None:
-            # Fallback to children array
-            children = node.get("children", [])
-            child = children[0] if children else None
-
-        if child is not None:
-            if cast_type == "BOOLEAN":
-                # Boolean TRUE/FALSE is cast from VARCHAR "t"/"f"
-                child_value = _extract_value(child)
-                if child_value == "t":
-                    return True
-                elif child_value == "f":
-                    return False
-                # Try to interpret as boolean
-                if isinstance(child_value, str):
-                    return child_value.lower() in ("true", "t", "1", "yes")
-                return bool(child_value)
-            if cast_type == "DATE":
-                # DATE cast from VARCHAR string
-                child_value = _extract_value(child)
-                if isinstance(child_value, str):
-                    return date.fromisoformat(child_value)
-                elif isinstance(child_value, date):
-                    return child_value
-                return None
-            if cast_type in (
-                "TIMESTAMP",
-                "TIMESTAMP_NS",
-                "TIMESTAMP_MS",
-                "TIMESTAMP_S",
-                "TIMESTAMP WITH TIME ZONE",
-            ):
-                # TIMESTAMP cast from VARCHAR string
-                child_value = _extract_value(child)
-                if isinstance(child_value, str):
-                    return datetime.fromisoformat(child_value)
-                elif isinstance(child_value, datetime):
-                    return child_value
-                return None
-            # For other casts, extract the child value
-            return _extract_value(child)
+        cast_type = _cast_type_name(node)
+        child_value = _extract_value(node["child"])
+        if cast_type in _BOOLEAN_TYPES:
+            if isinstance(child_value, str):
+                return child_value.lower() in ("true", "t", "1", "yes")
+            return bool(child_value)
+        if cast_type == "DATE":
+            if isinstance(child_value, str):
+                return date.fromisoformat(child_value)
+            return child_value
+        if cast_type in _TIMESTAMP_TYPES:
+            if isinstance(child_value, str):
+                return datetime.fromisoformat(child_value)
+            return child_value
+        return child_value
 
     # Provide helpful error for common mistakes
     if node_class == "COLUMN_REF":
@@ -482,23 +353,100 @@ def _extract_value(node: dict[str, Any]) -> ScalarValue:
     raise ValueError(f"Cannot extract value from {node_class}/{node_type}")
 
 
-def _extract_in_values(node: dict[str, Any]) -> list[ScalarValue]:
-    """Extract values from an IN list node."""
-    # IN lists can be represented different ways
-    node_class = node.get("class", "")
+def _function_args(node: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return a FUNCTION node's argument expressions.
 
-    if node_class == "CONSTANT":
-        # Single value - wrap in list
-        return [_extract_value(node)]
+    DuckDB 2.x lists them under `arguments` as `{"name", "expression"}` pairs;
+    1.x lists the expressions under `children`.
+    """
+    if "arguments" in node:
+        return [arg["expression"] for arg in node["arguments"]]
+    children: list[dict[str, Any]] = node.get("children", [])
+    return children
 
-    if node_class == "FUNCTION" and node.get("function_name") == "list_value":
-        # List of values
-        children = node.get("children", [])
-        return [_extract_value(child) for child in children]
 
-    # Try to extract children as values
-    children = node.get("children", [])
-    if children:
-        return [_extract_value(child) for child in children]
+def _cast_type_name(node: dict[str, Any]) -> str:
+    """Return a CAST node's upper-cased target type name.
 
-    raise ValueError(f"Cannot extract IN values from {node_class}")
+    DuckDB 2.x keeps the name as written (`type_expr`); 1.x resolves it to a
+    type id (`cast_type`).
+    """
+    if "type_expr" in node:
+        name: str = node["type_expr"]["type_name"]
+    else:
+        name = node["cast_type"]["id"]
+    return name.upper()
+
+
+def _typed_value(value_info: dict[str, Any]) -> ScalarValue:
+    """Convert a DuckDB 1.x constant `value` (a typed value)."""
+    type_info = value_info.get("type", {})
+    value_type = type_info.get("id", "")
+    value = value_info.get("value")
+
+    # Handle different value types
+    if value_type == "NULL" or value is None or value_info.get("is_null"):
+        return None
+    if value_type == "BOOLEAN":
+        return bool(value)
+    if value_type in ("INTEGER", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT"):
+        return int(value)
+    if value_type in ("FLOAT", "DOUBLE"):
+        return float(value)
+    if value_type == "DECIMAL":
+        # DECIMAL stores value as integer with scale
+        # e.g., 0.5 is stored as value=5, scale=1
+        type_details = type_info.get("type_info", {})
+        scale: int = type_details.get("scale", 0)
+        int_val: int = int(value) if value is not None else 0
+        if scale > 0:
+            result: float = float(int_val) / (10**scale)
+            return result
+        return float(int_val)
+    if value_type == "VARCHAR":
+        return str(value)
+    if value_type == "DATE":
+        if isinstance(value, str):
+            return date.fromisoformat(value)
+        elif isinstance(value, date):
+            return value
+        return None
+    if value_type in (
+        "TIMESTAMP",
+        "TIMESTAMP_NS",
+        "TIMESTAMP_MS",
+        "TIMESTAMP_S",
+    ):
+        if isinstance(value, str):
+            return datetime.fromisoformat(value)
+        elif isinstance(value, datetime):
+            return value
+        return None
+
+    # Default: convert to string or None
+    if value is not None:
+        return str(value)
+    return None
+
+
+def _literal_value(literal: dict[str, Any]) -> ScalarValue:
+    """Convert a DuckDB 2.x constant `literal` (a `kind` plus its source `text`)."""
+    kind = literal.get("kind", "")
+    text = str(literal.get("text", ""))
+
+    if kind == "NULL_LITERAL":
+        return None
+    if kind == "BOOLEAN":
+        return text.lower() == "true"
+    if kind == "INTEGER":
+        return int(text)
+    if kind == "NUMERIC":
+        return float(text)
+    if kind == "STRING":
+        return text
+
+    from .condition_sql import ConditionSQLUnsupportedError
+
+    raise ConditionSQLUnsupportedError(
+        "Unsupported literal in filter expression", "", f"{kind} literal"
+    )

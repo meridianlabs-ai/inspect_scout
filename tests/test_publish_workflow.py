@@ -1,0 +1,395 @@
+"""Tests for the PyPI publish jobs of the release workflow (.github/workflows/release.yaml).
+
+Covers the build/verify/publish job split, the release gate, the hashed build
+toolchain and its Dependabot entry, and the dist gate (scripts/verify_dist.py,
+run on fabricated distributions).
+"""
+
+import io
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+REPO = Path(__file__).parents[1]
+WORKFLOWS = REPO / ".github" / "workflows"
+WORKFLOW = WORKFLOWS / "release.yaml"
+REQUIREMENTS = REPO / "scripts" / "build-dist" / "requirements.txt"
+VERIFY_DIST = "scripts/verify_dist.py"
+PYPI_PUBLISH = "pypa/gh-action-pypi-publish@"
+SHA_PIN = re.compile(r"@[0-9a-f]{40} # v\S+$")
+# meridianlabs-ai/actions has no version tag for the pinned commit.
+SHARED_PIN = re.compile(r"uses: meridianlabs-ai/actions/\S+@[0-9a-f]{40} # main$")
+SHARED_BUILD = re.compile(
+    r"meridianlabs-ai/actions/\.github/workflows/build-python-dist\.yml@[0-9a-f]{40}"
+)
+RELEASE_CREATED = (
+    "${{ needs.release-please.outputs.release_created"
+    " && needs.release-please.outputs.tag_name != '' }}"
+)
+TAG = "${{ needs.release-please.outputs.tag_name }}"
+
+
+def _load(path: Path) -> dict[Any, Any]:
+    loaded = yaml.safe_load(path.read_text())
+    assert isinstance(loaded, dict)
+    return loaded
+
+
+def _jobs() -> dict[str, Any]:
+    jobs: dict[str, Any] = _load(WORKFLOW)["jobs"]
+    return jobs
+
+
+# ---------------------------------------------------------------------------
+# Workflow wiring
+# ---------------------------------------------------------------------------
+
+
+def test_only_the_publish_job_holds_the_publish_token() -> None:
+    workflow = _load(WORKFLOW)
+    jobs = workflow["jobs"]
+    assert workflow["permissions"] == {}
+    assert jobs["build"]["permissions"] == {"contents": "read"}
+    assert jobs["build"]["needs"] == "release-please"
+    # docs: see test_docs_job_runs_only_the_shared_docs_workflow; npm-publish
+    # holds npm's id-token (test_npm_publish_workflow.py).
+    assert [
+        name
+        for name, job in jobs.items()
+        if (job.get("permissions") or {}).get("id-token") == "write"
+    ] == ["publish", "docs", "npm-publish"]
+    assert "environment" not in jobs["build"]
+    assert jobs["verify"]["permissions"] == {"contents": "read"}
+    assert jobs["verify"]["needs"] == ["release-please", "build"]
+    assert "environment" not in jobs["verify"]
+    assert jobs["publish"]["permissions"] == {"contents": "read", "id-token": "write"}
+    # PyPI's trusted publisher matches this workflow file and environment.
+    assert jobs["publish"]["environment"]["name"] == "pypi"
+    assert jobs["publish"]["needs"] == ["release-please", "build", "verify"]
+
+
+def _triggers(workflow: dict[Any, Any]) -> Any:
+    # PyYAML reads a bare `on` key as True and a quoted "on" as a string.
+    return workflow[True] if True in workflow else workflow["on"]
+
+
+@pytest.mark.parametrize(
+    "text,on_release",
+    [
+        ("on: push", False),
+        ('"on": push', False),
+        ("on: [push, release]", True),
+        ('"on":\n  release:\n    types: [published]', True),
+    ],
+)
+def test_triggers_reads_either_spelling_of_on(text: str, on_release: bool) -> None:
+    assert ("release" in _triggers(yaml.safe_load(text))) is on_release
+
+
+def test_no_workflow_publishes_on_the_release_event() -> None:
+    # Publishing runs only in the release run, from the outputs of a release
+    # that passed the reusable workflow's checks, never for any release that
+    # is published.
+    for path in [*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")]:
+        assert "release" not in _triggers(_load(path)), path.name
+
+
+def test_every_publish_job_needs_a_checked_release() -> None:
+    workflow = _load(WORKFLOW)
+    assert set(_triggers(workflow)) == {"push", "workflow_dispatch"}
+    jobs = workflow["jobs"]
+    assert jobs["release-please"]["uses"].startswith(
+        "meridianlabs-ai/actions/.github/workflows/release-please-python.yml@"
+    )
+    for name, job in jobs.items():
+        if name == "release-please":
+            continue
+        needs = job["needs"]
+        assert "release-please" in ([needs] if isinstance(needs, str) else needs)
+        assert job["if"] == RELEASE_CREATED, name
+
+
+def test_releases_run_only_from_main() -> None:
+    # Every other job needs release-please's outputs, so this skips them all.
+    assert _jobs()["release-please"]["if"] == (
+        "github.repository == 'meridianlabs-ai/inspect_scout'"
+        " && github.ref == 'refs/heads/main'"
+    )
+
+
+def test_shared_release_workflows_are_pinned_to_one_commit() -> None:
+    # The release check behind the outputs, the build's tag input and the docs'
+    # branch rule work together.
+    pins = {
+        job["uses"].split("@")[0].rsplit("/", 1)[1]: job["uses"].split("@")[1]
+        for job in _jobs().values()
+        if "uses" in job
+    }
+    assert set(pins) == {
+        "release-please-python.yml",
+        "build-python-dist.yml",
+        "publish-docs.yml",
+    }
+    assert len(set(pins.values())) == 1, pins
+
+
+def test_release_please_posts_the_pypi_approval_ping() -> None:
+    release_please = _jobs()["release-please"]
+    assert release_please["with"] == {"approvers": "dragonstyle epatey"}
+    assert "SLACK_APPROVALS_WEBHOOK_URL" in release_please["secrets"]
+
+
+def test_docs_job_runs_only_the_shared_docs_workflow() -> None:
+    # Its id-token is for the shared workflow's Pages deploy, which runs in the
+    # github-pages environment, so PyPI's trusted publisher (environment pypi)
+    # refuses it.
+    docs = _jobs()["docs"]
+    assert docs["permissions"] == {
+        "contents": "read",
+        "pages": "write",
+        "id-token": "write",
+    }
+    assert docs["needs"] == ["release-please", "publish"]
+    assert docs["uses"].startswith(
+        "meridianlabs-ai/actions/.github/workflows/publish-docs.yml@"
+    )
+    # The run's ref is main, so the shared workflow renders the release tag.
+    assert docs["with"]["tag"] == TAG
+    assert "steps" not in docs
+    assert "environment" not in docs
+
+
+@pytest.mark.parametrize(
+    "job,last",
+    [
+        # checks the dist before approval is requested
+        ("verify", []),
+        # checks again the exact files that it uploads
+        ("publish", [PYPI_PUBLISH.rstrip("@")]),
+    ],
+)
+def test_dist_jobs_verify_the_build_artifact_and_build_nothing(
+    job: str, last: list[str]
+) -> None:
+    steps = _jobs()[job]["steps"]
+    assert [s.get("uses", "").split("@")[0] or s["name"] for s in steps] == [
+        "actions/checkout",
+        "Require the artifact ID",
+        "actions/download-artifact",
+        "Verify distributions",
+        *last,
+    ]
+    assert steps[3]["run"] == f'python3 -I {VERIFY_DIST} "$TAG"'
+    assert steps[3]["env"] == {"TAG": TAG}
+    checkout, download = steps[0]["with"], steps[2]["with"]
+    # the release's own check script, not that of the run's commit
+    assert checkout == {
+        "ref": f"refs/tags/{TAG}",
+        "sparse-checkout": VERIFY_DIST,
+        "sparse-checkout-cone-mode": False,
+        "persist-credentials": False,
+    }
+    # bound to this run's build artifact, not any artifact named dist
+    assert download == {
+        "artifact-ids": "${{ needs.build.outputs.artifact-id }}",
+        "path": "dist/",
+    }
+    assert steps[1]["env"] == {"ARTIFACT_ID": download["artifact-ids"]}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX shell")
+@pytest.mark.parametrize("job", ["verify", "publish"])
+@pytest.mark.parametrize("artifact_id,ok", [("123", True), ("", False)])
+def test_dist_jobs_refuse_an_empty_artifact_id(
+    job: str, artifact_id: str, ok: bool
+) -> None:
+    script = next(
+        s for s in _jobs()[job]["steps"] if s.get("name") == "Require the artifact ID"
+    )["run"]
+    result = subprocess.run(
+        ["bash", "-e", "-c", script],
+        env={**os.environ, "ARTIFACT_ID": artifact_id},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (result.returncode == 0) is ok, result.stdout
+    assert ("::error::The build job reported no artifact ID" in result.stdout) is (
+        not ok
+    )
+
+
+def test_build_job_builds_the_release_tag_with_lfs() -> None:
+    build = _jobs()["build"]
+    assert SHARED_BUILD.fullmatch(build["uses"]), build["uses"]
+    assert "steps" not in build
+    # The run's commit need not be the release's, so the shared build checks
+    # out the tag. The built viewer is in Git LFS.
+    assert build["with"] == {"tag": TAG, "python-version": "3.11", "lfs": True}
+
+
+def test_pr_ci_builds_with_the_release_toolchain() -> None:
+    build_yaml = REPO / ".github" / "workflows" / "build.yaml"
+    steps = _load(build_yaml)["jobs"]["py-build"]["steps"]
+    build = next(s for s in steps if s.get("name") == "Build package")
+    assert build["run"].strip().splitlines() == [
+        'uv venv --python .venv/bin/python "$RUNNER_TEMP/build-venv"',
+        'uv pip install --no-config --python "$RUNNER_TEMP/build-venv/bin/python" '
+        "--require-hashes --only-binary :all: --no-deps "
+        "-r scripts/build-dist/requirements.txt",
+        '"$RUNNER_TEMP/build-venv/bin/python" -m build --no-isolation',
+    ]
+
+
+def test_requirements_pin_every_package_with_hashes() -> None:
+    requirements = REQUIREMENTS.read_text()
+    pins = re.findall(r"^([A-Za-z0-9_.-]+)==\S+ \\$", requirements, re.MULTILINE)
+    assert {"build", "hatchling", "hatch-vcs"} <= set(pins)
+    requirement_lines = [
+        line
+        for line in requirements.splitlines()
+        if line and not line.startswith(("#", " "))
+    ]
+    assert len(requirement_lines) == len(pins)
+    assert requirements.count("--hash=sha256:") >= len(pins)
+    assert '--exclude-newer "7 days"' in WORKFLOW.read_text()
+
+
+def test_dependabot_updates_the_build_toolchain_with_a_cooldown() -> None:
+    updates = _load(REPO / ".github" / "dependabot.yml")["updates"]
+    (update,) = [u for u in updates if u.get("directory") == "/scripts/build-dist"]
+    assert update["package-ecosystem"] == "uv"
+    assert update["cooldown"]["default-days"] == 7
+    assert update["schedule"]["interval"] == "weekly"
+    assert [group["patterns"] for group in update["groups"].values()] == [["*"]]
+
+
+def test_actions_are_pinned_to_commit_shas() -> None:
+    uses = [
+        line.strip()
+        for line in WORKFLOW.read_text().splitlines()
+        if line.strip().startswith(("uses:", "- uses:"))
+    ]
+    assert uses
+    for line in uses:
+        assert SHA_PIN.search(line) or SHARED_PIN.search(line), line
+
+
+# ---------------------------------------------------------------------------
+# Dist gate
+# ---------------------------------------------------------------------------
+
+VIEW = "inspect_scout/_view/dist/"
+GOOD_WHEEL = {
+    "inspect_scout/__init__.py": b"",
+    VIEW + "index.html": b"<!doctype html>",
+    VIEW + "content-security-policy.json": b'{"version": 1}',
+    VIEW + "assets/index-abc.js": b"console.log(1)",
+    VIEW + "assets/index-abc.css": b"body{}",
+}
+LFS_POINTER = b"version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 1\n"
+
+
+def _write_dist(
+    dist: Path,
+    wheel_members: dict[str, bytes],
+    version: str = "1.2.3",
+    sdist_version: str | None = None,
+) -> None:
+    dist.mkdir()
+    with zipfile.ZipFile(dist / f"inspect_scout-{version}-py3-none-any.whl", "w") as zf:
+        for name, data in wheel_members.items():
+            zf.writestr(name, data)
+    sdist_version = sdist_version or version
+    with tarfile.open(dist / f"inspect_scout-{sdist_version}.tar.gz", "w:gz") as tf:
+        info = tarfile.TarInfo(f"inspect_scout-{sdist_version}/PKG-INFO")
+        tf.addfile(info, io.BytesIO(b""))
+
+
+def _verify(dist: Path, version: str = "1.2.3") -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(REPO / VERIFY_DIST),
+            version,
+            "--dist-dir",
+            str(dist),
+        ],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+
+
+def test_gate_accepts_a_complete_dist(tmp_path: Path) -> None:
+    _write_dist(tmp_path / "dist", GOOD_WHEEL)
+    result = _verify(tmp_path / "dist")
+    assert result.returncode == 0, result.stdout
+
+
+def _without(*names: str) -> dict[str, bytes]:
+    return {k: v for k, v in GOOD_WHEEL.items() if k not in names}
+
+
+@pytest.mark.parametrize(
+    "members,error",
+    [
+        ({"inspect_scout/__init__.py": b""}, "index.html is missing"),
+        (_without(VIEW + "index.html"), "index.html is missing"),
+        ({**GOOD_WHEEL, VIEW + "index.html": b""}, "index.html is empty"),
+        (_without(VIEW + "assets/index-abc.js"), "no non-empty .js assets"),
+        ({**GOOD_WHEEL, VIEW + "assets/index-abc.js": b""}, "no non-empty .js assets"),
+        (_without(VIEW + "assets/index-abc.css"), "no non-empty .css assets"),
+        (
+            _without(VIEW + "content-security-policy.json"),
+            "content-security-policy.json is missing",
+        ),
+        (
+            {**GOOD_WHEEL, VIEW + "content-security-policy.json": LFS_POINTER},
+            "content-security-policy.json is not valid JSON",
+        ),
+    ],
+)
+def test_gate_rejects_a_wheel_without_the_viewer(
+    tmp_path: Path, members: dict[str, bytes], error: str
+) -> None:
+    _write_dist(tmp_path / "dist", members)
+    result = _verify(tmp_path / "dist")
+    assert result.returncode == 1
+    assert error in result.stdout
+
+
+@pytest.mark.parametrize(
+    "version,sdist_version,error",
+    [
+        ("1.2.4.dev3", None, "-py3-none-any.whl has version 1.2.4.dev3"),
+        ("1.2.3", "1.2.4.dev3", ".tar.gz has version 1.2.4.dev3"),
+    ],
+)
+def test_gate_rejects_the_wrong_version(
+    tmp_path: Path, version: str, sdist_version: str | None, error: str
+) -> None:
+    _write_dist(tmp_path / "dist", GOOD_WHEEL, version, sdist_version)
+    result = _verify(tmp_path / "dist")
+    assert result.returncode == 1
+    assert f"{error}, expected 1.2.3" in result.stdout
+
+
+def test_gate_rejects_extra_or_missing_files(tmp_path: Path) -> None:
+    dist = tmp_path / "dist"
+    _write_dist(dist, GOOD_WHEEL)
+    (dist / "inspect_scout-1.2.3-py3-none-any.whl.metadata").write_text("")
+    result = _verify(dist)
+    assert result.returncode == 1
+    assert "exactly one wheel and one sdist" in result.stdout
+
+    assert _verify(tmp_path / "missing").returncode == 1

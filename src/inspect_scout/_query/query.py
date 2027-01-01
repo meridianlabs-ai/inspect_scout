@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from .condition import Condition
 from .condition_sql import condition_as_sql
-from .order_by import OrderBy
+from .order_by import OrderBy, OrderByNulls
 from .sql import ExecutableSQLDialect, quote_identifier, validate_column
 
 
@@ -27,11 +27,18 @@ class Query:
 
     Shuffle is implemented as ORDER BY shuffle_hash(col), ensuring it happens
     before limit—critical for random sampling (otherwise limit would select
-    the same N rows, then shuffle them). Cannot be combined with order_by.
+    the same N rows, then shuffle them). Takes precedence over order_by.
     """
 
     order_by: list[OrderBy] = field(default_factory=list)
     """Column names and directions for ordering (ASC/DESC)."""
+
+    @property
+    def shuffle_seed(self) -> int | None:
+        """Seed to shuffle with, or None if not shuffling (0 is a valid seed)."""
+        if self.shuffle is False:
+            return None
+        return 0 if self.shuffle is True else self.shuffle
 
     def to_sql_suffix(
         self,
@@ -71,14 +78,11 @@ class Query:
         order_by_clauses: list[str] = []
         register_shuffle: Callable[[Any], None] | None = None
 
-        if self.shuffle:
+        seed = self.shuffle_seed
+        if seed is not None:
             assert shuffle_column is not None, (
                 "shuffle_column required when shuffle is set"
             )
-            assert not self.order_by, (
-                "order_by is not meaningful when shuffle is enabled"
-            )
-            seed = 0 if self.shuffle is True else self.shuffle
             order_by_clauses.append(f"shuffle_hash({quote_identifier(shuffle_column)})")
             register_shuffle = _make_shuffle_registrar(dialect, seed)
         else:
@@ -89,7 +93,10 @@ class Query:
                 column = validate_column(ob.column, available_columns)
                 if ob.direction not in ("ASC", "DESC"):
                     raise ValueError(f"Unsupported order direction: {ob.direction!r}")
-                order_by_clauses.append(f"{quote_identifier(column)} {ob.direction}")
+                nulls = _nulls_clause(ob, dialect)
+                order_by_clauses.append(
+                    f"{quote_identifier(column)} {ob.direction}{nulls}"
+                )
 
         if order_by_clauses:
             parts.append(" ORDER BY " + ", ".join(order_by_clauses))
@@ -135,3 +142,13 @@ def _make_shuffle_registrar(
             raise ValueError(f"Shuffle not supported for dialect: {dialect}")
 
     return register
+
+
+def _nulls_clause(ob: OrderBy, dialect: ExecutableSQLDialect) -> str:
+    if not isinstance(ob, OrderByNulls):
+        return ""
+    # SQLite < 3.30 rejects NULLS FIRST/LAST; leave it out where it's the default.
+    sqlite_default = "FIRST" if ob.direction == "ASC" else "LAST"
+    if dialect == "sqlite" and ob.nulls == sqlite_default:
+        return ""
+    return f" NULLS {ob.nulls}"

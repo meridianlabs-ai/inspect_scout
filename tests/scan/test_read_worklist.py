@@ -73,6 +73,22 @@ async def test_worklist_from_yaml(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_worklist_from_yaml_flow_sequence(tmp_path: Path) -> None:
+    """Test loading a YAML flow sequence that is not valid JSON."""
+    yaml_file = tmp_path / "worklist.yaml"
+    yaml_file.write_text(
+        "[{'scanner': 'scanner_a', 'transcripts': ['transcript_1', 'transcript_2']}]\n"
+    )
+
+    result = await _resolve_worklist(yaml_file)
+
+    assert result is not None
+    assert len(result) == 1
+    assert result[0].scanner == "scanner_a"
+    assert result[0].transcripts == ["transcript_1", "transcript_2"]
+
+
+@pytest.mark.asyncio
 async def test_worklist_from_accepts_str_path(tmp_path: Path) -> None:
     """Test that _resolve_worklist accepts both str and Path."""
     # Create test data

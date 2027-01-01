@@ -2,19 +2,25 @@
 
 import io
 import json
+from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 from inspect_ai.model import ChatMessageUser
-from inspect_scout import scanner
+from inspect_scout import Loader, loader, scanner
 from inspect_scout._concurrency.common import ScannerJob
 from inspect_scout._scan import (
     _content_for_scanner,
     _scan_one,
     _streaming_eligible,
 )
-from inspect_scout._scanner.result import Result, SerializedTranscript
+from inspect_scout._scanner.result import (
+    ReferenceTranscript,
+    Result,
+    ResultReport,
+    SerializedTranscript,
+)
 from inspect_scout._scanner.scanner import Scanner, mark_streaming_support
 from inspect_scout._transcript.handle import (
     MaterializedTranscriptHandle,
@@ -51,6 +57,25 @@ def _plain_scanner() -> Scanner[Transcript]:
     return scan
 
 
+async def _scan_reports(
+    job: ScannerJob,
+    *,
+    fail_on_error: bool,
+    record_input: Literal["copy", "reference"] = "copy",
+) -> list[ResultReport]:
+    """Pull every item of `job` and scan it, one after the other."""
+    reports = [
+        await item.scan()
+        async for item in _scan_one(
+            job,
+            validation=None,
+            fail_on_error=fail_on_error,
+            record_input=record_input,
+        )
+    ]
+    return [report for report in reports if report is not None]
+
+
 def _materialized_handle(transcript: Transcript) -> MaterializedTranscriptHandle:
     """Build a materialized handle over an in-memory transcript."""
 
@@ -81,7 +106,7 @@ async def test_scan_one_with_handle_scanner() -> None:
     received: list[Any] = []
     s = _handle_scanner(received)
     job = ScannerJob(union_transcript=handle, scanner=s, scanner_name="hs")
-    reports = await _scan_one(job, validation=None, fail_on_error=True)
+    reports = await _scan_reports(job, fail_on_error=True)
     assert received == [handle]
     assert len(reports) == 1
     assert reports[0].input_type == "transcript"
@@ -100,10 +125,47 @@ async def test_scan_one_stream_error_contained() -> None:
 
     s = _plain_scanner()
     job = ScannerJob(union_transcript=handle, scanner=s, scanner_name="ps")
-    reports = await _scan_one(job, validation=None, fail_on_error=False)
+    reports = await _scan_reports(job, fail_on_error=False)
     assert len(reports) == 1
     assert reports[0].error is not None
     assert "corrupt sample JSON" in reports[0].error.error
+
+
+@pytest.mark.asyncio
+async def test_scan_one_stream_error_reference_mode_materialized_union() -> None:
+    """A stream error in reference mode records a reference, not the full union."""
+
+    @loader(messages="all", events="all")
+    def _raising_loader() -> Loader[Transcript]:
+        async def load(transcript: Transcript) -> AsyncIterator[Transcript]:
+            raise ValueError("corrupt during iteration")
+            yield transcript  # pragma: no cover - makes this an async generator
+
+        return load
+
+    @scanner(loader=_raising_loader())
+    def _raising_loader_scanner() -> Scanner[Transcript]:
+        async def scan(transcript: Transcript) -> Result:
+            return Result(value="ok")
+
+        return scan
+
+    transcript = Transcript(
+        transcript_id="t1", source_uri="file:///log.eval", messages=[], events=[]
+    )
+    job = ScannerJob(
+        union_transcript=transcript,
+        scanner=_raising_loader_scanner(),
+        scanner_name="rl",
+    )
+    reports = await _scan_reports(job, fail_on_error=False, record_input="reference")
+    assert len(reports) == 1
+    report_input = reports[0].input
+    assert isinstance(report_input, ReferenceTranscript)
+    assert (
+        report_input.content_json
+        == TranscriptContent(messages="all", events="all").to_json()
+    )
 
 
 def _scanner_with(
@@ -215,7 +277,7 @@ async def test_scan_one_records_serialized_input_for_spooled_handle(
         union_transcript=handle, scanner=_handle_scanner(), scanner_name="hs"
     )
     try:
-        reports = await _scan_one(job, validation=None, fail_on_error=True)
+        reports = await _scan_reports(job, fail_on_error=True)
     finally:
         await handle.aclose()
 

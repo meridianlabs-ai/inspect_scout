@@ -19,8 +19,8 @@ from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, AsyncIterator
 
-from inspect_ai.event import Event, ModelEvent
-from inspect_ai.model import ChatMessage, stable_message_ids
+from inspect_ai.event import Event
+from inspect_ai.model import ChatMessage
 
 if TYPE_CHECKING:
     from inspect_scout import Transcript
@@ -45,17 +45,18 @@ from inspect_swe._claude_code._events.tree import (
 )
 from inspect_swe._claude_code._events.util import parse_timestamp as _parse_timestamp
 
+from .._util import get_source_uri, total_active_time
 from .client import (
     CLAUDE_CODE_SOURCE_TYPE,
     _find_sessions_in_directory,
     discover_session_files,
     get_project_path_from_file,
-    get_source_uri,
     peek_first_timestamp,
     peek_slug,
     read_jsonl_events,
 )
 from .events import process_parsed_events
+from .message_ids import apply_edit_ids, apply_source_ids_or_hash_ids
 
 logger = getLogger(__name__)
 
@@ -122,23 +123,26 @@ async def claude_code(
             # Already handled as part of a merged slug group
             continue
 
-        if slug is not None and len(slug_groups.get(slug, [])) > 1:
-            # Multi-file slug group — merge and mark as processed
+        if slug is not None:
             processed_slugs.add(slug)
-            async for transcript in _merge_slug_group(slug_groups[slug], slug):
-                yield transcript
-                count += 1
-                if limit and count >= limit:
-                    return
+
+        if slug is not None and len(slug_groups.get(slug, [])) > 1:
+            transcripts = _merge_slug_group(slug_groups[slug], slug)
         else:
-            # Single file (no slug or only one file for this slug)
-            if slug is not None:
-                processed_slugs.add(slug)
-            async for transcript in _process_session_file(f):
-                yield transcript
-                count += 1
-                if limit and count >= limit:
-                    return
+            transcripts = _process_session_file(f)
+
+        async for transcript in transcripts:
+            apply_edit_ids(transcript.events)
+            # Replace the importer's clock after merging sessions and splitting
+            # on /clear so each output transcript has its own time origin.
+            if transcript.events:
+                start = min(event.timestamp for event in transcript.events)
+                for event in transcript.events:
+                    event.working_start = (event.timestamp - start).total_seconds()
+            yield transcript
+            count += 1
+            if limit and count >= limit:
+                return
 
 
 def _backfill_slug_groups(
@@ -261,6 +265,7 @@ def _merge_transcripts(transcripts: list["Transcript"], slug: str) -> "Transcrip
     first = transcripts[0]
     merged_events: list[Event] = list(first.events)
     merged_messages: list[ChatMessage] = list(first.messages)
+    messages_from: list[str] = list(first.messages_from or [])
     total_tokens = first.total_tokens or 0
 
     # Deduplicate session IDs while preserving order
@@ -283,6 +288,7 @@ def _merge_transcripts(transcripts: list["Transcript"], slug: str) -> "Transcrip
         merged_events.append(boundary_event)
         merged_events.extend(transcript.events)
         merged_messages.extend(transcript.messages)
+        messages_from.extend(transcript.messages_from or [])
 
         if transcript.total_tokens:
             total_tokens += transcript.total_tokens
@@ -298,8 +304,7 @@ def _merge_transcripts(transcripts: list["Transcript"], slug: str) -> "Transcrip
     timeline = timeline_build(merged_events)
     root = timeline.root
     if root.content:
-        wall_clock = (root.end_time() - root.start_time()).total_seconds()
-        total_time = wall_clock - root.idle_time()
+        total_time = total_active_time(root)
     else:
         total_time = sum(t.total_time for t in transcripts if t.total_time)
 
@@ -328,6 +333,7 @@ def _merge_transcripts(transcripts: list["Transcript"], slug: str) -> "Transcrip
         error=None,
         limit=None,
         messages=merged_messages,
+        messages_from=messages_from or None,
         events=merged_events,
         metadata=metadata,
     )
@@ -422,7 +428,7 @@ async def _create_transcript(
     from inspect_ai.event import timeline_build
 
     from inspect_scout import Transcript
-    from inspect_scout._transcript.messages import span_messages
+    from inspect_scout._transcript.messages import span_conversation
 
     session_path = session_file
     project_dir = session_path.parent
@@ -440,28 +446,24 @@ async def _create_transcript(
     ):
         scout_events.append(event)
 
+    hash_ids = apply_source_ids_or_hash_ids(events, scout_events)
+
     # Extract messages via timeline (excludes subagent messages, handles compaction)
     timeline = timeline_build(scout_events)
-    messages: list[ChatMessage] = span_messages(timeline.root, compaction="all")
+    conversation = span_conversation(timeline.root, compaction="all")
+    messages = conversation.messages
+    if hash_ids is not None:
+        hash_ids(messages)
 
     # Skip transcripts with no messages (e.g., system-only segments)
     if not messages:
         return None
 
-    # Apply stable message IDs
-    apply_ids = stable_message_ids()
-    for event in scout_events:
-        if isinstance(event, ModelEvent):
-            apply_ids(event)
-    apply_ids(messages)
-
     # Extract metadata
     metadata = extract_session_metadata(events)
     model_name = extract_model_name(events)
     total_tokens = sum_scout_tokens(scout_events)
-    root = timeline.root
-    wall_clock = (root.end_time() - root.start_time()).total_seconds()
-    total_time = wall_clock - root.idle_time()
+    total_time = total_active_time(timeline.root)
     first_timestamp = get_first_timestamp(events)
 
     # Get project path for task_set
@@ -491,6 +493,7 @@ async def _create_transcript(
         error=None,
         limit=None,
         messages=messages,
+        messages_from=[e.uuid for e in conversation.model_events if e.uuid] or None,
         events=scout_events,
         metadata=metadata,
     )

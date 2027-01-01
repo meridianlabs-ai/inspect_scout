@@ -161,6 +161,27 @@ def test_cli_project_worklist_merge_once(
     assert status.spec.worklist == expected
 
 
+def test_cli_model_override_keeps_generation_defaults_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_project_dir(
+        tmp_path,
+        monkeypatch,
+        f"transcripts: {LOGS_DIR}\n"
+        "model: uninstalled/project\n"
+        "model_base_url: https://project.invalid/v1\n"
+        "model_args: {region: project}\n"
+        "generate_config: {temperature: 0.9}\n",
+    )
+    # The helper passes --model mockllm/model.
+    spec = _run_cli_dry_run([str(BROKEN_SCANNER)], tmp_path, monkeypatch).spec
+    assert spec.model is not None
+    assert spec.model.model == "mockllm/model"
+    assert spec.model.base_url is None
+    assert spec.model.args == {}
+    assert spec.model.config.temperature == 0.9
+
+
 def test_cli_project_scanner_instantiated_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

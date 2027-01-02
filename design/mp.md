@@ -60,9 +60,10 @@ Both parent and child call `init_concurrency()` with their respective registries
 Orchestrates work distribution, result collection, and worker lifecycle:
 - **Producer task**: Feeds ParseJobs into `parse_job_queue`, sends sentinels when done
 - **Collector task**: Reads multiplexed `upstream_queue`, pattern matches on message types (results, metrics, semaphore requests), handles completion sentinels and shutdown signals
+- **Worker monitor task**: Watches the worker processes and stops the scan when one dies before completing
 - **Process manager**: Spawns workers with serialized context, manages SIGINT handlers, executes shutdown
 
-Producer and collector run in a single task group, enabling coordinated cancellation on Ctrl-C and automatic cleanup on failures.
+Producer, collector and worker monitor run in a single task group, enabling coordinated cancellation on Ctrl-C and automatic cleanup on failures.
 
 ### Worker Process (`_mp_subprocess.py`)
 Each worker runs its own event loop with two tasks:
@@ -80,10 +81,10 @@ Producer sends sentinels → workers complete and send `WorkerComplete` → coll
 SIGINT delivered only to parent (workers have `SIGINT=SIG_IGN`). Parent's task group cancelled, triggering shutdown sequence (see `_mp_shutdown.py`):
 
 1. **Signal workers**: Notify `shutdown_condition` → shutdown monitors cancel work tasks
-2. **Drain while waiting**: Actively drain both queues while waiting for workers to exit cleanly. This is critical: when the collector is cancelled, it stops reading from queues, causing OS pipes to fill. Workers trying to exit get stuck waiting for their feeder threads to finish, but feeder threads are blocked writing to full pipes. By draining in Phase 2, we unblock feeder threads and allow workers to exit cleanly without termination.
+2. **Drain while waiting**: Drain both queues while waiting for workers to exit cleanly (the `upstream_queue` on its daemon reader thread, since reading a message cut short by a killed worker never returns). This is critical: when the collector is cancelled, it stops reading from queues, causing OS pipes to fill. Workers trying to exit get stuck waiting for their feeder threads to finish, but feeder threads are blocked writing to full pipes. By draining in Phase 2, we unblock feeder threads and allow workers to exit cleanly without termination.
 3. **Phased termination**: SIGTERM stragglers that didn't exit, then SIGKILL survivors (typically none needed if Phase 2 succeeds)
 4. **Inject shutdown sentinel**: Put `ShutdownSentinel` into `upstream_queue` to wake collector if it's still blocked (workers terminated before sending normal completion sentinels)
-5. **Final drain**: Drain any remaining items (typically small since Phase 2 drained most)
+5. **Final drain**: Drain any remaining parse jobs (typically small since Phase 2 drained most)
 6. **Cleanup**: Close queues, wait for feeder threads, cancel join threads
 
 **Key design:** Workers ignore SIGINT to avoid races. Parent coordinates shutdown via condition variable + drain-while-waiting to unblock feeder threads. Most queue items are drained during Phase 2 while workers exit, preventing feeder thread deadlock. Shutdown sentinel injection prevents collector deadlock if workers are forcibly terminated.
@@ -91,3 +92,5 @@ SIGINT delivered only to parent (workers have `SIGINT=SIG_IGN`). Parent's task g
 ### Worker error transport
 
 The collector raises `WorkerProcessError` from a `WorkerError` diagnostic. See [exception handling](exception_handling.md) for the containment boundary and public reporting behavior.
+
+A worker that is killed, or exits with a non-zero code without reporting, raises `WorkerProcessExitError`. For an exit with a code, the monitor sends a `WorkerExited` notice through the `upstream_queue`, so that a `WorkerError` sent before it wins. A worker that died mid-write holds the queue's write lock and blocks that notice, so the monitor raises the error itself after a signal, or when nothing has reached the collector for a few seconds after the exit.

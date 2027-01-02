@@ -18,8 +18,6 @@ from .._scanner.filter import _reject_bare_string
 from .._scanner.util import _event_id
 from .._transcript.messages import span_messages
 from .._transcript.timeline import _walk_spans
-from .._transcript.types import MessageFilter
-from .._transcript.util import _matches_filter
 
 ShownEvent = Literal[
     "approval",
@@ -61,7 +59,6 @@ def timeline_thread(
     compaction: Literal["all", "last"] | int,
     depth: int | None,
     include_utility: bool,
-    messages: MessageFilter,
 ) -> list[ChatMessage]:
     """The messages a timeline scan reads, one agent's after another's."""
     agents = timeline_filter(timeline, lambda s: s.span_type != "scorers")
@@ -71,7 +68,6 @@ def timeline_thread(
             agents.root, depth=depth, include_utility=include_utility
         )
         for message in span_messages(span, compaction=compaction)
-        if _matches_filter(message, messages)
     ]
 
 
@@ -97,6 +93,7 @@ class EventPlacer:
         self._last = len(message_ids) - 1
         self._shown = shown
         self._position = -1
+        self._turn = -1
         self._entries: defaultdict[int, list[EventEntry]] = defaultdict(list)
         self._off_thread = False
         self._off_thread_entries: list[EventEntry] = []
@@ -108,13 +105,15 @@ class EventPlacer:
             position = self._find(choices[0].message.id if choices else None)
             self._off_thread = position is None
             if position is not None:
+                self._turn = position
                 self._move_to(position)
         elif isinstance(event, ToolEvent):
             position = self._find(event.message_id)
             if position is not None:
-                # Parallel calls can end in another order than their results
-                # stand in the thread.
-                self._move_to(max(self._position, position))
+                # The results of one turn's parallel calls can be recorded in
+                # another order than they stand in the thread.
+                same_turn = self._turn < position
+                self._move_to(max(self._position, position) if same_turn else position)
         elif event.event in self._shown:
             text = event_as_str(event)
             if text:
@@ -133,26 +132,33 @@ class EventPlacer:
         self._off_thread = False
         self._position = position
 
-    def _after(self, position: int) -> list[EventEntry]:
+    def after(self, position: int) -> list[EventEntry]:
+        """The entries after the message at ``position``, or ahead of all for -1."""
         entries = self._entries.get(position, [])
         return entries + self._off_thread_entries if position == self._last else entries
 
-    def placed(self, messages: Iterable[ChatMessage]) -> list[ChatMessage]:
-        """``messages`` with the entries placed among them."""
-        result: list[ChatMessage] = [*self._after(-1)]
-        for position, message in enumerate(messages):
-            result += [message, *self._after(position)]
-        return result
-
-    async def placed_stream(
+    async def placed(
         self, messages: AsyncIterator[ChatMessage]
     ) -> AsyncIterator[ChatMessage]:
-        """``placed()`` for a stream of messages."""
-        for entry in self._after(-1):
+        """``messages`` with the entries placed among them."""
+        for entry in self.after(-1):
             yield entry
         position = 0
         async for message in messages:
             yield message
-            for entry in self._after(position):
+            for entry in self.after(position):
                 yield entry
             position += 1
+
+
+def place_events(
+    thread: Sequence[ChatMessage], events: Iterable[Event], shown: Collection[str]
+) -> list[ChatMessage]:
+    """``thread`` with the shown ``events`` placed in it as entries."""
+    placer = EventPlacer([m.id for m in thread], shown)
+    for event in events:
+        placer.add(event)
+    result: list[ChatMessage] = [*placer.after(-1)]
+    for position, message in enumerate(thread):
+        result += [message, *placer.after(position)]
+    return result

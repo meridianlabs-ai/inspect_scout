@@ -31,6 +31,7 @@ from inspect_ai.scorer import Score, ScoreEdit
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_scout import llm_scanner, multi_scanner, scan, transcripts_from
 from inspect_scout._grep_scanner._event import event_as_str
+from inspect_scout._llm_scanner._events import place_events
 from inspect_scout._scanner.scanner import Scanner, config_for_scanner
 from inspect_scout._transcript.handle import SpooledTranscriptHandle
 from inspect_scout._transcript.types import Transcript, TranscriptContent
@@ -267,7 +268,7 @@ async def test_an_event_after_parallel_tool_calls_follows_their_last_result() ->
 
 
 def _without_messages() -> Transcript:
-    """An agent with sub-agents and a model-graded score, opened without messages.
+    """An agent with sub-agents and a model-graded score, as its events alone.
 
     The main agent takes its last turn after the sub-agents have run.
     """
@@ -302,7 +303,7 @@ def _outputs(prompts: list[str]) -> list[str]:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("streamed", [False, True], ids=["loaded", "streamed"])
-async def test_without_messages_the_thread_comes_from_the_model_events(
+async def test_content_that_loads_events_shows_them_in_each_agents_thread(
     streamed: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     transcript = _without_messages()
@@ -320,6 +321,7 @@ async def test_without_messages_the_thread_comes_from_the_model_events(
     scan_fn = llm_scanner(
         question="Is the score justified?",
         answer="boolean",
+        content=TranscriptContent(events="all"),
         events="all",
         model=_recording_model(recorded),
     )
@@ -360,6 +362,26 @@ async def test_messages_that_content_leaves_out_do_not_come_back(
     ]
 
 
+def test_an_event_after_a_sub_agent_returns_to_the_agents_tool_result() -> None:
+    thread: list[ChatMessage] = [
+        ChatMessageAssistant(id="a1", content=""),
+        ChatMessageTool(id="t1", content=""),
+        ChatMessageAssistant(id="a2", content=""),
+        ChatMessageAssistant(id="sub-agent", content=""),
+    ]
+    events: list[Event] = [
+        _model(1, "a1"),
+        _model(2, "sub-agent"),
+        _tool(3, "t1"),
+        _info(4, "the sub-agent is done"),
+        _model(5, "a2"),
+    ]
+
+    placed = place_events(thread, events, ["info"])
+
+    assert [m.id for m in placed] == ["a1", "t1", "info-4", "a2", "sub-agent"]
+
+
 def test_a_panel_can_show_every_event() -> None:
     multi_scanner(
         llm_scanner(question="Is it?", answer="boolean", events="all"), epochs=2
@@ -375,6 +397,7 @@ async def test_events_are_shown_when_the_model_was_never_called(
     scan_fn = llm_scanner(
         question="Is the score justified?",
         answer="boolean",
+        content=TranscriptContent(events="all"),
         events="all",
         model=_recording_model(recorded),
     )
@@ -396,10 +419,6 @@ async def test_events_are_shown_when_the_model_was_never_called(
         pytest.param({"events": "score"}, id="bare-string"),
         pytest.param({"events": ["model"]}, id="the-thread-itself"),
         pytest.param({"events": ["score"], "timeline": "agent"}, id="timeline"),
-        pytest.param(
-            {"events": ["score"], "content": TranscriptContent(events="all")},
-            id="content-events",
-        ),
         pytest.param(
             {"events": ["score"], "content": TranscriptContent(timeline=True)},
             id="content-timeline",

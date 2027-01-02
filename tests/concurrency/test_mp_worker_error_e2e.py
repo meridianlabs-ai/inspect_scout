@@ -295,6 +295,8 @@ def test_simultaneous_worker_failures_finish_with_useful_diagnostic(
     [
         ("sigkill", "killed by SIGKILL, possibly out of memory"),
         ("exit", "exit code 3"),
+        ("exit_mid_write", "exit code 3"),
+        ("sigkill_mid_write", "killed by SIGKILL, possibly out of memory"),
     ],
 )
 def test_dead_worker_ends_scan(tmp_path: Path, mode: str, how: str) -> None:

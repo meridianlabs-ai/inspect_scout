@@ -10,8 +10,12 @@ import json
 import multiprocessing
 import os
 import signal
+import struct
+import threading
 from contextlib import ExitStack, redirect_stdout
+from multiprocessing.connection import Connection
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import anyio
@@ -23,6 +27,7 @@ from inspect_ai.util import concurrency
 from inspect_scout import Result, Scanner, scan, scanner, transcripts_db
 from inspect_scout._concurrency import multi_process
 from inspect_scout._concurrency._mp_semaphore import MPConcurrencySemaphore
+from inspect_scout._recorder.file import FileRecorder
 from inspect_scout._scanresults import scan_results_df
 from inspect_scout._transcript.factory import transcripts_from
 from inspect_scout._transcript.types import Transcript
@@ -52,6 +57,26 @@ def _raise_provider_error(provider: str) -> None:
     raise error_type("scout worker failure fixture", response=response, body=None)
 
 
+def _die_during_next_queue_write(signum: int | None) -> None:
+    """Have this worker die while it sends its next item to the parent.
+
+    That leaves the item's frame cut short and the queue's write lock held.
+    Without a signal it exits as native code calling `exit()` would.
+    """
+    send_bytes = vars(Connection)["_send_bytes"]
+
+    def die_in_feeder_thread(connection: "Connection[Any, Any]", buf: bytes) -> None:
+        if threading.current_thread().name != "QueueFeederThread":
+            send_bytes(connection, buf)
+            return
+        os.write(connection.fileno(), struct.pack("!i", len(buf)))
+        if signum is not None:
+            os.kill(os.getpid(), signum)
+        os._exit(3)
+
+    patch.object(Connection, "_send_bytes", die_in_feeder_thread).start()
+
+
 def _error_scanner(provider: str, attempts: Path, mode: str) -> Scanner[Transcript]:
     @scanner(name="worker_error_616", messages="all")
     def factory() -> Scanner[Transcript]:
@@ -79,6 +104,16 @@ def _error_scanner(provider: str, attempts: Path, mode: str) -> Scanner[Transcri
                 if mode == "exit":
                     # stand-in for native code calling exit()
                     os._exit(3)
+                if mode == "exit_mid_write":
+                    _die_during_next_queue_write(None)
+                    return Result(value="ok")
+                if mode == "sigkill_mid_write":
+                    # once the parent is busy, and so not reading the queue
+                    with anyio.fail_after(20):
+                        while not (attempts / "recording").exists():
+                            await anyio.sleep(0.02)
+                    _die_during_next_queue_write(signal.SIGKILL)
+                    return Result(value="ok")
                 _raise_provider_error(provider)
             return Result(value="ok")
 
@@ -138,6 +173,14 @@ def run_scenario(
             stack.enter_context(
                 patch.object(multi_process, "UPSTREAM_QUEUE_MAXSIZE", 1)
             )
+
+        if mode == "sigkill_mid_write":
+
+            async def record(*args: object) -> None:
+                (attempts / "recording").touch()
+                await anyio.sleep(60)
+
+            stack.enter_context(patch.object(FileRecorder, "record", record))
 
         if api == "sync":
             status = scan(
@@ -213,7 +256,15 @@ if __name__ == "__main__":
     parser.add_argument("--api", choices=("sync", "async"), default="async")
     parser.add_argument(
         "--mode",
-        choices=("normal", "multiple", "pressure", "sigkill", "exit"),
+        choices=(
+            "normal",
+            "multiple",
+            "pressure",
+            "sigkill",
+            "exit",
+            "exit_mid_write",
+            "sigkill_mid_write",
+        ),
         default="normal",
     )
     args = parser.parse_args()

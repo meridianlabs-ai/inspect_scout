@@ -213,11 +213,15 @@ class Summary(BaseModel):
             all_entries = kept + new_entries
             tot_results.validation = ValidationResults.from_entries(all_entries)
 
-    def _report_error(self, scanner: str) -> None:
+    def _report_error(self, transcript_id: str, scanner: str) -> None:
         if scanner not in self.scanners:
             self.scanners[scanner] = ScannerSummary()
-        self.scanners[scanner].scans += 1
-        self.scanners[scanner].errors += 1
+        tot_results = self.scanners[scanner]
+        earlier = self._earlier_attempts.pop((transcript_id, scanner), None)
+        if earlier is not None:
+            _remove_attempt(tot_results, earlier)
+        tot_results.scans += 1
+        tot_results.errors += 1
 
     def _expect_retries(
         self, earlier_attempts: Mapping[tuple[str, str], AttemptCounts]

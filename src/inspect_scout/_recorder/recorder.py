@@ -279,6 +279,10 @@ class ScanResultsDB(Status):
             file_conn.close()
 
 
+class ResultsStoredError(Exception):
+    """Recording failed after the transcript's results were stored."""
+
+
 class ScanRecorder(abc.ABC):
     @abc.abstractmethod
     async def init(

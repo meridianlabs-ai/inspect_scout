@@ -34,6 +34,7 @@ from pydantic import JsonValue
 from pydantic_core import to_json
 from upath import UPath
 
+from inspect_scout._recorder.recorder import ResultsStoredError
 from inspect_scout._recorder.summary import AttemptCounts, Summary, positive_results
 from inspect_scout._util.constants import TRANSCRIPT_METADATA_MAX_CHARS
 from inspect_scout._util.path import normalize_for_hashing
@@ -285,23 +286,28 @@ class RecorderBuffer:
         # updates and never observe a partial state on disk. the results are
         # already on disk, so a cancellation must not leave them uncounted: a
         # resume takes an errored transcript's results back out of the summary.
-        with anyio.CancelScope(shield=True):
-            async with self._state.lock:
-                assert self._state.summary is not None  # set in __init__
-                self._state.summary._report(transcript, scanner, results, metrics)
-                _persist_scan_summary(self._buffer_dir, self._state.summary)
-                # these results replace the transcript's earlier ones, so they
-                # also replace its earlier errors (e.g. on a successful retry)
-                self._replace_errors(
-                    transcript.transcript_id,
-                    scanner,
-                    [result.error for result in results if result.error is not None],
-                )
+        try:
+            with anyio.CancelScope(shield=True):
+                async with self._state.lock:
+                    assert self._state.summary is not None  # set in __init__
+                    self._state.summary._report(transcript, scanner, results, metrics)
+                    _persist_scan_summary(self._buffer_dir, self._state.summary)
+                    # these results replace the transcript's earlier ones, so they
+                    # also replace its earlier errors (e.g. on a successful retry)
+                    self._replace_errors(
+                        transcript.transcript_id,
+                        scanner,
+                        [r.error for r in results if r.error is not None],
+                    )
+        except Exception as ex:
+            raise ResultsStoredError(
+                f"Unable to update the scan summary and errors: {ex}"
+            ) from ex
 
     async def record_error(self, error: Error) -> None:
         async with self._state.lock:
             assert self._state.summary is not None  # set in __init__
-            self._state.summary._report_error(error.scanner)
+            self._state.summary._report_error(error.transcript_id, error.scanner)
             _persist_scan_summary(self._buffer_dir, self._state.summary)
             self._replace_errors(error.transcript_id, error.scanner, [error])
 

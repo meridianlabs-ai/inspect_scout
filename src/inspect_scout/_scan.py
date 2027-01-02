@@ -102,7 +102,7 @@ from ._recorder.factory import (
     scan_recorder_for_location,
     scan_recorder_type_for_location,
 )
-from ._recorder.recorder import ScanRecorder, Status
+from ._recorder.recorder import ResultsStoredError, ScanRecorder, Status
 from ._scan_credentials import ScanModels, fill_scan_credentials
 from ._scancontext import ScanContext, create_scan, resume_scan
 from ._scanjob import (
@@ -955,6 +955,8 @@ async def _scan_async_inner(
                         metrics = accumulate_metrics(scanner, results)
                         try:
                             await recorder.record(transcript, scanner, results, metrics)
+                        except ResultsStoredError:
+                            raise
                         except Exception as ex:
                             if fail_on_error:
                                 raise
@@ -967,6 +969,8 @@ async def _scan_async_inner(
                                 await recorder.record(
                                     transcript, scanner, results, metrics
                                 )
+                            except ResultsStoredError:
+                                raise
                             except Exception:
                                 # no row can be written when the cause is the
                                 # transcript's own fields (e.g. its metadata)

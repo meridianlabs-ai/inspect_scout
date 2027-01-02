@@ -10,8 +10,9 @@ from inspect_scout._recorder.buffer import (
     cleanup_buffer_dir,
 )
 from inspect_scout._recorder.file import FileRecorder
-from inspect_scout._scanner.result import Error
+from inspect_scout._scanner.result import Error, Result, ResultReport
 from inspect_scout._scanspec import ScannerSpec, ScanSpec
+from inspect_scout._transcript.types import Transcript, TranscriptInfo
 
 
 def _make_spec(scanners: list[str]) -> ScanSpec:
@@ -90,29 +91,51 @@ async def test_init_truncates_errors(tmp_path: Path, scout_buffer_dir: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_resume_drops_errors_without_errored_results(
+async def test_resume_drops_errors_of_transcripts_with_results(
     tmp_path: Path, scout_buffer_dir: Path
 ) -> None:
-    """`resume` keeps only the errors of transcripts whose results are errors.
+    """`resume` drops an error when its transcript's results include none.
 
-    Errored transcripts are re-processed (is_recorded returns False for
-    errored results). An error entry with no errored result behind it is
-    stale and would incorrectly mark the scan as incomplete.
+    The transcript isn't scanned again, so the stale entry would mark the scan
+    as incomplete. An error of a transcript without results is outstanding: the
+    results could not be recorded, and the transcript is scanned again.
     """
     scans_location = str(tmp_path / "scans")
     spec = _make_spec(["s"])
 
     rec1 = FileRecorder()
     await rec1.init(spec, scans_location)
-    stale = Error(
-        transcript_id="t1", scanner="s", error="test", traceback="", refusal=False
+    await rec1.record(
+        TranscriptInfo(transcript_id="recorded"),
+        "s",
+        [
+            ResultReport(
+                input_type="transcript",
+                input_ids=["recorded"],
+                input=Transcript(transcript_id="recorded"),
+                result=Result(value=True),
+                validation=None,
+                error=None,
+                events=[],
+                model_usage={},
+            )
+        ],
+        None,
     )
     with open(str(rec1._scan_buffer._error_file), "w") as f:
-        f.write(stale.model_dump_json() + "\n")
+        for transcript_id in ("recorded", "unrecorded"):
+            error = Error(
+                transcript_id=transcript_id,
+                scanner="s",
+                error="test",
+                traceback="",
+                refusal=False,
+            )
+            f.write(error.model_dump_json() + "\n")
 
     rec2 = FileRecorder()
     await rec2.resume(rec1.scan_dir.as_posix())
-    assert rec2._scan_buffer._error_file.read_text() == ""
+    assert [e.transcript_id for e in await rec2.errors()] == ["unrecorded"]
 
 
 @pytest.mark.asyncio

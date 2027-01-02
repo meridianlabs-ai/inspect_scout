@@ -22,6 +22,7 @@ from typing import (
 )
 
 import pandas as pd
+from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.zip_common import ZipEntry
 from inspect_ai.analysis._dataframe.columns import Column
@@ -293,6 +294,10 @@ class EvalLogTranscriptsView(TranscriptsView):
     DataFrame) is converted to SQLite on first connect(). This conversion is
     cached using named in-memory databases with shared cache, so subsequent
     connections to the same logs reuse the existing database.
+
+    `shared=False` avoids the caches that views share: the SQLite databases, the
+    copies of remote logs and the ZIP directories. They are not safe to use from
+    several event loops, and go stale when a log is rewritten.
     """
 
     @staticmethod
@@ -302,8 +307,11 @@ class EvalLogTranscriptsView(TranscriptsView):
     def __init__(
         self,
         logs: Logs | pd.DataFrame,
+        *,
+        shared: bool = True,
     ):
-        self._files_cache = init_task_files_cache()
+        self._files_cache = init_task_files_cache() if shared else None
+        self._zip_reader_type = CachingAsyncZipReader if shared else AsyncZipReader
 
         # pandas required
         verify_df_prerequisites()
@@ -313,7 +321,7 @@ class EvalLogTranscriptsView(TranscriptsView):
             self._cache_key: str | None = None
             self._logs_input: Logs | pd.DataFrame = logs
         else:
-            self._cache_key = _compute_cache_key_from_logs(logs)
+            self._cache_key = _compute_cache_key_from_logs(logs) if shared else None
             self._logs_input = logs
 
         # sqlite connection (starts out none)
@@ -725,7 +733,7 @@ class EvalLogTranscriptsView(TranscriptsView):
                     if self._files_cache
                     else t.source_uri
                 )
-                zip_reader = CachingAsyncZipReader(fs, source_uri)
+                zip_reader = self._zip_reader_type(fs, source_uri)
                 entry = await zip_reader.get_member_entry(sample_filename)
                 inner_cm = await zip_reader.open_member_raw(entry)
             except BaseException:
@@ -770,7 +778,7 @@ class EvalLogTranscriptsView(TranscriptsView):
 
     async def _get_zip_reader_and_entry(
         self, t: TranscriptInfo
-    ) -> tuple[CachingAsyncZipReader, ZipEntry]:
+    ) -> tuple[AsyncZipReader, ZipEntry]:
         """Get ZIP reader and entry for transcript's sample file."""
         id_, epoch = self._get_sample_id_and_epoch(t)
         sample_file_name = f"samples/{id_}_epoch_{epoch}.json"
@@ -787,7 +795,7 @@ class EvalLogTranscriptsView(TranscriptsView):
             if self._files_cache
             else t.source_uri
         )
-        zip_reader = CachingAsyncZipReader(self._fs, source_uri)
+        zip_reader = self._zip_reader_type(self._fs, source_uri)
         entry = await zip_reader.get_member_entry(sample_file_name)
         return zip_reader, entry
 

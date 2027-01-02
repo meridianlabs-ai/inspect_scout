@@ -2,6 +2,7 @@
 
 import base64
 import shutil
+import threading
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -9,17 +10,20 @@ from pathlib import Path
 from typing import Any, Literal
 
 import anyio
+import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from inspect_ai._util._async import tg_collect
 from inspect_ai.log import read_eval_log_sample_summaries_async
 from inspect_ai.model import ChatMessageUser
 from inspect_scout import Result, Scanner, scan, scanner
 from inspect_scout._scanspec import ScanTranscripts
 from inspect_scout._transcript.database.factory import transcripts_db
 from inspect_scout._transcript.factory import transcripts_from
+from inspect_scout._transcript.json.reducer import message_item_coroutine
 from inspect_scout._transcript.types import Transcript
 from inspect_scout._view import _input_reference
 from inspect_scout._view._api_v2 import v2_api_app
@@ -254,3 +258,37 @@ async def test_standalone_database_source(tmp_path: Path) -> None:
     log.rename(location / log.name)
     body = _get(client, row.url())
     assert body["input"]["messages"][0]["content"] == "from the database"
+
+
+@pytest.mark.asyncio
+async def test_another_request_finishes_during_a_read(
+    reference_row: ScanRow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = threading.Event()
+    resume = threading.Event()
+
+    def paused(*args: Any, **kwargs: Any) -> Any:
+        started.set()
+        if not resume.wait(timeout=10):
+            raise TimeoutError("the other request did not finish")
+        return message_item_coroutine(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "inspect_scout._transcript.json.load_filtered.message_item_coroutine", paused
+    )
+    app = v2_api_app(input_reference_resolver=resolve_standalone_input)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+
+        async def read_input() -> None:
+            body = (await client.get(reference_row.url())).json()
+            assert body["input"] is not None, body["input_error"]
+
+        async def read_uuid() -> None:
+            assert await anyio.to_thread.run_sync(started.wait, 10)
+            response = await client.get(reference_row.url(["uuid"]))
+            assert response.json() == {"uuid": reference_row.uuid}
+            resume.set()
+
+        await tg_collect([read_input, read_uuid])

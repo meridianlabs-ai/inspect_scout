@@ -18,6 +18,7 @@ the DuckDB read path.
 from __future__ import annotations
 
 import itertools
+import os
 import struct
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -303,7 +304,7 @@ def _page_stream(chunk: _ChunkSource, offset: int, size: int, zstd: bool) -> _St
     # adapter is sufficient despite the stubs asking for a full IO[bytes].
     return _Stream(
         zstandard.ZstdDecompressor().stream_reader(
-            cast(IO[bytes], source), read_size=FILE_READ_SIZE
+            cast(IO[bytes], source), read_size=FILE_READ_SIZE, read_across_frames=True
         )
     )
 
@@ -401,9 +402,11 @@ class ParquetContentReader:
 
     def __init__(self, path: str, row: int) -> None:
         """Open `path` on the row at position `row`, counted from 0."""
+        # The directory picks the filesystem: a file name may contain "::".
+        fs = filesystem(os.path.dirname(path)).fs
         # cache_type="none": fsspec readahead would turn each ~30-byte header
         # read into a multi-MB block fetch.
-        self._file: IO[bytes] = filesystem(path).fs.open(path, "rb", cache_type="none")
+        self._file: IO[bytes] = fs.open(path, "rb", cache_type="none")
         try:
             self._metadata = pq.read_metadata(self._file)
             # Keyed by path, not name: a nested leaf can share a top-level
@@ -469,6 +472,8 @@ class ParquetContentReader:
             raise PageReaderUnsupportedError(
                 f"physical type {schema_column.physical_type}"
             )
+        if schema_column.max_repetition_level:
+            raise PageReaderUnsupportedError("repeated column")
         chunk_meta = self._metadata.row_group(self._row_group).column(column_i)
         if chunk_meta.compression not in ("ZSTD", "UNCOMPRESSED"):
             raise PageReaderUnsupportedError(f"codec {chunk_meta.compression}")

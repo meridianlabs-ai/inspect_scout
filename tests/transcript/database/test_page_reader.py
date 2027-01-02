@@ -120,6 +120,18 @@ def test_remote_filesystem_matches_source() -> None:
     assert cells == expected(VALUES)
 
 
+@pytest.mark.parametrize("location", ["local", "memory://page-reader-tests"])
+def test_file_name_with_double_colon_is_read(tmp_path: Path, location: str) -> None:
+    """Fsspec would take the parts of such a name for chained filesystems."""
+    directory = UPath(tmp_path if location == "local" else location)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = f"{directory}/batch::draft::v2.parquet"
+    with directory.fs.open(path, "wb") as f:
+        pq.write_table(pa.table({"events": ["[]"]}), f, compression="zstd")
+
+    assert read_cell(path, 0) == b"[]"
+
+
 def test_cells_cover_only_columns_in_the_file(tmp_path: Path) -> None:
     path = str(tmp_path / "data.parquet")
     write_file(path, VALUES)

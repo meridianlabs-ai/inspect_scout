@@ -214,14 +214,14 @@ class Summary(BaseModel):
             tot_results.validation = ValidationResults.from_entries(all_entries)
 
     def _report_error(self, transcript_id: str, scanner: str) -> None:
+        # the error replaces no recorded results, so a retried transcript's
+        # earlier attempt still stands
+        if (transcript_id, scanner) in self._earlier_attempts:
+            return
         if scanner not in self.scanners:
             self.scanners[scanner] = ScannerSummary()
-        tot_results = self.scanners[scanner]
-        earlier = self._earlier_attempts.pop((transcript_id, scanner), None)
-        if earlier is not None:
-            _remove_attempt(tot_results, earlier)
-        tot_results.scans += 1
-        tot_results.errors += 1
+        self.scanners[scanner].scans += 1
+        self.scanners[scanner].errors += 1
 
     def _expect_retries(
         self, earlier_attempts: Mapping[tuple[str, str], AttemptCounts]

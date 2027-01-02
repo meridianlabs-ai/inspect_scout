@@ -1,13 +1,17 @@
 import io
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import pandas as pd
 
 from inspect_scout._query import Column, Query
 from inspect_scout._scanspec import ScanTranscripts
-from inspect_scout._transcript.database.database import TranscriptsDB, TranscriptsView
+from inspect_scout._transcript.database.database import TranscriptsDB
 from inspect_scout._transcript.transcripts import Transcripts
 from inspect_scout._util.constants import TRANSCRIPT_SOURCE_DATABASE
+
+if TYPE_CHECKING:
+    from inspect_scout._transcript.database.parquet import ParquetTranscriptsDB
+    from inspect_scout._transcript.eval_log import EvalLogTranscriptsView
 
 
 def transcripts_view(
@@ -15,7 +19,7 @@ def transcripts_view(
     *,
     index_query: Query | None = None,
     source_type: Literal["database", "eval_log"] | None = None,
-) -> TranscriptsView:
+) -> "ParquetTranscriptsDB | EvalLogTranscriptsView":
     """Open a read-only transcript database or eval log.
 
     Args:

@@ -261,6 +261,15 @@ async def test_select_all(populated_db: ParquetTranscriptsDB) -> None:
 
 
 @pytest.mark.asyncio
+async def test_structured_score_round_trip(parquet_db: ParquetTranscriptsDB) -> None:
+    """The stored spelling of a score is not part of the transcript's identity."""
+    await parquet_db.insert([create_sample_transcript(score={"k": "é"})])
+    [info] = [row async for row in parquet_db.select()]
+    assert info.score == {"k": "é"}
+    assert type(info).model_validate_json(info.model_dump_json()) == info
+
+
+@pytest.mark.asyncio
 async def test_select_with_where(populated_db: ParquetTranscriptsDB) -> None:
     """Test filtering by metadata conditions."""
     # Filter by model (now a direct column, not nested in metadata JSON)

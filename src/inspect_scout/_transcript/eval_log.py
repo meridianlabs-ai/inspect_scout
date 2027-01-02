@@ -292,7 +292,8 @@ class EvalLogTranscriptsView(TranscriptsView):
     All queries operate on an in-memory SQLite database. The input (Logs or
     DataFrame) is converted to SQLite on first connect(). This conversion is
     cached using named in-memory databases with shared cache, so subsequent
-    connections to the same logs reuse the existing database.
+    connections to the same logs reuse the existing database. With `shared=False`
+    the view keeps its own, which no other thread can replace during a read.
     """
 
     @staticmethod
@@ -302,6 +303,8 @@ class EvalLogTranscriptsView(TranscriptsView):
     def __init__(
         self,
         logs: Logs | pd.DataFrame,
+        *,
+        shared: bool = True,
     ):
         self._files_cache = init_task_files_cache()
 
@@ -313,7 +316,7 @@ class EvalLogTranscriptsView(TranscriptsView):
             self._cache_key: str | None = None
             self._logs_input: Logs | pd.DataFrame = logs
         else:
-            self._cache_key = _compute_cache_key_from_logs(logs)
+            self._cache_key = _compute_cache_key_from_logs(logs) if shared else None
             self._logs_input = logs
 
         # sqlite connection (starts out none)

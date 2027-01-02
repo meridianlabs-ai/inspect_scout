@@ -12,10 +12,10 @@ from .._scanner.result import _serialize_input
 from .._scanresults import (
     _InputReferenceNotFound,
     _InvalidInputContent,
-    resolve_input_reference_async,
+    resolve_input_reference,
 )
 from .._scanspec import ScanTranscripts
-from .._transcript.types import Transcript, TranscriptTooLargeError
+from .._transcript.types import TranscriptTooLargeError
 
 logger = getLogger(__name__)
 
@@ -83,13 +83,7 @@ async def resolve_standalone_input(
         content = row.get("input_content")
         if content is not None and (not isinstance(content, str) or not content):
             raise _InvalidInputContent("expected nonempty JSON in input_content")
-        transcript = await resolve_input_reference_async(
-            row,
-            transcripts=location,
-            max_bytes=MAX_INPUT_BYTES,
-            source_type="database" if location else "eval_log",
-        )
-        return await anyio.to_thread.run_sync(_serialize_transcript, transcript)
+        return await anyio.to_thread.run_sync(_read_input, row, location)
     except _InvalidInputContent as ex:
         raise InputReferenceUnavailable(
             "not_resolved", "The result row's content filters could not be read."
@@ -134,7 +128,14 @@ def _permission_denied(error: Exception) -> bool:
     return False
 
 
-def _serialize_transcript(transcript: Transcript) -> ResolvedInput:
+def _read_input(row: Mapping[str, Any], location: str | None) -> ResolvedInput:
+    """Read and serialize on this thread, whose event loop no other request shares."""
+    transcript = resolve_input_reference(
+        row,
+        transcripts=location,
+        max_bytes=MAX_INPUT_BYTES,
+        source_type="database" if location else "eval_log",
+    )
     value, data = _serialize_input(transcript, "transcript", pool_dedup=True)
     return ResolvedInput(
         input=value.decode("utf-8"),

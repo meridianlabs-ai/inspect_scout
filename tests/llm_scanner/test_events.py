@@ -264,6 +264,19 @@ async def test_a_cited_event_entry_is_an_event_reference() -> None:
             ["a1", "t1", "t2", "info-5", "a2", "sub-agent"],
             id="back-to-parallel-results",
         ),
+        pytest.param(
+            ["a1", "t1", "outer", "t2", "inner"],
+            [
+                _model(1, "a1"),
+                _model(2, "outer"),
+                _model(3, "inner"),
+                _tool(4, "t2"),
+                _tool(5, "t1"),
+                _info(6, ""),
+            ],
+            ["a1", "t1", "info-6", "outer", "t2", "inner"],
+            id="back-through-nested-sub-agents",
+        ),
     ],
 )
 def test_an_event_follows_the_last_result_of_the_turn(

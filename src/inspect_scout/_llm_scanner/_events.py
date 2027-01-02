@@ -31,7 +31,9 @@ ShownEvent = Literal[
 """Event types ``llm_scanner(events=...)`` can show."""
 
 
-def shown_events(events: Literal["all"] | list[ShownEvent] | None) -> list[str]:
+def shown_events(
+    events: Literal["all"] | list[ShownEvent] | None,
+) -> list[ShownEvent]:
     """The event types to show.
 
     Raises:

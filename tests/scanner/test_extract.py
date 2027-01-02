@@ -32,6 +32,7 @@ from inspect_ai.model import (
 from inspect_ai.model._model import collapse_consecutive_user_messages
 from inspect_ai.tool import ToolCall, ToolCallError
 from inspect_scout._scanner.extract import (
+    EventEntry,
     MessagesPreprocessor,
     _extract_references,
     message_as_str,
@@ -1392,6 +1393,25 @@ async def test_message_numbering_with_transform() -> None:
     assert len(refs) == 2
     assert refs[0].id == "msg1"
     assert refs[1].id == "msg3"
+
+
+@pytest.mark.asyncio
+async def test_message_numbering_transform_is_not_given_event_entries() -> None:
+    given: list[str] = []
+
+    async def record(messages: list[ChatMessage]) -> list[ChatMessage]:
+        given.extend(m.text for m in messages)
+        return messages
+
+    messages_as_str_fn, _ = message_numbering(
+        preprocessor=MessagesPreprocessor(transform=record)
+    )
+    message = await messages_as_str_fn([ChatMessageUser(content="User 1")])
+    entry = await messages_as_str_fn([EventEntry(id="event1", content="SCORE\n")])
+
+    assert given == ["User 1"]
+    assert message == "[M1] USER:\nUser 1\n"
+    assert entry == "[E1] SCORE\n"
 
 
 @pytest.mark.asyncio

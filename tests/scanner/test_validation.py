@@ -400,6 +400,7 @@ def test_all_supported_event_types() -> None:
         "sentinel",
         "input",
         "score",
+        "score_edit",
         "error",
         "logger",
         "info",

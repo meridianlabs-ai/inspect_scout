@@ -243,6 +243,7 @@ def _dynamic_template_variables(_t: Transcript) -> dict[str, Any]:
             id="callable-template-variables",
         ),
         pytest.param({"timeline": "agent"}, False, id="timeline"),
+        pytest.param({"events": ["score"]}, True, id="events-shown"),
         # Events content is streaming-eligible (consumed via
         # stream_timeline_messages on the handle path).
         pytest.param(

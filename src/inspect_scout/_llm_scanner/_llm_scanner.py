@@ -1,9 +1,11 @@
 import weakref
+from dataclasses import replace
 from logging import getLogger
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, cast, overload
 
 import anyio
 from inspect_ai._util.content import ContentText
+from inspect_ai.event import Timeline, timeline_build
 from inspect_ai.model import (
     CachePolicy,
     ChatMessage,
@@ -40,15 +42,24 @@ from .._transcript.handle import (
 from .._transcript.messages import (
     MessagesSegment,
     _effective_segment_budget,
+    segment_messages,
     stream_segment_messages,
     transcript_messages,
 )
 from .._transcript.timeline import TimelineMessages
 from .._transcript.timeline_stream import (
     _StubSkeletonUnsupported,
+    stream_timeline,
     stream_timeline_messages,
 )
 from .._transcript.types import Transcript, TranscriptContent
+from ._events import (
+    EventPlacer,
+    ShownEvent,
+    place_events,
+    shown_events,
+    timeline_thread,
+)
 from ._reducer import aggregate_results
 from .answer import Answer, answer_from_argument
 from .generate import generate_answer
@@ -156,6 +167,7 @@ def llm_scanner(
     retry_refusals: bool | int = 3,
     name: str | None = None,
     content: TranscriptContent | None = None,
+    events: Literal["all"] | list[ShownEvent] | None = None,
     context_window: int | None = None,
     timeline: str | None = None,
     compaction: Literal["all", "last"] | int = "all",
@@ -183,6 +195,7 @@ def llm_scanner(
     retry_refusals: bool | int = 3,
     name: str | None = None,
     content: TranscriptContent | None = None,
+    events: Literal["all"] | list[ShownEvent] | None = None,
     context_window: int | None = None,
     timeline: str | None = None,
     compaction: Literal["all", "last"] | int = "all",
@@ -210,6 +223,7 @@ def llm_scanner(
     retry_refusals: bool | int = 3,
     name: str | None = None,
     content: TranscriptContent | None = None,
+    events: Literal["all"] | list[ShownEvent] | None = None,
     context_window: int | None = None,
     timeline: str | None = None,
     compaction: Literal["all", "last"] | int = "all",
@@ -282,6 +296,13 @@ def llm_scanner(
         content: Override the transcript content filters for this scanner.
             For example, ``TranscriptContent(timeline=True)`` requests timeline
             data so the scanner can process span-level segments.
+        events: Event types to show the judge in the transcript (e.g.
+            ``["score"]``, or ``"all"`` that can be shown), each as an
+            ``[E#]`` entry it can cite, placed after the message that preceded
+            the event. They stand among the transcript's messages or, when
+            ``content`` loads events, among the messages of its model events.
+            Not available with ``timeline`` or with a ``content`` that loads
+            timelines.
         context_window: Override the model's context window size for chunking.
             When set, transcripts exceeding this limit are split into multiple
             segments, each scanned independently.
@@ -346,6 +367,15 @@ def llm_scanner(
     args = dict(locals())
 
     check_nonce(nonce)
+    shown = shown_events(events)
+    if shown:
+        if timeline is not None or (
+            content is not None and content.timeline is not None
+        ):
+            raise ValueError(
+                "llm_scanner(events=...) cannot be combined with timeline= or "
+                "with a content that loads timelines."
+            )
     preprocessor = as_messages_preprocessor(preprocessor)
 
     # Resolve template form once at factory time.
@@ -500,11 +530,33 @@ def llm_scanner(
                 "the scanner template."
             )
 
+        def thread_of(timeline: Timeline) -> list[ChatMessage]:
+            return timeline_thread(
+                timeline,
+                compaction=compaction,
+                depth=depth,
+                include_utility=include_utility,
+            )
+
         # Factored out so the events-streaming fallback can reuse it after
         # materializing the handle.
         async def scan_materialized(source_transcript: Transcript) -> Result:
-            materialized_results = await _scan_segments_bounded(
-                transcript_messages(
+            materialized_segments: AsyncIterator[MessagesSegment | TimelineMessages]
+            if shown:
+                thread = (
+                    thread_of(timeline_build(source_transcript.events))
+                    if content_has_events and source_transcript.events
+                    else source_transcript.messages
+                )
+                materialized_segments = segment_messages(
+                    place_events(thread, source_transcript.events, shown),
+                    messages_as_str=messages_as_str_fn,
+                    model=resolved_model,
+                    context_window=context_window,
+                    prompt_reserve=template_tokens,
+                )
+            else:
+                materialized_segments = transcript_messages(
                     source_transcript,
                     messages_as_str=messages_as_str_fn,
                     model=resolved_model,
@@ -514,8 +566,9 @@ def llm_scanner(
                     depth=depth,
                     include_utility=include_utility,
                     prompt_reserve=template_tokens,
-                ),
-                scan_segment,
+                )
+            materialized_results = await _scan_segments_bounded(
+                materialized_segments, scan_segment
             )
             return await aggregate_results(
                 results=materialized_results,
@@ -525,6 +578,27 @@ def llm_scanner(
                 cache=cache,
             )
 
+        async def with_events(
+            source: TranscriptHandle,
+        ) -> AsyncIterator[ChatMessage]:
+            if content_has_events:
+                streamed = await stream_timeline(
+                    source,
+                    compaction=compaction,
+                    depth=depth,
+                    include_scorers=False,
+                    include_utility=include_utility,
+                )
+                thread = thread_of(streamed.timeline)
+                for message in place_events(thread, streamed.events, shown):
+                    yield message
+                return
+            placer = EventPlacer([m.id async for m in source.messages()], shown)
+            async for event in source.events():
+                placer.add(event)
+            async for message in placer.placed(source.messages()):
+                yield message
+
         if handle is not None:
             # The source is picked from the *requested* filter, so it can come
             # up empty on a transcript the materialized path would still scan
@@ -532,7 +606,7 @@ def llm_scanner(
             # zero segments would answer the question with no transcript
             # content, so fall back instead.
             segments: AsyncIterator[MessagesSegment | TimelineMessages]
-            if content_has_events:
+            if content_has_events and not shown:
                 segments = stream_timeline_messages(
                     handle,
                     messages_as_str=messages_as_str_fn,
@@ -545,7 +619,7 @@ def llm_scanner(
                 )
             else:
                 segments = stream_segment_messages(
-                    handle.messages(),
+                    with_events(handle) if shown else handle.messages(),
                     messages_as_str=messages_as_str_fn,
                     model=resolved_model,
                     context_window=context_window,
@@ -580,6 +654,13 @@ def llm_scanner(
     # set name for collection by @scanner if specified
     if name is not None:
         setattr(scan, SCANNER_NAME_ATTR, name)
+
+    if shown:
+        content = content or TranscriptContent()
+        if content.events != "all":
+            # Model and tool events say where in the thread an event was recorded.
+            loaded = [*(content.events or []), *shown, "model", "tool"]
+            content = replace(content, events=loaded)
 
     # set content override for @scanner to merge into ScannerConfig
     if content is not None:

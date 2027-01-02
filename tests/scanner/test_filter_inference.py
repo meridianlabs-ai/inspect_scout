@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 from inspect_ai._util.registry import registry_info
 from inspect_ai.event._model import ModelEvent
+from inspect_ai.event._score_edit import ScoreEditEvent
 from inspect_ai.event._tool import ToolEvent
 from inspect_ai.model._chat_message import (
     ChatMessage,
@@ -92,6 +93,19 @@ def test_infer_event_type() -> None:
 
     instance: Any = model_scanner()
     assert registry_info(instance).metadata[SCANNER_CONFIG].content.events == ["model"]
+
+
+@pytest.mark.parametrize("events", [None, ["score_edit"]], ids=["inferred", "explicit"])
+def test_score_edit_event_type(events: Any) -> None:
+    @scanner(events=events)
+    def test_scanner() -> Scanner[ScoreEditEvent]:
+        async def scan(event: ScoreEditEvent) -> Result:
+            return Result(value=event.score_name)
+
+        return scan
+
+    config = registry_info(test_scanner()).metadata[SCANNER_CONFIG]
+    assert config.content.events == ["score_edit"]
 
 
 def test_infer_union_event_types() -> None:

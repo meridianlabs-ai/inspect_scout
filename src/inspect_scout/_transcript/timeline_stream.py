@@ -38,11 +38,12 @@ transient -- never serialized into results or sent to the viewer.
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING, AsyncIterator, Literal, assert_never
+from typing import TYPE_CHECKING, AsyncIterator, Literal, NamedTuple, assert_never
 
 from inspect_ai.event import (
     Event,
     ModelEvent,
+    Timeline,
     TimelineEvent,
     TimelineSpan,
     ToolEvent,
@@ -438,6 +439,43 @@ async def stream_timeline_messages(
             every uuid pass 1 selected -- `handle.events()` returned different
             content across the two calls, violating the multi-shot contract.
     """
+    streamed = await stream_timeline(
+        handle,
+        compaction=compaction,
+        depth=depth,
+        include_scorers=include_scorers,
+        include_utility=include_utility,
+    )
+    async for seg in timeline_messages(
+        streamed.timeline,
+        messages_as_str=messages_as_str,
+        model=model,
+        context_window=context_window,
+        compaction=compaction,
+        depth=depth,
+        include_utility=include_utility,
+        prompt_reserve=prompt_reserve,
+    ):
+        yield seg
+
+
+class StreamedTimeline(NamedTuple):
+    timeline: Timeline
+    """Holds in full the events that scanning it reads."""
+
+    events: list[Event]
+    """Every event, in recorded order, as `stub_event` leaves it."""
+
+
+async def stream_timeline(
+    handle: TranscriptHandle,
+    *,
+    compaction: Literal["all", "last"] | int,
+    depth: int | None,
+    include_scorers: bool,
+    include_utility: bool,
+) -> StreamedTimeline:
+    """Passes 1 and 2 of `stream_timeline_messages`."""
     interner = _PromptInterner()
     stubs: list[Event] = [stub_event(ev, interner) async for ev in handle.events()]
     tree = timeline_build(stubs)
@@ -468,15 +506,4 @@ async def stream_timeline_messages(
         )
 
     _substitute_full_events(tree.root, full_by_uuid)
-
-    async for seg in timeline_messages(
-        tree,
-        messages_as_str=messages_as_str,
-        model=model,
-        context_window=context_window,
-        compaction=compaction,
-        depth=depth,
-        include_utility=include_utility,
-        prompt_reserve=prompt_reserve,
-    ):
-        yield seg
+    return StreamedTimeline(tree, stubs)

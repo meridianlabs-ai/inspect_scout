@@ -20,6 +20,7 @@ from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
+    ChatMessageUser,
     Content,
     ContentData,
 )
@@ -36,6 +37,14 @@ logger = getLogger(__name__)
 T = TypeVar("T", Transcript, list[ChatMessage])
 
 MIN_NONCE_LENGTH = 8
+
+
+class EventEntry(ChatMessageUser):
+    """A rendered event placed in a message list.
+
+    Given one on its own, ``message_numbering()`` renders an ``[E#]`` entry that
+    references the event whose id it carries, instead of a message.
+    """
 
 
 @dataclass(frozen=True)
@@ -291,7 +300,8 @@ def message_numbering(
         label_for_id: When True, return a third function that maps real
             message IDs to their assigned labels (e.g. ``"M3"``).
         nonce: If set, written on every marker in the output: message
-            headers (e.g. ``[M2] USER (3f9a1c7e):``), ``Tool Call``, ``Tool Use`` and
+            headers (e.g. ``[M2] USER (3f9a1c7e):``), event entries (e.g.
+            ``[E1] (3f9a1c7e) SCORE``), ``Tool Call``, ``Tool Use`` and
             tool error lines, reasoning, prefill and compaction tags (e.g.
             ``<thinking 3f9a1c7e>``), placeholders for content that is not
             text (e.g. ``<image 3f9a1c7e />``), and the start and end lines of a tool call
@@ -311,10 +321,17 @@ def message_numbering(
     check_nonce(nonce)
 
     counter = [0]
+    event_counter = [0]
     id_map: dict[str, str] = {}
     reverse_map: dict[str, str] = {}
 
     async def _messages_as_str(messages: list[ChatMessage]) -> str:
+        if len(messages) == 1 and isinstance(messages[0], EventEntry):
+            event_counter[0] += 1
+            ordinal = f"E{event_counter[0]}"
+            id_map[ordinal] = _message_id(messages[0])
+            return f"[{ordinal}]{_marker_nonce(nonce)} {messages[0].text}"
+
         if preprocessor is not None and preprocessor.transform is not None:
             messages = await preprocessor.transform(messages)
 

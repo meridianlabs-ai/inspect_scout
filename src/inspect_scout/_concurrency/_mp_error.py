@@ -3,7 +3,7 @@
 import signal
 import traceback
 
-from ._mp_common import WorkerError, WorkerExited
+from ._mp_common import WorkerError
 
 
 def worker_error(worker_id: int, exception: Exception) -> WorkerError:
@@ -65,16 +65,14 @@ class WorkerProcessError(RuntimeError):
 class WorkerProcessExitError(RuntimeError):
     """A worker process died without completing its work or reporting an error."""
 
-    def __init__(self, exited: WorkerExited) -> None:
-        if exited.exitcode > 0:
-            how = f"exit code {exited.exitcode}"
+    def __init__(self, worker_id: int, exitcode: int) -> None:
+        if exitcode > 0:
+            how = f"exit code {exitcode}"
         else:
             try:
-                how = f"killed by {signal.Signals(-exited.exitcode).name}"
+                how = f"killed by {signal.Signals(-exitcode).name}"
             except ValueError:
-                how = f"killed by signal {-exited.exitcode}"
-            if exited.exitcode == -signal.SIGKILL:
+                how = f"killed by signal {-exitcode}"
+            if exitcode == -signal.SIGKILL:
                 how += ", possibly out of memory"
-        super().__init__(
-            f"Scan worker process {exited.worker_id} exited unexpectedly ({how})"
-        )
+        super().__init__(f"Scan worker process {worker_id} exited unexpectedly ({how})")

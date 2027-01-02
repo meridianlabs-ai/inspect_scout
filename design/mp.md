@@ -93,4 +93,4 @@ SIGINT delivered only to parent (workers have `SIGINT=SIG_IGN`). Parent's task g
 
 The collector raises `WorkerProcessError` from a `WorkerError` diagnostic. See [exception handling](exception_handling.md) for the containment boundary and public reporting behavior.
 
-A worker that is killed, or exits with a non-zero code without reporting, raises `WorkerProcessExitError`. For an exit with a code, the monitor sends a `WorkerExited` notice through the `upstream_queue`, so that a `WorkerError` sent before it wins. A worker that died mid-write holds the queue's write lock and blocks that notice, so the monitor raises the error itself after a signal, or when nothing has reached the collector for a few seconds after the exit.
+A worker that is killed, or exits with a non-zero code without reporting, raises `WorkerProcessExitError`. The worker monitor raises it directly, not through the `upstream_queue`: a worker that died mid-write leaves the queue's write lock held. After an exit with a code it first lets the collector read what the queue held, so that a `WorkerError` the worker sent wins.

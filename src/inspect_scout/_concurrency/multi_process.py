@@ -27,7 +27,7 @@ import time
 import traceback
 from multiprocessing.context import SpawnProcess
 from multiprocessing.queues import Queue
-from queue import Empty, Full, SimpleQueue
+from queue import Empty, SimpleQueue
 from types import FrameType
 from typing import Any, AsyncIterator, Awaitable, Callable, Sequence
 
@@ -54,7 +54,6 @@ from ._mp_common import (
     UpstreamQueueItem,
     WorkerComplete,
     WorkerError,
-    WorkerExited,
     WorkerReady,
     get_log_level,
     get_plugin_directory,
@@ -112,10 +111,11 @@ _active: bool = False
 SignalHandler = Callable[[int, FrameType | None], Any] | int | None
 
 
-# How often the worker monitor looks again, and how long the collector may wait
-# for the notice of a worker's exit before the monitor raises it itself (seconds).
+# How often the worker monitor looks again, and how long the collector must have
+# received nothing before a worker that exited counts as one without an error to
+# report (seconds).
 _MONITOR_INTERVAL = 1.0
-_EXIT_NOTICE_TIMEOUT = 5.0
+_WORKER_ERROR_TIMEOUT = 5.0
 
 
 # A worker killed mid-write can leave a read blocked forever. Abandoned on an anyio
@@ -294,6 +294,7 @@ def multi_process_strategy(
             # When the collector began waiting for its next item (None while
             # it handles one)
             collector_waiting_since: float | None = None
+            items_received = 0
 
             async def _producer() -> None:
                 """Producer task that feeds work items into the queue."""
@@ -310,7 +311,7 @@ def multi_process_strategy(
 
             async def _upstream_collector() -> None:
                 """Collector task that receives results and metrics."""
-                nonlocal workers_ready_count, collector_waiting_since
+                nonlocal workers_ready_count, collector_waiting_since, items_received
 
                 items_processed = 0
                 workers_finished = 0
@@ -320,6 +321,7 @@ def multi_process_strategy(
                     collector_waiting_since = time.monotonic()
                     item = await upstream_reader.get()
                     collector_waiting_since = None
+                    items_received += 1
 
                     match item:
                         case WorkerReady(worker_id):
@@ -398,9 +400,6 @@ def multi_process_strategy(
                         case WorkerError():
                             raise WorkerProcessError(item)
 
-                        case WorkerExited():
-                            raise WorkerProcessExitError(item)
-
                 # Completed workers only exit once shutdown signals them
                 monitor_scope.cancel()
                 print_diagnostics("MP Collector", "Finished collecting all items")
@@ -409,11 +408,10 @@ def multi_process_strategy(
                 """Stop the scan when a worker process dies before completing."""
                 with monitor_scope:
                     running = dict(enumerate(processes))
-                    # The first worker that exited with a code
-                    exited: WorkerExited | None = None
+                    exit_error: WorkerProcessExitError | None = None
                     exited_at = 0.0
-                    notice_queued = False
-                    while running or exited:
+                    received_at_exit = 0
+                    while running or exit_error:
                         ready: Sequence[object] = await run_sync_on_thread(
                             multiprocessing.connection.wait,
                             [p.sentinel for p in running.values()],
@@ -427,36 +425,32 @@ def multi_process_strategy(
                             exitcode = p.exitcode
                             if not exitcode:
                                 continue
-                            # A signal can kill a worker mid-write, holding the
-                            # upstream queue's write lock, so a notice sent
-                            # through the queue might never arrive.
+                            error = WorkerProcessExitError(worker_id, exitcode)
                             if exitcode < 0:
-                                raise WorkerProcessExitError(
-                                    WorkerExited(worker_id, exitcode)
-                                )
-                            if exited is None:
-                                exited = WorkerExited(worker_id, exitcode)
+                                raise error
+                            if exit_error is None:
+                                exit_error = error
                                 exited_at = time.monotonic()
-                        if exited is None:
+                                received_at_exit = items_received
+                        if exit_error is None:
                             continue
-                        # A worker exiting with a code normally flushes its
-                        # queue writes first, so the notice lands behind
-                        # anything it sent (e.g. a more informative
-                        # WorkerError).
-                        if not notice_queued:
-                            with contextlib.suppress(Full):
-                                upstream_queue.put_nowait(exited)
-                                notice_queued = True
-                        # One that skipped Python's exit handlers (native
-                        # `exit()`) can hold the write lock like a killed one.
-                        # Then nothing reaches the collector any more.
+                        # A worker that exits with a code may have sent a more
+                        # informative WorkerError, which the collector raises.
+                        # That is ruled out once the collector has emptied the
+                        # queue, or read as many items as it holds (and the one
+                        # the reader had taken out).
                         waiting_since = collector_waiting_since
-                        if (
+                        queue_emptied = (
                             waiting_since is not None
                             and time.monotonic() - max(waiting_since, exited_at)
-                            > _EXIT_NOTICE_TIMEOUT
+                            > _WORKER_ERROR_TIMEOUT
+                        )
+                        if (
+                            queue_emptied
+                            or items_received - received_at_exit
+                            > UPSTREAM_QUEUE_MAXSIZE
                         ):
-                            raise WorkerProcessExitError(exited)
+                            raise exit_error
 
             from ._mp_subprocess import subprocess_main
 

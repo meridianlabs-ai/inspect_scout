@@ -1,5 +1,6 @@
 """Normalize fatal worker exceptions before multiprocessing serialization."""
 
+import signal
 import traceback
 
 from ._mp_common import WorkerError
@@ -59,3 +60,19 @@ class WorkerProcessError(RuntimeError):
             details.append(f"Request ID: {error.request_id}")
         details.append(f"Remote traceback:\n{error.traceback}")
         super().__init__("\n".join(details))
+
+
+class WorkerProcessExitError(RuntimeError):
+    """A worker process died without completing its work or reporting an error."""
+
+    def __init__(self, worker_id: int, exitcode: int) -> None:
+        if exitcode > 0:
+            how = f"exit code {exitcode}"
+        else:
+            try:
+                how = f"killed by {signal.Signals(-exitcode).name}"
+            except ValueError:
+                how = f"killed by signal {-exitcode}"
+            if exitcode == -signal.SIGKILL:
+                how += ", possibly out of memory"
+        super().__init__(f"Scan worker process {worker_id} exited unexpectedly ({how})")

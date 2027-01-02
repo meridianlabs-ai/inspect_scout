@@ -24,8 +24,11 @@ async def shutdown_subprocesses(
     phased shutdown: signal → drain-while-waiting → terminate → kill → inject sentinel → drain remaining → close.
 
     During Ctrl-C, the collector stops reading from queues, causing worker feeder threads
-    to block on full pipes. Phase 2 actively drains queues while waiting for workers to
-    exit, unblocking feeder threads and enabling clean worker shutdown.
+    to block on full pipes. Phase 2 actively drains the parse job queue while waiting for
+    workers to exit, unblocking feeder threads and enabling clean worker shutdown.
+
+    The caller keeps the upstream queue drained meanwhile, off the event loop: a worker
+    killed mid-write leaves a frame cut short, and reading it never returns.
 
     Args:
         processes: List of worker processes
@@ -48,19 +51,11 @@ async def shutdown_subprocesses(
     )
     deadline = time.time() + 2.0  # 2 second grace period
     drained_parse = 0
-    drained_upstream = 0
 
     while time.time() < deadline:
-        # Drain both queues to unblock worker feeder threads
         try:
             ctx.parse_job_queue.get_nowait()
             drained_parse += 1
-        except Empty:
-            pass
-
-        try:
-            ctx.upstream_queue.get_nowait()
-            drained_upstream += 1
         except Empty:
             pass
 
@@ -68,7 +63,7 @@ async def shutdown_subprocesses(
         if all(not p.is_alive() for p in processes):
             print_diagnostics(
                 "SubprocessShutdown",
-                f"All workers exited cleanly (drained parse={drained_parse}, upstream={drained_upstream})",
+                f"All workers exited cleanly (drained parse={drained_parse})",
             )
             break
 
@@ -78,7 +73,7 @@ async def shutdown_subprocesses(
         # Timeout reached with some workers still alive
         print_diagnostics(
             "SubprocessShutdown",
-            f"Timeout waiting for workers (drained parse={drained_parse}, upstream={drained_upstream})",
+            f"Timeout waiting for workers (drained parse={drained_parse})",
         )
 
     # PHASE 3: Terminate any still-running workers
@@ -130,7 +125,7 @@ async def shutdown_subprocesses(
         # reader thread, so it's best-effort. A blocking put could hang
         # forever: workers killed in Phases 3/4 may have died between
         # acquiring the bounded queue's semaphore and flushing to the pipe,
-        # leaking permits that Phase 6's drain can never release.
+        # leaking permits that no drain can release.
         ctx.upstream_queue.put_nowait(shutdown_sentinel)
         print_diagnostics("SubprocessShutdown", "Injected upstream queue sentinel")
     except Full:
@@ -163,12 +158,8 @@ async def shutdown_subprocesses(
         return count
 
     parse_count = drain_queue(ctx.parse_job_queue, "parse_job_queue")
-    upstream_count = drain_queue(ctx.upstream_queue, "upstream_queue")
 
-    print_diagnostics(
-        "SubprocessShutdown",
-        f"Drained: parse={parse_count}, upstream={upstream_count}",
-    )
+    print_diagnostics("SubprocessShutdown", f"Drained: parse={parse_count}")
 
     # PHASE 7: Close queues (sends sentinel to feeder threads)
     print_diagnostics("SubprocessShutdown", "Phase 7: Closing queues")

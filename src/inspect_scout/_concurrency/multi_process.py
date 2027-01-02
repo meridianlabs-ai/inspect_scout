@@ -19,13 +19,17 @@ from __future__ import annotations
 import contextlib
 import logging
 import multiprocessing
+import multiprocessing.connection
 import signal
 import sys
+import threading
 import time
 import traceback
 from multiprocessing.context import SpawnProcess
+from multiprocessing.queues import Queue
+from queue import Empty, SimpleQueue
 from types import FrameType
-from typing import Any, AsyncIterator, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable, Sequence
 
 import anyio
 from anyio import create_task_group
@@ -47,6 +51,7 @@ from ._mp_common import (
     ResultItem,
     SemaphoreRequest,
     ShutdownSentinel,
+    UpstreamQueueItem,
     WorkerComplete,
     WorkerError,
     WorkerReady,
@@ -56,7 +61,7 @@ from ._mp_common import (
     model_to_worker_model_config,
     run_sync_on_thread,
 )
-from ._mp_error import WorkerProcessError
+from ._mp_error import WorkerProcessError, WorkerProcessExitError
 from ._mp_registry import ParentSemaphoreRegistry
 from ._mp_shutdown import shutdown_subprocesses
 from .common import (
@@ -104,6 +109,57 @@ _active: bool = False
 
 # Return/parameter type of signal.signal() (typeshed's private signal._HANDLER)
 SignalHandler = Callable[[int, FrameType | None], Any] | int | None
+
+
+# How often the worker monitor looks again, and how long the collector must have
+# waited for items, in total, before a worker that exited counts as one without an
+# error to report (seconds).
+_MONITOR_INTERVAL = 1.0
+_WORKER_ERROR_TIMEOUT = 5.0
+
+
+# A worker killed mid-write can leave a read blocked forever. Abandoned on an anyio
+# worker thread, such a read would keep the process from exiting, since those threads
+# are non-daemon.
+class _DaemonQueueReader:
+    """Reads the upstream queue on a daemon thread, one item per `get()`.
+
+    Once closed it discards what still arrives, until the queue is closed, so
+    that workers blocked on a full queue can exit. Shutdown can't read the
+    queue itself: a read of a frame cut short by a killed worker never returns.
+    """
+
+    def __init__(self, queue: Queue[UpstreamQueueItem]) -> None:
+        self._queue = queue
+        self._requests: SimpleQueue[bool] = SimpleQueue()
+        self._items: SimpleQueue[UpstreamQueueItem | Exception] = SimpleQueue()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    async def get(self) -> UpstreamQueueItem:
+        self._requests.put(True)
+        item = await run_sync_on_thread(self._items.get)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def close(self) -> None:
+        """Stop serving `get()`, releasing one abandoned by cancellation."""
+        self._requests.put(False)
+        self._items.put(_SHUTDOWN_SENTINEL)
+
+    def _read(self) -> None:
+        while self._requests.get():
+            try:
+                self._items.put(self._queue.get())
+            except Exception as ex:
+                self._items.put(ex)
+        while True:
+            try:
+                self._queue.get(timeout=0.1)
+            except Empty:
+                continue
+            except Exception:
+                return
 
 
 def multi_process_strategy(
@@ -233,6 +289,19 @@ def multi_process_strategy(
             # Track worker ready signals for startup coordination
             workers_ready_count = 0
 
+            monitor_scope = anyio.CancelScope()
+
+            # When the collector began waiting for its next item (None while
+            # it handles one), and how long it waited for the ones before
+            collector_waiting_since: float | None = None
+            collector_waited = 0.0
+            items_received = 0
+
+            def _collector_waited() -> float:
+                if collector_waiting_since is None:
+                    return collector_waited
+                return collector_waited + time.monotonic() - collector_waiting_since
+
             async def _producer() -> None:
                 """Producer task that feeds work items into the queue."""
                 try:
@@ -248,14 +317,19 @@ def multi_process_strategy(
 
             async def _upstream_collector() -> None:
                 """Collector task that receives results and metrics."""
-                nonlocal workers_ready_count
+                nonlocal workers_ready_count, items_received
+                nonlocal collector_waiting_since, collector_waited
 
                 items_processed = 0
                 workers_finished = 0
 
                 while workers_finished < max_processes:
                     # Thread sleeps in kernel until data arrives or shutdown sentinel injected
-                    item = await run_sync_on_thread(upstream_queue.get)
+                    collector_waiting_since = time.monotonic()
+                    item = await upstream_reader.get()
+                    collector_waited = _collector_waited()
+                    collector_waiting_since = None
+                    items_received += 1
 
                     match item:
                         case WorkerReady(worker_id):
@@ -334,7 +408,51 @@ def multi_process_strategy(
                         case WorkerError():
                             raise WorkerProcessError(item)
 
+                # Completed workers only exit once shutdown signals them
+                monitor_scope.cancel()
                 print_diagnostics("MP Collector", "Finished collecting all items")
+
+            async def _worker_monitor() -> None:
+                """Stop the scan when a worker process dies before completing."""
+                with monitor_scope:
+                    running = dict(enumerate(processes))
+                    exit_error: WorkerProcessExitError | None = None
+                    waited_at_exit = 0.0
+                    received_at_exit = 0
+                    while running or exit_error:
+                        ready: Sequence[object] = await run_sync_on_thread(
+                            multiprocessing.connection.wait,
+                            [p.sentinel for p in running.values()],
+                            _MONITOR_INTERVAL,
+                        )
+                        for worker_id, p in list(running.items()):
+                            if p.sentinel not in ready:
+                                continue
+                            del running[worker_id]
+                            p.join()
+                            exitcode = p.exitcode
+                            if not exitcode:
+                                continue
+                            error = WorkerProcessExitError(worker_id, exitcode)
+                            if exitcode < 0:
+                                raise error
+                            if exit_error is None:
+                                exit_error = error
+                                waited_at_exit = _collector_waited()
+                                received_at_exit = items_received
+                        if exit_error is None:
+                            continue
+                        # A worker that exits with a code may have sent a more
+                        # informative WorkerError, which the collector raises.
+                        # That is ruled out once the collector has had to wait
+                        # for items, or has read as many as the queue holds (and
+                        # the one the reader had taken out).
+                        if (
+                            _collector_waited() - waited_at_exit > _WORKER_ERROR_TIMEOUT
+                            or items_received - received_at_exit
+                            > UPSTREAM_QUEUE_MAXSIZE
+                        ):
+                            raise exit_error
 
             from ._mp_subprocess import subprocess_main
 
@@ -362,11 +480,13 @@ def multi_process_strategy(
             # Restore SIGINT handler in parent only (workers inherited SIG_IGN)
             signal.signal(signal.SIGINT, original_sigint_handler)
 
+            upstream_reader = _DaemonQueueReader(upstream_queue)
             try:
                 # Run producer and collector concurrently - all in one cancel scope
                 async with create_task_group() as tg:
                     tg.start_soon(_producer)
                     tg.start_soon(_upstream_collector)
+                    tg.start_soon(_worker_monitor)
 
                 # If we get here, everything completed normally
                 print_diagnostics("MP Main", "Task group exited normally")
@@ -386,6 +506,7 @@ def multi_process_strategy(
 
             finally:
                 print_diagnostics("MP Main", "In finally")
+                upstream_reader.close()
                 # Unified shutdown sequence for both clean and Ctrl-C shutdown
                 # Shield from cancellation so cleanup can complete even if we were cancelled
                 with anyio.CancelScope(shield=True):

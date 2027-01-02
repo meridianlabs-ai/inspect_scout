@@ -52,7 +52,7 @@ from .._transcript.timeline_stream import (
     stream_timeline,
     stream_timeline_messages,
 )
-from .._transcript.types import EventType, Transcript, TranscriptContent
+from .._transcript.types import Transcript, TranscriptContent
 from ._events import (
     EventPlacer,
     ShownEvent,
@@ -70,18 +70,6 @@ from .prompt import (
 from .types import AnswerSpec
 
 logger = getLogger(__name__)
-
-# Model and tool events say where in the thread an event was recorded. The
-# others are what `timeline_build` and `span_messages` read when the thread
-# comes from the model events.
-_PLACING_EVENTS: list[EventType] = [
-    "model",
-    "tool",
-    "compaction",
-    "branch",
-    "span_begin",
-    "span_end",
-]
 
 # Bounds memory (one rendered segment string per slot), not connections:
 # inspect_ai's own per-model semaphore gates the real generate calls, so a
@@ -557,7 +545,7 @@ def llm_scanner(
             if shown:
                 thread = (
                     thread_of(timeline_build(source_transcript.events))
-                    if content_has_events
+                    if content_has_events and source_transcript.events
                     else source_transcript.messages
                 )
                 materialized_segments = segment_messages(
@@ -670,7 +658,8 @@ def llm_scanner(
     if shown:
         content = content or TranscriptContent()
         if content.events != "all":
-            loaded = [*(content.events or []), *shown, *_PLACING_EVENTS]
+            # Model and tool events say where in the thread an event was recorded.
+            loaded = [*(content.events or []), *shown, "model", "tool"]
             content = replace(content, events=loaded)
 
     # set content override for @scanner to merge into ScannerConfig

@@ -237,34 +237,41 @@ async def test_a_cited_event_entry_is_an_event_reference() -> None:
     ]
 
 
-@pytest.mark.anyio
-async def test_an_event_after_parallel_tool_calls_follows_their_last_result() -> None:
-    recorded: list[str] = []
-    scan_fn = llm_scanner(
-        question="Is the score justified?",
-        answer="boolean",
-        events=["info"],
-        model=_recording_model(recorded),
-    )
-    transcript = Transcript(
-        transcript_id="t",
-        messages=[
-            ChatMessageAssistant(id="a1", content="Adding twice."),
-            ChatMessageTool(id="t1", content="2"),
-            ChatMessageTool(id="t2", content="4"),
-        ],
-        # The second call's result was recorded first.
-        events=[_model(1, "a1"), _tool(2, "t2"), _tool(3, "t1"), _info(4, "done")],
-    )
+@pytest.mark.parametrize(
+    ("thread", "events", "expected"),
+    [
+        pytest.param(
+            ["a1", "t1", "t2"],
+            [_model(1, "a1"), _tool(2, "t2"), _tool(3, "t1"), _info(4, "")],
+            ["a1", "t1", "t2", "info-4"],
+            id="parallel-results-recorded-out-of-order",
+        ),
+        pytest.param(
+            ["a1", "t1", "a2", "sub-agent"],
+            [_model(1, "a1"), _model(2, "sub-agent"), _tool(3, "t1"), _info(4, "")],
+            ["a1", "t1", "info-4", "a2", "sub-agent"],
+            id="back-from-a-sub-agent",
+        ),
+        pytest.param(
+            ["a1", "t1", "t2", "a2", "sub-agent"],
+            [
+                _model(1, "a1"),
+                _model(2, "sub-agent"),
+                _tool(3, "t2"),
+                _tool(4, "t1"),
+                _info(5, ""),
+            ],
+            ["a1", "t1", "t2", "info-5", "a2", "sub-agent"],
+            id="back-to-parallel-results",
+        ),
+    ],
+)
+def test_an_event_follows_the_last_result_of_the_turn(
+    thread: list[str], events: list[Event], expected: list[str]
+) -> None:
+    messages: list[ChatMessage] = [ChatMessageUser(id=id, content="") for id in thread]
 
-    await _scan(scan_fn, transcript)
-
-    assert _headers(recorded[0]) == [
-        "[M1] ASSISTANT:",
-        "[M2] TOOL:",
-        "[M3] TOOL:",
-        "[E1] INFO:",
-    ]
+    assert [m.id for m in place_events(messages, events, ["info"])] == expected
 
 
 def _without_messages() -> Transcript:
@@ -362,26 +369,6 @@ async def test_messages_that_content_leaves_out_do_not_come_back(
     ]
 
 
-def test_an_event_after_a_sub_agent_returns_to_the_agents_tool_result() -> None:
-    thread: list[ChatMessage] = [
-        ChatMessageAssistant(id="a1", content=""),
-        ChatMessageTool(id="t1", content=""),
-        ChatMessageAssistant(id="a2", content=""),
-        ChatMessageAssistant(id="sub-agent", content=""),
-    ]
-    events: list[Event] = [
-        _model(1, "a1"),
-        _model(2, "sub-agent"),
-        _tool(3, "t1"),
-        _info(4, "the sub-agent is done"),
-        _model(5, "a2"),
-    ]
-
-    placed = place_events(thread, events, ["info"])
-
-    assert [m.id for m in placed] == ["a1", "t1", "info-4", "a2", "sub-agent"]
-
-
 def test_a_panel_can_show_every_event() -> None:
     multi_scanner(
         llm_scanner(question="Is it?", answer="boolean", events="all"), epochs=2
@@ -410,6 +397,30 @@ async def test_events_are_shown_when_the_model_was_never_called(
     assert [_headers(prompt) for prompt in recorded] == [
         ["[E1] INFO:", "[E2] SCORE (match): value=C target=4"]
     ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("streamed", [False, True], ids=["loaded", "streamed"])
+async def test_without_events_the_messages_are_scanned(
+    streamed: bool, tmp_path: Path
+) -> None:
+    recorded: list[str] = []
+    scan_fn = llm_scanner(
+        question="Is the score justified?",
+        answer="boolean",
+        content=TranscriptContent(events="all"),
+        events=["score"],
+        model=_recording_model(recorded),
+    )
+    transcript = Transcript(
+        transcript_id="t", messages=[ChatMessageUser(content="What is 2+2?")]
+    )
+
+    await _scan(
+        scan_fn, _spooled_handle_for(transcript, tmp_path) if streamed else transcript
+    )
+
+    assert [_headers(prompt) for prompt in recorded] == [["[M1] USER:"]]
 
 
 @pytest.mark.parametrize(

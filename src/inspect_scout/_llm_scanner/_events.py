@@ -1,5 +1,6 @@
 """Transcript events shown to the ``llm_scanner`` judge as ``[E#]`` entries."""
 
+from bisect import bisect, insort
 from collections import defaultdict
 from typing import AsyncIterator, Collection, Iterable, Literal, Sequence, get_args
 
@@ -93,7 +94,7 @@ class EventPlacer:
         self._last = len(message_ids) - 1
         self._shown = shown
         self._position = -1
-        self._turn = -1
+        self._turns: list[int] = []
         self._entries: defaultdict[int, list[EventEntry]] = defaultdict(list)
         self._off_thread = False
         self._off_thread_entries: list[EventEntry] = []
@@ -105,14 +106,16 @@ class EventPlacer:
             position = self._find(choices[0].message.id if choices else None)
             self._off_thread = position is None
             if position is not None:
-                self._turn = position
+                insort(self._turns, position)
                 self._move_to(position)
         elif isinstance(event, ToolEvent):
             position = self._find(event.message_id)
             if position is not None:
                 # The results of one turn's parallel calls can be recorded in
                 # another order than they stand in the thread.
-                same_turn = self._turn < position
+                same_turn = bisect(self._turns, position) == bisect(
+                    self._turns, self._position
+                )
                 self._move_to(max(self._position, position) if same_turn else position)
         elif event.event in self._shown:
             text = event_as_str(event)

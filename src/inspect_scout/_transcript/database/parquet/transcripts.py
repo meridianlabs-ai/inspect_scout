@@ -80,7 +80,7 @@ from .index import (
     init_index_table,
 )
 from .migration import migrate_view
-from .page_reader import Cell, ParquetContentReader
+from .page_reader import Cell, PageReaderUnsupportedError, ParquetContentReader
 from .types import INDEX_EXTENSION, IndexStorage
 
 logger = getLogger(__name__)
@@ -112,9 +112,9 @@ def _log_page_reader_fallback(path: str, ex: Exception) -> None:
 
 @contextlib.contextmanager
 def _page_reader_cells(
-    path: str, row: int | None, columns: Iterable[str]
+    path: str, transcript_id: str, row: int | None, columns: Iterable[str]
 ) -> Iterator[dict[str, Cell | None] | None]:
-    """Open a row's content cells through the page reader, for the block.
+    """Open a transcript's content cells through the page reader, for the block.
 
     Yields None when the reader cannot serve the read (no row, or a file it
     does not support); the caller then reads through DuckDB. Otherwise a cell
@@ -125,6 +125,12 @@ def _page_reader_cells(
         if row is not None:
             try:
                 reader = stack.enter_context(ParquetContentReader(path, row))
+                # The file can have been replaced since DuckDB found the row.
+                stored_id = reader.cells(["transcript_id"])["transcript_id"]
+                if stored_id is None or b"".join(stored_id.chunks) != (
+                    transcript_id.encode("utf-8")
+                ):
+                    raise PageReaderUnsupportedError(f"row {row} has another id")
                 cells = reader.cells(columns)
             except Exception as ex:
                 _log_page_reader_fallback(path, ex)
@@ -232,7 +238,9 @@ class _ParquetStreamContextManager:
         return dict(zip(_CONTENT_ORDER, map(_text_cell, result or ()), strict=False))
 
     async def _stream_chunks(self) -> AsyncGenerator[bytes, None]:
-        with _page_reader_cells(self._parquet_path, self._row, _CONTENT_ORDER) as cells:
+        with _page_reader_cells(
+            self._parquet_path, self._transcript_id, self._row, _CONTENT_ORDER
+        ) as cells:
             if cells is None:
                 cells = self._duckdb_cells()
             for chunk in _content_json(
@@ -700,7 +708,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
         self, full_path: str, transcript_id: str, row: int | None
     ) -> int:
         """Count UTF-8 bytes across the transcript's stored content columns."""
-        with _page_reader_cells(full_path, row, _CONTENT_ORDER) as cells:
+        with _page_reader_cells(full_path, transcript_id, row, _CONTENT_ORDER) as cells:
             if cells is not None:
                 return sum(cell.size for cell in cells.values() if cell)
         assert self._conn is not None
@@ -873,7 +881,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
             if not columns:
                 return transcript_no_content()
 
-            with _page_reader_cells(full_path, row, columns) as cells:
+            with _page_reader_cells(full_path, t.transcript_id, row, columns) as cells:
                 if cells is None:
                     cells = self._duckdb_cells(full_path, t.transcript_id, columns)
                 if not cells:

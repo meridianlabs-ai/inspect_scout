@@ -241,19 +241,28 @@ class _Readable(Protocol):
 
 
 class _RangeReader:
-    """File-like `read` over one byte range of a column chunk."""
+    """File-like `read` over one byte range of a column chunk.
+
+    Fetches up to FILE_READ_SIZE at a time and serves reads from that.
+    """
 
     def __init__(self, chunk: _ChunkSource, offset: int, size: int) -> None:
         self._chunk = chunk
         self._offset = offset
         self._remaining = size
+        self._buf = b""
+        self._pos = 0
 
-    def read(self, size: int = -1, /) -> bytes:
-        if size < 0 or size > self._remaining:
-            size = self._remaining
-        data = self._chunk.read_at(self._offset, size)
-        self._offset += len(data)
-        self._remaining -= len(data)
+    def read(self, size: int, /) -> bytes:
+        if self._pos == len(self._buf):
+            self._buf = self._chunk.read_at(
+                self._offset, min(self._remaining, FILE_READ_SIZE)
+            )
+            self._pos = 0
+            self._offset += len(self._buf)
+            self._remaining -= len(self._buf)
+        data = self._buf[self._pos : self._pos + size]
+        self._pos += len(data)
         return data
 
 
@@ -330,8 +339,8 @@ def _rle_values(stream: _Stream, bit_width: int) -> Iterator[int]:
 
 def _values_before(levels: Iterator[int], row_in_page: int) -> int | None:
     """Count the stored values ahead of a row; None when the row is NULL."""
-    taken = list(itertools.islice(levels, row_in_page + 1))
-    return sum(taken[:-1]) if taken[-1] else None
+    before = sum(itertools.islice(levels, row_in_page))
+    return before if next(levels) else None
 
 
 class _PageValues(NamedTuple):
@@ -444,7 +453,7 @@ class ParquetContentReader:
         Raises:
             PageReaderUnsupportedError: If the reader cannot decode a column.
         """
-        in_file = {path.split(".")[0] for path in self._columns}
+        in_file = {path.split(".")[0].lower() for path in self._columns}
         return {
             column: self._open_cell(column) for column in columns if column in in_file
         }
@@ -452,7 +461,9 @@ class ParquetContentReader:
     def _open_cell(self, column: str) -> Cell | None:
         column_i = self._columns.get(column)
         if column_i is None:
-            raise PageReaderUnsupportedError(f"nested column {column}")
+            raise PageReaderUnsupportedError(
+                f"column {column} is nested or spelled in another case"
+            )
         schema_column = self._metadata.schema.column(column_i)
         if schema_column.physical_type != "BYTE_ARRAY":
             raise PageReaderUnsupportedError(

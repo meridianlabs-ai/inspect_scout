@@ -2456,9 +2456,9 @@ def _require_page_reader(monkeypatch: pytest.MonkeyPatch) -> None:
 
     @contextlib.contextmanager
     def checked(
-        path: str, row: int | None, columns: Iterable[str]
+        path: str, transcript_id: str, row: int | None, columns: Iterable[str]
     ) -> Iterator[dict[str, Cell | None] | None]:
-        with page_reader_cells(path, row, columns) as cells:
+        with page_reader_cells(path, transcript_id, row, columns) as cells:
             assert cells is not None, f"the page reader did not serve {path}"
             yield cells
 
@@ -2470,7 +2470,7 @@ def _disable_page_reader(monkeypatch: pytest.MonkeyPatch) -> None:
 
     @contextlib.contextmanager
     def unavailable(
-        path: str, row: int | None, columns: Iterable[str]
+        path: str, transcript_id: str, row: int | None, columns: Iterable[str]
     ) -> Iterator[dict[str, Cell | None] | None]:
         yield None
 
@@ -2549,6 +2549,46 @@ async def test_unsupported_file_is_read_through_duckdb_with_one_warning(
     warnings = [r.getMessage() for r in caplog.records if "page reader" in r.message]
     assert len(warnings) == 1
     assert "codec SNAPPY" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_stream_survives_its_file_being_replaced(tmp_path: Path) -> None:
+    """The row is looked up before the view closes, the file read after it."""
+    import pyarrow.parquet as pq
+
+    def write(ids: list[str]) -> None:
+        messages = [f'[{{"role":"user","content":"{id}"}}]' for id in ids]
+        pq.write_table(
+            pa.table({"transcript_id": ids, "messages": messages}),
+            tmp_path / "external.parquet",
+            compression="zstd",
+        )
+
+    write(["first", "second"])
+    async with ParquetTranscriptsDB(str(tmp_path), read_only=True) as db:
+        [info, _] = [item async for item in db.select()]
+        content = await db.read_messages_events(info)
+    write(["second", "first"])
+
+    result = await _consume_messages_events(content)
+    assert result["messages"][0]["content"] == info.transcript_id
+
+
+@pytest.mark.asyncio
+async def test_content_column_in_another_case_is_read(tmp_path: Path) -> None:
+    import pyarrow.parquet as pq
+
+    messages = '[{"role":"user","content":"hello"}]'
+    pq.write_table(
+        pa.table({"transcript_id": ["one"], "Messages": [messages]}),
+        tmp_path / "external.parquet",
+        compression="zstd",
+    )
+    async with ParquetTranscriptsDB(str(tmp_path), read_only=True) as db:
+        [info] = [item async for item in db.select()]
+        transcript = await db.read(info, TranscriptContent(messages="all"))
+
+    assert len(transcript.messages) == 1
 
 
 @pytest.mark.asyncio

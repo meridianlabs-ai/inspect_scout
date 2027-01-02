@@ -169,7 +169,7 @@ def test_memory_does_not_grow_with_the_largest_cell(tmp_path: Path, row: int) ->
         (["[]"], "snappy", "codec SNAPPY"),
         (["[]"], "gzip", "codec GZIP"),
         ([1], "zstd", "physical type INT64"),
-        ([["[]"]], "zstd", "nested column events"),
+        ([["[]"]], "zstd", "column events is nested"),
     ],
     ids=["snappy", "gzip", "not-a-string", "nested"],
 )
@@ -185,6 +185,28 @@ def test_unsupported_shapes_raise(
     with ParquetContentReader(path, 0) as reader:
         with pytest.raises(PageReaderUnsupportedError, match=match):
             reader.cells(["events"])
+
+
+@pytest.mark.parametrize("compression", ["zstd", "none"])
+def test_large_chunk_is_read_in_few_requests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, compression: str
+) -> None:
+    """The last of 25 values, 12 MB into a dictionary page; a read is a request."""
+    rng = random.Random(0)
+    values: list[str | None] = [rng.randbytes(250_000).hex() for _ in range(25)]
+    path = str(tmp_path / "data.parquet")
+    write_file(path, values, row_group_size=25, compression=compression)
+    sizes: list[int] = []
+    read_at = page_reader._ChunkSource.read_at
+
+    def counted(chunk: page_reader._ChunkSource, offset: int, size: int) -> bytes:
+        sizes.append(size)
+        return read_at(chunk, offset, size)
+
+    monkeypatch.setattr(page_reader._ChunkSource, "read_at", counted)
+
+    assert read_cell(path, 24) == expected(values)[24]
+    assert len(sizes) <= 10
 
 
 def test_row_beyond_the_file_raises(tmp_path: Path) -> None:

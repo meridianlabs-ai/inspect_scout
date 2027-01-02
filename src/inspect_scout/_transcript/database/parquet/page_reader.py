@@ -1,41 +1,45 @@
 """Page-level parquet reader for transcript content columns.
 
-Streams individual content cells (large JSON strings) directly from parquet
-pages without ever materializing a cell in memory. Peak memory is bounded by
-the zstd streaming window plus one read chunk, regardless of cell or
-row-group size.
+Streams individual content cells (large JSON strings) out of parquet pages
+without materializing a cell, a page or a row group. Peak memory is the zstd
+window plus one read buffer, whatever the size of the cell or of its
+neighbours in the row group.
 
-Supported shapes (everything Scout's writer produces):
+Supported shapes:
 
 - ZSTD-compressed or uncompressed column chunks
-- v1 data pages with PLAIN, RLE_DICTIONARY, or PLAIN_DICTIONARY encoding
-- flat optional BYTE_ARRAY columns (no repetition, max definition level <= 1)
+- v1 and v2 data pages with PLAIN, RLE_DICTIONARY or PLAIN_DICTIONARY encoding
+- top-level BYTE_ARRAY columns
 
-Anything else raises :class:`PageReaderUnsupportedError`; callers fall back to the
-DuckDB read path.
+Anything else raises :class:`PageReaderUnsupportedError`; callers fall back to
+the DuckDB read path.
 """
 
 from __future__ import annotations
 
-import contextlib
+import itertools
 import struct
-from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from types import TracebackType
-from typing import IO, Any, NamedTuple, cast
+from typing import IO, Any, NamedTuple, Protocol, cast
 
 import pyarrow.parquet as pq
 import zstandard
 from inspect_ai._util.file import filesystem
 
-WHOLE_CHUNK_READ_THRESHOLD = 4 * 1024 * 1024
-"""Column chunks at or below this compressed size are fetched in one read."""
+FILE_READ_SIZE = 4 * 1024 * 1024
+"""Most compressed bytes fetched in one read. Column chunks up to this size are
+fetched whole; on a remote store every read is a request."""
 
-DEFAULT_STREAM_CHUNK_SIZE = 64 * 1024
+STREAM_CHUNK_SIZE = 64 * 1024
+"""Size of the decompressed pieces a cell is streamed in."""
+
+_HEADER_SLICE = 8 * 1024
 
 _PAGE_TYPE_DATA = 0
 _PAGE_TYPE_DICTIONARY = 2
+_PAGE_TYPE_DATA_V2 = 3
 _ENC_PLAIN = 0
 _ENC_PLAIN_DICTIONARY = 2
 _ENC_RLE = 3
@@ -48,181 +52,89 @@ class PageReaderUnsupportedError(Exception):
     """A parquet shape the page reader does not support; callers fall back."""
 
 
-@dataclass(frozen=True)
-class CellLocation:
-    """Position of one transcript's row within a parquet file."""
+class Cell(NamedTuple):
+    """One stored value: its size in bytes and its bytes, streamed once."""
 
-    row_group: int
-    row_in_group: int
-
-
-_LOCATION_CACHE_MAX_FILES = 256
-"""Cap, in files, on each of the two per-path caches below (FIFO eviction)."""
-
-_location_cache: OrderedDict[str, dict[str, CellLocation]] = OrderedDict()
-"""id -> position maps, keyed by file path.
-
-Store files are immutable once written: every write generates a fresh
-uuid-suffixed filename and compaction produces new files rather than
-rewriting existing ones, so a path identifies its contents for the life of
-the process. Decoding the whole transcript_id column per lookup instead made
-locate() the dominant cost of read() on files with many rows.
-"""
-
-_metadata_cache: OrderedDict[str, pq.FileMetaData] = OrderedDict()
-"""Parsed parquet footers, keyed by file path.
-
-Same immutability argument as _location_cache. Re-parsing the footer on
-every open was ~2ms on a 240-row-group store file, which dominated the cost
-of a small read once locate() stopped doing so.
-"""
-
-
-# --- thrift compact protocol (just enough for PageHeader) ---
-
-
-class _Varint(NamedTuple):
-    value: int
-    end: int
-
-
-def _read_varint(data: bytes, pos: int) -> _Varint:
-    """Read one LEB128 varint at `pos`; `end` is the position after it.
-
-    Raises IndexError when the varint runs past the end of `data`.
-    """
-    result = 0
-    shift = 0
-    while True:
-        b = data[pos]
-        pos += 1
-        result |= (b & 0x7F) << shift
-        if not (b & 0x80):
-            return _Varint(value=result, end=pos)
-        shift += 7
-
-
-class _ThriftReader:
-    def __init__(self, buf: bytes) -> None:
-        self.buf = buf
-        self.pos = 0
-
-    def byte(self) -> int:
-        b = self.buf[self.pos]
-        self.pos += 1
-        return b
-
-    def varint(self) -> int:
-        varint = _read_varint(self.buf, self.pos)
-        self.pos = varint.end
-        return varint.value
-
-    def zigzag(self) -> int:
-        n = self.varint()
-        return (n >> 1) ^ -(n & 1)
-
-    def binary(self) -> bytes:
-        n = self.varint()
-        value = self.buf[self.pos : self.pos + n]
-        if len(value) != n:
-            raise IndexError("binary field extends past buffer")
-        self.pos += n
-        return value
-
-
-def _check_collection_size(r: _ThriftReader, size: int) -> None:
-    """Reject collections that cannot fit in the remaining buffer.
-
-    Bool elements consume no bytes at all, so an 18-byte header can otherwise
-    declare 2**34 elements and hang the parse.
-    """
-    if size > len(r.buf) - r.pos:
-        raise PageReaderUnsupportedError(
-            f"thrift collection of {size} elements exceeds the remaining buffer"
-        )
-
-
-def _parse_value(r: _ThriftReader, ftype: int) -> Any:
-    if ftype == 1:
-        return True
-    if ftype == 2:
-        return False
-    if ftype == 3:
-        return struct.unpack("b", bytes([r.byte()]))[0]
-    if ftype in (4, 5, 6):
-        return r.zigzag()
-    if ftype == 7:
-        if r.pos + 8 > len(r.buf):
-            raise IndexError("double field extends past buffer")
-        value = struct.unpack("<d", r.buf[r.pos : r.pos + 8])[0]
-        r.pos += 8
-        return value
-    if ftype == 8:
-        return r.binary()
-    if ftype in (9, 10):  # list / set
-        header = r.byte()
-        size = header >> 4
-        elem_type = header & 0x0F
-        if size == 15:
-            size = r.varint()
-        _check_collection_size(r, size)
-        return [_parse_value(r, elem_type) for _ in range(size)]
-    if ftype == 11:  # map
-        size = r.varint()
-        if size == 0:
-            return {}
-        _check_collection_size(r, size)
-        header = r.byte()
-        key_type, value_type = header >> 4, header & 0x0F
-        result: dict[Any, Any] = {}
-        for _ in range(size):
-            key = _parse_value(r, key_type)
-            result[key] = _parse_value(r, value_type)
-        return result
-    if ftype == 12:
-        return _parse_struct(r)
-    raise PageReaderUnsupportedError(f"unknown thrift compact type {ftype}")
-
-
-def _parse_struct(r: _ThriftReader) -> dict[int, Any]:
-    fields: dict[int, Any] = {}
-    field_id = 0
-    while True:
-        b = r.byte()
-        if b == 0:
-            return fields
-        delta = b >> 4
-        ftype = b & 0x0F
-        if delta == 0:
-            field_id = r.zigzag()
-        else:
-            field_id += delta
-        fields[field_id] = _parse_value(r, ftype)
+    size: int
+    chunks: Iterator[bytes]
 
 
 # --- page headers ---
 
 
+class _ThriftReader:
+    """Thrift compact protocol, as far as a parquet PageHeader uses it.
+
+    Reading past the end of the buffer raises IndexError.
+    """
+
+    def __init__(self, buf: bytes) -> None:
+        self.buf = buf
+        self.pos = 0
+
+    def varint(self) -> int:
+        result = shift = 0
+        while True:
+            byte = self.buf[self.pos]
+            self.pos += 1
+            result |= (byte & 0x7F) << shift
+            if not byte & 0x80:
+                return result
+            shift += 7
+
+    def zigzag(self) -> int:
+        n = self.varint()
+        return (n >> 1) ^ -(n & 1)
+
+    def struct(self) -> dict[int, Any]:
+        fields: dict[int, Any] = {}
+        field_id = 0
+        while True:
+            header = self.buf[self.pos]
+            self.pos += 1
+            if header == 0:
+                return fields
+            delta = header >> 4
+            field_id = field_id + delta if delta else self.zigzag()
+            fields[field_id] = self.value(header & 0x0F)
+
+    def value(self, ftype: int) -> Any:
+        if ftype in (1, 2):  # bool, carried by the type itself
+            return ftype == 1
+        if ftype in (4, 5, 6):  # i16, i32, i64
+            return self.zigzag()
+        if ftype == 8:  # binary (page statistics): skipped
+            size = self.varint()
+            self.pos += size
+            if self.pos > len(self.buf):
+                raise IndexError("binary field extends past buffer")
+            return None
+        if ftype == 12:
+            return self.struct()
+        raise PageReaderUnsupportedError(f"thrift type {ftype} in a page header")
+
+
 @dataclass(frozen=True)
 class _PageInfo:
-    header_offset: int
     data_offset: int
     page_type: int
     compressed_size: int
-    uncompressed_size: int
     num_values: int
     encoding: int
-    def_level_encoding: int
+    levels_size: int | None
+    """v2 only: byte length of the definition levels, which sit uncompressed
+    ahead of the values."""
+    compressed: bool
 
 
-def _int_field(fields: dict[int, Any], field_id: int, *, minimum: int = 0) -> int:
+def _int_field(fields: dict[int, Any], field_id: int) -> int:
     """Read a non-negative int field, rejecting missing/wrong/negative values.
 
     Corrupt headers otherwise reach the walk as negative sizes, where they
     send it backwards forever, or as absent fields, where they KeyError.
     """
     value = fields.get(field_id)
-    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise PageReaderUnsupportedError(f"invalid thrift field {field_id}: {value!r}")
     return value
 
@@ -238,68 +150,59 @@ def _parse_page_header(buf: bytes, header_offset: int) -> _PageInfo:
     """Parse one PageHeader from buf.
 
     Raises IndexError when buf is too short (callers re-read with a larger
-    slice) and PageReaderUnsupportedError for page types the reader cannot decode
-    (DATA_PAGE_V2, INDEX_PAGE, ...) and for structurally invalid fields.
+    slice) and PageReaderUnsupportedError for page types the reader cannot
+    decode and for structurally invalid fields.
     """
     r = _ThriftReader(buf)
-    fields = _parse_struct(r)
+    fields = r.struct()
     page_type = _int_field(fields, 1)
+    levels_size: int | None = None
+    compressed = True
     if page_type == _PAGE_TYPE_DATA:
         header = _struct_field(fields, 5)  # DataPageHeader
-        num_values = _int_field(header, 1)
         encoding = _int_field(header, 2)
-        def_level_encoding = _int_field(header, 3)
+        if _int_field(header, 3) != _ENC_RLE:
+            raise PageReaderUnsupportedError("definition levels are not RLE")
     elif page_type == _PAGE_TYPE_DICTIONARY:
         header = _struct_field(fields, 7)  # DictionaryPageHeader
-        num_values = _int_field(header, 1)
         encoding = _int_field(header, 2)
-        def_level_encoding = _ENC_RLE
+    elif page_type == _PAGE_TYPE_DATA_V2:
+        header = _struct_field(fields, 8)  # DataPageHeaderV2
+        encoding = _int_field(header, 4)
+        levels_size = _int_field(header, 5)
+        compressed = header.get(7) is not False
     else:
         raise PageReaderUnsupportedError(f"unsupported page type {page_type}")
     return _PageInfo(
-        header_offset=header_offset,
         data_offset=header_offset + r.pos,
         page_type=page_type,
         compressed_size=_int_field(fields, 3),
-        uncompressed_size=_int_field(fields, 2),
-        num_values=num_values,
+        num_values=_int_field(header, 1),
         encoding=encoding,
-        def_level_encoding=def_level_encoding,
+        levels_size=levels_size,
+        compressed=compressed,
     )
-
-
-_HEADER_SLICE = 8 * 1024
 
 
 class _ChunkSource:
     """Byte access within one column chunk.
 
-    Chunks at or below the coalesce threshold are read whole in one ranged
-    read (matching DuckDB's I/O pattern on small chunks); larger chunks are
-    read with explicit per-range seeks so non-target pages are never fetched.
+    Chunks at or below FILE_READ_SIZE are read whole in one
+    ranged read (matching DuckDB's I/O pattern on small chunks); larger chunks
+    are read with explicit per-range seeks so non-target pages are never
+    fetched.
     """
 
-    def __init__(
-        self,
-        fileobj: IO[bytes],
-        start: int,
-        total_compressed: int,
-        coalesce_threshold: int = WHOLE_CHUNK_READ_THRESHOLD,
-    ) -> None:
+    def __init__(self, fileobj: IO[bytes], start: int, total_compressed: int) -> None:
         self._fileobj = fileobj
         self.start = start
         self.end = start + total_compressed
         self._buf: bytes | None = None
-        if total_compressed <= coalesce_threshold:
+        if total_compressed <= FILE_READ_SIZE:
             fileobj.seek(start)
             self._buf = fileobj.read(total_compressed)
 
     def read_at(self, offset: int, size: int) -> bytes:
-        # Without this the coalesced branch would slice with a negative index
-        # and silently return the wrong bytes, where the ranged branch reads
-        # outside the chunk. Neither is a legal request.
-        if offset < self.start:
-            raise PageReaderUnsupportedError("read before chunk start")
         size = min(size, self.end - offset)
         if size <= 0:
             return b""
@@ -308,22 +211,6 @@ class _ChunkSource:
             return self._buf[rel : rel + size]
         self._fileobj.seek(offset)
         return self._fileobj.read(size)
-
-    def iter_range(
-        self,
-        offset: int,
-        size: int,
-        chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
-    ) -> Iterator[bytes]:
-        position = offset
-        remaining = size
-        while remaining > 0:
-            piece = self.read_at(position, min(chunk_size, remaining))
-            if not piece:
-                raise PageReaderUnsupportedError("truncated column chunk")
-            yield piece
-            position += len(piece)
-            remaining -= len(piece)
 
 
 def _walk_pages(chunk: _ChunkSource) -> Iterator[_PageInfo]:
@@ -336,246 +223,199 @@ def _walk_pages(chunk: _ChunkSource) -> Iterator[_PageInfo]:
             try:
                 page = _parse_page_header(buf, position)
                 break
-            except (IndexError, struct.error):
+            except IndexError:
                 if slice_size >= chunk.end - position:
                     raise PageReaderUnsupportedError(
                         "page header parse ran past column chunk end"
                     ) from None
                 slice_size *= 4
-        next_position = page.data_offset + page.compressed_size
-        if next_position <= position:
-            raise PageReaderUnsupportedError("page does not advance")
         yield page
-        position = next_position
+        position = page.data_offset + page.compressed_size
 
 
-def _decode_rle_hybrid(data: bytes, bit_width: int, count: int) -> list[int]:
-    """Decode a parquet RLE/bit-packed hybrid run of `count` values."""
-    if bit_width == 0:
-        return [0] * count
-    byte_width = (bit_width + 7) // 8
-    mask = (1 << bit_width) - 1
-    out: list[int] = []
-    pos = 0
-    while pos < len(data) and len(out) < count:
-        varint = _read_varint(data, pos)
-        header, pos = varint.value, varint.end
-        if header & 1:  # bit-packed: (header >> 1) groups of 8 values
-            n_groups = header >> 1
-            n_bytes = n_groups * bit_width
-            group_bytes = data[pos : pos + n_bytes]
-            if len(group_bytes) != n_bytes:
-                raise PageReaderUnsupportedError("truncated RLE bit-packed group")
-            packed = int.from_bytes(group_bytes, "little")
-            pos += n_bytes
-            for j in range(n_groups * 8):
-                out.append((packed >> (j * bit_width)) & mask)
-        else:  # RLE run
-            # Cap to what's still needed: a corrupt varint could otherwise
-            # demand a huge allocation, and MemoryError is not fallback-able.
-            run = min(header >> 1, count - len(out))
-            value_bytes = data[pos : pos + byte_width]
-            if len(value_bytes) != byte_width:
-                raise PageReaderUnsupportedError("truncated RLE run value")
-            value = int.from_bytes(value_bytes, "little")
-            pos += byte_width
-            out.extend([value] * run)
-    if len(out) < count:
-        raise PageReaderUnsupportedError(
-            "RLE data ended before producing requested values"
-        )
-    return out[:count]
+# --- page data ---
 
 
-class _StreamCursor:
-    """Pull-based reader over an iterator of byte chunks.
+class _Readable(Protocol):
+    def read(self, size: int, /) -> bytes: ...
 
-    read() accumulates, skip() discards, iter_read() re-yields — the three
-    verbs the page decoders need, none of which hold more than one chunk.
+
+class _RangeReader:
+    """File-like `read` over one byte range of a column chunk."""
+
+    def __init__(self, chunk: _ChunkSource, offset: int, size: int) -> None:
+        self._chunk = chunk
+        self._offset = offset
+        self._remaining = size
+
+    def read(self, size: int = -1, /) -> bytes:
+        if size < 0 or size > self._remaining:
+            size = self._remaining
+        data = self._chunk.read_at(self._offset, size)
+        self._offset += len(data)
+        self._remaining -= len(data)
+        return data
+
+
+class _Stream:
+    """Exact-length reads over a page's bytes, at most one piece in memory.
+
+    Every read is capped at STREAM_CHUNK_SIZE, so a length taken from a
+    corrupt file runs into the end of the page instead of sizing a buffer.
     """
 
-    def __init__(self, chunks: Iterator[bytes]) -> None:
-        self._chunks = chunks
-        self._current = b""
-        self._pos = 0
-        self.bytes_read = 0
+    def __init__(self, source: _Readable) -> None:
+        self._source = source
+        self.position = 0
 
-    def _refill(self) -> None:
-        try:
-            self._current = next(self._chunks)
-        except StopIteration:
-            raise PageReaderUnsupportedError("unexpected end of page data") from None
-        self._pos = 0
-
-    def read(self, n: int) -> bytes:
-        parts: list[bytes] = []
-        need = n
-        while need > 0:
-            available = len(self._current) - self._pos
-            if available == 0:
-                self._refill()
-                continue
-            take = min(available, need)
-            parts.append(self._current[self._pos : self._pos + take])
-            self._pos += take
-            need -= take
-        self.bytes_read += n
-        return b"".join(parts)
-
-    def skip(self, n: int) -> None:
-        remaining = n
+    def chunks(self, size: int) -> Iterator[bytes]:
+        remaining = size
         while remaining > 0:
-            available = len(self._current) - self._pos
-            if available == 0:
-                self._refill()
-                continue
-            take = min(available, remaining)
-            self._pos += take
-            remaining -= take
-        self.bytes_read += n
-
-    def iter_read(self, n: int, chunk_size: int) -> Iterator[bytes]:
-        remaining = n
-        while remaining > 0:
-            piece = self.read(min(chunk_size, remaining))
+            piece = self._source.read(min(remaining, STREAM_CHUNK_SIZE))
+            if not piece:
+                raise PageReaderUnsupportedError("unexpected end of page data")
             remaining -= len(piece)
+            self.position += len(piece)
             yield piece
 
+    def read(self, size: int) -> bytes:
+        return b"".join(self.chunks(size))
 
-class _IteratorReader:
-    """Minimal read(n) adapter over an iterator of byte chunks."""
-
-    def __init__(self, chunks: Iterator[bytes]) -> None:
-        self._chunks = chunks
-        self._buffer = b""
-
-    def read(self, n: int) -> bytes:
-        while len(self._buffer) < n:
-            piece = next(self._chunks, None)
-            if piece is None:
-                break
-            self._buffer += piece
-        out = self._buffer[:n]
-        self._buffer = self._buffer[n:]
-        return out
+    def skip(self, size: int) -> None:
+        for _ in self.chunks(size):
+            pass
 
 
-def _decompressed_stream(
-    compressed: Iterator[bytes],
-    codec: str,
-    chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
-) -> Iterator[bytes]:
-    """Stream-decompress one page, bounding each yielded chunk.
-
-    zstandard's decompressobj returns ALL output for the input consumed —
-    one tiny piece of a highly-compressible frame can decompress to the
-    whole cell — so pull bounded reads through stream_reader instead.
-    Codec is pre-validated by the caller.
-    """
-    if codec == "UNCOMPRESSED":
-        yield from compressed
-        return
+def _page_stream(chunk: _ChunkSource, offset: int, size: int, zstd: bool) -> _Stream:
+    source = _RangeReader(chunk, offset, size)
+    if not zstd:
+        return _Stream(source)
     # stream_reader only ever calls read(n) on its source, so the minimal
     # adapter is sufficient despite the stubs asking for a full IO[bytes].
-    reader = zstandard.ZstdDecompressor().stream_reader(
-        cast(IO[bytes], _IteratorReader(compressed))
+    return _Stream(
+        zstandard.ZstdDecompressor().stream_reader(
+            cast(IO[bytes], source), read_size=FILE_READ_SIZE
+        )
     )
-    while True:
-        piece = reader.read(chunk_size)
-        if not piece:
-            return
-        yield piece
 
 
-def _read_def_levels(
-    cursor: _StreamCursor, num_values: int, max_def_level: int
-) -> list[int]:
-    """Read a v1 data page's definition levels (RLE, 4-byte length prefix)."""
-    if max_def_level == 0:
-        return [1] * num_values
-    (levels_len,) = struct.unpack("<I", cursor.read(4))
-    return _decode_rle_hybrid(cursor.read(levels_len), 1, num_values)
+def _rle_values(stream: _Stream, bit_width: int) -> Iterator[int]:
+    """Decode a parquet RLE/bit-packed hybrid, reading only what is consumed.
+
+    Endless: the encoding carries no value count, so take as many as the page
+    holds. Running off the page raises PageReaderUnsupportedError.
+    """
+    if bit_width > 32:
+        raise PageReaderUnsupportedError(f"bit width {bit_width}")
+    byte_width = (bit_width + 7) // 8
+    mask = (1 << bit_width) - 1
+    while bit_width:
+        header = shift = 0
+        while True:
+            byte = stream.read(1)[0]
+            header |= (byte & 0x7F) << shift
+            if not byte & 0x80:
+                break
+            shift += 7
+        if header & 1:  # bit-packed: (header >> 1) groups of 8 values
+            for _ in range(header >> 1):
+                packed = int.from_bytes(stream.read(bit_width), "little")
+                for i in range(8):
+                    yield (packed >> (i * bit_width)) & mask
+        else:  # RLE run
+            value = int.from_bytes(stream.read(byte_width), "little")
+            yield from itertools.repeat(value, header >> 1)
+    yield from itertools.repeat(0)
 
 
-def _seek_to_value(cursor: _StreamCursor, values_to_skip: int) -> int:
-    """Advance past `values_to_skip` values; returns the target's length."""
+def _values_before(levels: Iterator[int], row_in_page: int) -> int | None:
+    """Count the stored values ahead of a row; None when the row is NULL."""
+    taken = list(itertools.islice(levels, row_in_page + 1))
+    return sum(taken[:-1]) if taken[-1] else None
+
+
+class _PageValues(NamedTuple):
+    stream: _Stream
+    """Positioned at the first value of the page."""
+    before: int
+    """Stored values between that position and the row's own."""
+
+
+def _open_data_page(
+    chunk: _ChunkSource, page: _PageInfo, zstd: bool, nullable: bool, row_in_page: int
+) -> _PageValues | None:
+    """Open a data page's values; None when the row is NULL."""
+    before = row_in_page
+    if page.levels_size is None:  # v1: the levels are compressed with the values
+        stream = _page_stream(chunk, page.data_offset, page.compressed_size, zstd)
+        if nullable:
+            (levels_size,) = struct.unpack("<I", stream.read(4))
+            levels_end = stream.position + levels_size
+            values_before = _values_before(_rle_values(stream, 1), row_in_page)
+            if values_before is None:
+                return None
+            before = values_before
+            if stream.position > levels_end:
+                raise PageReaderUnsupportedError("definition levels overrun")
+            stream.skip(levels_end - stream.position)
+    else:
+        if nullable:
+            levels = _RangeReader(chunk, page.data_offset, page.levels_size)
+            values_before = _values_before(_rle_values(_Stream(levels), 1), row_in_page)
+            if values_before is None:
+                return None
+            before = values_before
+        stream = _page_stream(
+            chunk,
+            page.data_offset + page.levels_size,
+            page.compressed_size - page.levels_size,
+            zstd and page.compressed,
+        )
+    return _PageValues(stream, before)
+
+
+def _seek_to_value(stream: _Stream, values_to_skip: int) -> Cell:
+    """Advance past `values_to_skip` PLAIN values and open the next one."""
     for _ in range(values_to_skip):
-        (value_len,) = struct.unpack("<I", cursor.read(4))
-        cursor.skip(value_len)
-    (value_len,) = struct.unpack("<I", cursor.read(4))
-    return int(value_len)
-
-
-@dataclass
-class _OpenCell:
-    """A located, fully-seeked cell: cursor positioned at the value bytes."""
-
-    cursor: _StreamCursor
-    value_len: int
-
-    def stream(self, chunk_size: int) -> Iterator[bytes]:
-        yield from self.cursor.iter_read(self.value_len, chunk_size)
-
-    def size(self) -> int:
-        return self.value_len
+        (value_len,) = struct.unpack("<I", stream.read(4))
+        stream.skip(value_len)
+    (value_len,) = struct.unpack("<I", stream.read(4))
+    return Cell(size=value_len, chunks=stream.chunks(value_len))
 
 
 class ParquetContentReader:
-    """Streams individual content cells from one transcript parquet file.
+    """Streams one row's content cells from a transcript parquet file.
 
-    Opens exactly the one path it is given (local or fsspec URL). Streams
-    returned by stream_cell are only valid while the reader is open.
+    Opens exactly the one path it is given (local or fsspec URL). A cell's
+    chunks are only valid while the reader is open.
     """
 
-    def __init__(
-        self, path: str, *, coalesce_threshold: int = WHOLE_CHUNK_READ_THRESHOLD
-    ) -> None:
-        self._path = path
-        self._coalesce_threshold = coalesce_threshold
-        raw: IO[bytes] | None = None
-        meta: IO[bytes] | None = None
-        # A cached footer skips the re-parse; None means "read it from the
-        # file", which is pq.ParquetFile's own default.
-        cached_metadata = _metadata_cache.get(path)
+    def __init__(self, path: str, row: int) -> None:
+        """Open `path` on the row at position `row`, counted from 0."""
+        # cache_type="none": fsspec readahead would turn each ~30-byte header
+        # read into a multi-MB block fetch.
+        self._file: IO[bytes] = filesystem(path).fs.open(path, "rb", cache_type="none")
         try:
-            if "://" in path:
-                fs = filesystem(path).fs
-                # cache_type="none": fsspec readahead would turn each ~30-byte
-                # header read into a multi-MB block fetch. pyarrow does its
-                # own buffering for the metadata handle too, so "none" is
-                # correct there as well.
-                raw = fs.open(path, "rb", cache_type="none")
-                meta = fs.open(path, "rb", cache_type="none")
-                parquet_file = pq.ParquetFile(meta, metadata=cached_metadata)
-            else:
-                raw = open(path, "rb")
-                parquet_file = pq.ParquetFile(path, metadata=cached_metadata)
-            metadata = parquet_file.metadata
-            if cached_metadata is None:
-                _metadata_cache[path] = metadata
-                while len(_metadata_cache) > _LOCATION_CACHE_MAX_FILES:
-                    _metadata_cache.popitem(last=False)
+            self._metadata = pq.read_metadata(self._file)
             # Keyed by path, not name: a nested leaf can share a top-level
             # column's name, and its path cannot.
-            self._column_index = {
-                metadata.schema.column(i).path: i for i in range(metadata.num_columns)
+            schema = self._metadata.schema
+            self._columns = {
+                schema.column(i).path: i for i in range(self._metadata.num_columns)
             }
+            self._row_group = 0
+            self._row_in_group = row
+            while True:
+                if self._row_group >= self._metadata.num_row_groups:
+                    raise PageReaderUnsupportedError(f"row {row} is beyond {path}")
+                rows = self._metadata.row_group(self._row_group).num_rows
+                if self._row_in_group < rows:
+                    break
+                self._row_in_group -= rows
+                self._row_group += 1
         except Exception:
-            with contextlib.suppress(Exception):
-                if meta is not None:
-                    meta.close()
-            with contextlib.suppress(Exception):
-                if raw is not None:
-                    raw.close()
+            self._file.close()
             raise
-        self._raw: IO[bytes] = raw
-        self._meta_file: IO[bytes] | None = meta
-        self._parquet_file = parquet_file
-
-    @property
-    def path(self) -> str:
-        """The single file this reader was opened on."""
-        return self._path
 
     def __enter__(self) -> "ParquetContentReader":
         return self
@@ -589,196 +429,89 @@ class ParquetContentReader:
         self.close()
 
     def close(self) -> None:
-        """Release every handle, even if an earlier one fails to close."""
-        with contextlib.suppress(Exception):
-            self._parquet_file.close()
-        with contextlib.suppress(Exception):
-            if self._meta_file is not None:
-                self._meta_file.close()
-        with contextlib.suppress(Exception):
-            self._raw.close()
+        """Close the file. Cells opened on this reader cannot be read after it."""
+        self._file.close()
 
-    def column_names(self) -> set[str]:
-        return set(self._parquet_file.schema_arrow.names)
+    def cells(self, columns: Iterable[str]) -> dict[str, Cell | None]:
+        """Open the row's value in each of `columns` that the file has.
 
-    def locate(self, transcript_id: str) -> CellLocation | None:
-        return self._locations().get(transcript_id)
+        Every cell is located before this returns, so an unsupported shape
+        raises here and not in the middle of a stream.
 
-    def _locations(self) -> dict[str, CellLocation]:
-        """The file's whole id -> position map, built once and cached by path."""
-        cached = _location_cache.get(self._path)
-        if cached is not None:
-            return cached
-        if "transcript_id" not in self._column_index:
-            raise PageReaderUnsupportedError("file has no transcript_id column")
-        ids = self._parquet_file.read(columns=["transcript_id"]).column("transcript_id")
-        all_ids = ids.to_pylist()
-        metadata = self._parquet_file.metadata
-        locations: dict[str, CellLocation] = {}
-        row = 0
-        for row_group in range(metadata.num_row_groups):
-            group_rows = metadata.row_group(row_group).num_rows
-            for row_in_group in range(group_rows):
-                identifier = all_ids[row + row_in_group]
-                if identifier is not None:
-                    # first occurrence wins for duplicate ids
-                    locations.setdefault(
-                        identifier, CellLocation(row_group, row_in_group)
-                    )
-            row += group_rows
-        if row != len(all_ids):
-            raise PageReaderUnsupportedError("rows extend beyond all row groups")
-        _location_cache[self._path] = locations
-        while len(_location_cache) > _LOCATION_CACHE_MAX_FILES:
-            _location_cache.popitem(last=False)
-        return locations
+        Returns:
+            A cell per column found in the file; None for a NULL value.
 
-    def stream_cell(
-        self,
-        location: CellLocation,
-        column: str,
-        chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
-    ) -> Iterator[bytes] | None:
-        cell = self._open_cell(location, column)
-        return None if cell is None else cell.stream(chunk_size)
+        Raises:
+            PageReaderUnsupportedError: If the reader cannot decode a column.
+        """
+        in_file = {path.split(".")[0] for path in self._columns}
+        return {
+            column: self._open_cell(column) for column in columns if column in in_file
+        }
 
-    def cell_size(self, location: CellLocation, column: str) -> int:
-        cell = self._open_cell(location, column)
-        return 0 if cell is None else cell.size()
-
-    def _open_cell(self, location: CellLocation, column: str) -> _OpenCell | None:
-        if column not in self._column_index:
-            raise ValueError(f"column {column!r} not in {self._path}")
-        metadata = self._parquet_file.metadata
-        column_i = self._column_index[column]
-        schema_column = metadata.schema.column(column_i)
+    def _open_cell(self, column: str) -> Cell | None:
+        column_i = self._columns.get(column)
+        if column_i is None:
+            raise PageReaderUnsupportedError(f"nested column {column}")
+        schema_column = self._metadata.schema.column(column_i)
         if schema_column.physical_type != "BYTE_ARRAY":
             raise PageReaderUnsupportedError(
                 f"physical type {schema_column.physical_type}"
             )
-        if (
-            schema_column.max_repetition_level != 0
-            or schema_column.max_definition_level > 1
-        ):
-            raise PageReaderUnsupportedError("nested or repeated column")
-        max_def_level = schema_column.max_definition_level
-        chunk_meta = metadata.row_group(location.row_group).column(column_i)
-        codec = chunk_meta.compression
-        if codec not in ("ZSTD", "UNCOMPRESSED"):
-            raise PageReaderUnsupportedError(f"codec {codec}")
-        starts = [
-            offset
-            for offset in (
-                chunk_meta.dictionary_page_offset,
-                chunk_meta.data_page_offset,
-            )
-            if offset is not None and offset > 0
-        ]
+        chunk_meta = self._metadata.row_group(self._row_group).column(column_i)
+        if chunk_meta.compression not in ("ZSTD", "UNCOMPRESSED"):
+            raise PageReaderUnsupportedError(f"codec {chunk_meta.compression}")
+        zstd = chunk_meta.compression == "ZSTD"
         chunk = _ChunkSource(
-            self._raw,
-            min(starts),
+            self._file,
+            min(
+                offset
+                for offset in (
+                    chunk_meta.dictionary_page_offset,
+                    chunk_meta.data_page_offset,
+                )
+                if offset
+            ),
             chunk_meta.total_compressed_size,
-            self._coalesce_threshold,
         )
         dictionary_page: _PageInfo | None = None
-        group_rows = metadata.row_group(location.row_group).num_rows
         rows_seen = 0
         for page in _walk_pages(chunk):
             if page.page_type == _PAGE_TYPE_DICTIONARY:
-                if page.encoding not in _DICT_PAGE_ENCODINGS:
-                    raise PageReaderUnsupportedError(
-                        f"dictionary page encoding {page.encoding}"
-                    )
                 dictionary_page = page
                 continue
-            # A flat column holds one value per row. An unchecked count would
-            # size the level list read below.
-            if page.num_values > group_rows - rows_seen:
-                raise PageReaderUnsupportedError(
-                    f"page declares {page.num_values} values with "
-                    f"{group_rows - rows_seen} rows left in row group "
-                    f"{location.row_group}"
-                )
-            if rows_seen + page.num_values <= location.row_in_group:
+            if rows_seen + page.num_values <= self._row_in_group:
                 rows_seen += page.num_values
                 continue
-            if max_def_level > 0 and page.def_level_encoding != _ENC_RLE:
-                raise PageReaderUnsupportedError(
-                    f"definition level encoding {page.def_level_encoding}"
-                )
-            row_in_page = location.row_in_group - rows_seen
-            return self._open_data_page(
-                chunk, codec, page, dictionary_page, max_def_level, row_in_page
+            values = _open_data_page(
+                chunk,
+                page,
+                zstd,
+                schema_column.max_definition_level == 1,
+                self._row_in_group - rows_seen,
+            )
+            if values is None:
+                return None
+            if page.encoding == _ENC_PLAIN:
+                return _seek_to_value(values.stream, values.before)
+            if page.encoding not in _DICT_DATA_ENCODINGS:
+                raise PageReaderUnsupportedError(f"data page encoding {page.encoding}")
+            if (
+                dictionary_page is None
+                or dictionary_page.encoding not in _DICT_PAGE_ENCODINGS
+            ):
+                raise PageReaderUnsupportedError("no usable dictionary page")
+            indices = _rle_values(values.stream, values.stream.read(1)[0])
+            index = next(itertools.islice(indices, values.before, None))
+            return _seek_to_value(
+                _page_stream(
+                    chunk,
+                    dictionary_page.data_offset,
+                    dictionary_page.compressed_size,
+                    zstd,
+                ),
+                index,
             )
         raise PageReaderUnsupportedError(
-            f"row {location.row_in_group} beyond pages of row group "
-            f"{location.row_group}"
-        )
-
-    def _open_data_page(
-        self,
-        chunk: _ChunkSource,
-        codec: str,
-        page: _PageInfo,
-        dictionary_page: _PageInfo | None,
-        max_def_level: int,
-        row_in_page: int,
-    ) -> _OpenCell | None:
-        if page.encoding in _DICT_DATA_ENCODINGS:
-            return self._open_dictionary_cell(
-                chunk, codec, page, dictionary_page, max_def_level, row_in_page
-            )
-        if page.encoding != _ENC_PLAIN:
-            raise PageReaderUnsupportedError(f"data page encoding {page.encoding}")
-        cursor = _StreamCursor(
-            _decompressed_stream(
-                chunk.iter_range(page.data_offset, page.compressed_size), codec
-            )
-        )
-        def_levels = _read_def_levels(cursor, page.num_values, max_def_level)
-        if def_levels[row_in_page] == 0:
-            return None
-        values_before = sum(1 for level in def_levels[:row_in_page] if level)
-        return _OpenCell(cursor, _seek_to_value(cursor, values_before))
-
-    def _open_dictionary_cell(
-        self,
-        chunk: _ChunkSource,
-        codec: str,
-        page: _PageInfo,
-        dictionary_page: _PageInfo | None,
-        max_def_level: int,
-        row_in_page: int,
-    ) -> _OpenCell | None:
-        if dictionary_page is None:
-            raise PageReaderUnsupportedError(
-                "dictionary-encoded page without a dictionary page"
-            )
-        # The index page is small (indices, not values): decode it in memory.
-        cursor = _StreamCursor(
-            _decompressed_stream(
-                chunk.iter_range(page.data_offset, page.compressed_size), codec
-            )
-        )
-        def_levels = _read_def_levels(cursor, page.num_values, max_def_level)
-        if def_levels[row_in_page] == 0:
-            return None
-        values_before = sum(1 for level in def_levels[:row_in_page] if level)
-        bit_width = cursor.read(1)[0]
-        remaining = page.uncompressed_size - cursor.bytes_read
-        indices = _decode_rle_hybrid(
-            cursor.read(remaining), bit_width, values_before + 1
-        )
-        dictionary_index = indices[values_before]
-        # Stream the dictionary page, skipping entries before the target.
-        dictionary_cursor = _StreamCursor(
-            _decompressed_stream(
-                chunk.iter_range(
-                    dictionary_page.data_offset, dictionary_page.compressed_size
-                ),
-                codec,
-            )
-        )
-        return _OpenCell(
-            dictionary_cursor, _seek_to_value(dictionary_cursor, dictionary_index)
+            f"row {self._row_in_group} beyond pages of row group {self._row_group}"
         )

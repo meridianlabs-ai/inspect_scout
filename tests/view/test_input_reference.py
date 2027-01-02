@@ -15,8 +15,6 @@ from inspect_ai.log import (
 )
 from inspect_scout import Transcript, transcripts_db
 from inspect_scout._scanspec import ScanTranscripts
-from inspect_scout._transcript.database.factory import transcripts_view
-from inspect_scout._transcript.types import TranscriptContent
 from inspect_scout._view import _input_reference
 from inspect_scout._view._input_reference import (
     InputReferenceUnavailable,
@@ -111,9 +109,7 @@ async def test_rewritten_log(tmp_path: Path, remote: bool) -> None:
         await write_eval_log_async(log, uri)
 
     await rewrite("first")
-    async with transcripts_view(uri) as view:
-        infos = [info async for info in view.select()]
-        await view.read(infos[0], TranscriptContent(messages="all"))
+    await _resolve(transcript_id="first", transcript_source_uri=uri)
     await rewrite("a longer second")
 
     result = await _resolve(transcript_id="a longer second", transcript_source_uri=uri)

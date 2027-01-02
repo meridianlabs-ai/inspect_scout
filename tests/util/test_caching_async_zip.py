@@ -7,9 +7,7 @@ for different files, and concurrent access correctness.
 from __future__ import annotations
 
 import json
-import threading
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -129,36 +127,3 @@ async def test_concurrent_access_parses_once(zip_file_a: Path) -> None:
                     tg.start_soon(read_member)
 
     assert parse_count == 1
-
-
-def test_event_loops_in_two_threads_do_not_wait_for_each_other(
-    zip_file_a: Path,
-) -> None:
-    parsing = threading.Event()
-    other_done = threading.Event()
-    original_parse = async_zip_mod._parse_central_directory
-
-    async def paused_parse(*args: Any, **kwargs: Any) -> CentralDirectory:
-        if not parsing.is_set():
-            parsing.set()
-            assert await anyio.to_thread.run_sync(other_done.wait, 10)
-        return await original_parse(*args, **kwargs)
-
-    async def read_member() -> ZipEntry:
-        with anyio.fail_after(3):
-            async with AsyncFilesystem() as fs:
-                reader = CachingAsyncZipReader(fs, str(zip_file_a))
-                return await reader.get_member_entry("hello.json")
-
-    with (
-        patch.object(async_zip_mod, "_parse_central_directory", paused_parse),
-        ThreadPoolExecutor(max_workers=2) as executor,
-    ):
-        first = executor.submit(anyio.run, read_member)
-        assert parsing.wait(10)
-        second = executor.submit(anyio.run, read_member)
-        try:
-            assert second.result().filename == "hello.json"
-        finally:
-            other_done.set()
-        assert first.result().filename == "hello.json"

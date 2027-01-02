@@ -97,6 +97,18 @@ async def resolve_input_reference_async(
         ValueError: If the reference is invalid or the transcript is missing.
         TranscriptTooLargeError: If the source exceeds `max_bytes`.
     """
+    return await _resolve_input_reference(row, transcripts, max_bytes, source_type)
+
+
+async def _resolve_input_reference(
+    row: "Mapping[str, Any] | pd.Series[Any]",
+    transcripts: str | None,
+    max_bytes: int | None,
+    source_type: Literal["database", "eval_log"] | None,
+    *,
+    shared: bool = True,
+) -> Transcript:
+    """`resolve_input_reference_async`, with `shared` as in `transcripts_view`."""
     if _cell(row, "input_storage") != "reference":
         raise ValueError("row is not a reference (input_storage != 'reference')")
     source_uri = transcripts or _cell(row, "transcript_source_uri")
@@ -106,7 +118,7 @@ async def resolve_input_reference_async(
     content = _reference_content(_cell(row, "input_content"))
     query = Query(where=[Column("transcript_id") == transcript_id])
     async with transcripts_view(
-        str(source_uri), index_query=query, source_type=source_type
+        str(source_uri), index_query=query, source_type=source_type, shared=shared
     ) as view:
         # Exhaust the index so it closes in this task, before the view.
         infos = [info async for info in view.select(query)]

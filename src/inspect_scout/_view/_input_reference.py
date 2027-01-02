@@ -6,13 +6,14 @@ from typing import Any, Literal, NamedTuple
 
 import anyio
 import duckdb
+from inspect_ai._util._async import run_coroutine
 from starlette.requests import Request
 
 from .._scanner.result import _serialize_input
 from .._scanresults import (
     _InputReferenceNotFound,
     _InvalidInputContent,
-    resolve_input_reference,
+    _resolve_input_reference,
 )
 from .._scanspec import ScanTranscripts
 from .._transcript.types import TranscriptTooLargeError
@@ -129,12 +130,15 @@ def _permission_denied(error: Exception) -> bool:
 
 
 def _read_input(row: Mapping[str, Any], location: str | None) -> ResolvedInput:
-    """Read and serialize on this thread, whose event loop no other request shares."""
-    transcript = resolve_input_reference(
-        row,
-        transcripts=location,
-        max_bytes=MAX_INPUT_BYTES,
-        source_type="database" if location else "eval_log",
+    """Read and serialize on this thread, in an event loop of its own."""
+    transcript = run_coroutine(
+        _resolve_input_reference(
+            row,
+            location,
+            MAX_INPUT_BYTES,
+            "database" if location else "eval_log",
+            shared=False,
+        )
     )
     value, data = _serialize_input(transcript, "transcript", pool_dedup=True)
     return ResolvedInput(

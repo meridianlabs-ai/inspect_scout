@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import threading
-
 import anyio
 from inspect_ai._util.async_zip import AsyncZipReader, CentralDirectory
 
 _cache: dict[str, CentralDirectory] = {}
-# An anyio lock only works within one event loop, and a thread runs one at a time.
-_filename_locks: dict[tuple[int, str], anyio.Lock] = {}
+_filename_locks: dict[str, anyio.Lock] = {}
+_locks_lock = anyio.Lock()
 
 
 class CachingAsyncZipReader(AsyncZipReader):
@@ -25,9 +23,11 @@ class CachingAsyncZipReader(AsyncZipReader):
             self._central_directory = cd
             return cd
 
-        lock = _filename_locks.setdefault(
-            (threading.get_ident(), filename), anyio.Lock()
-        )
+        async with _locks_lock:
+            if filename not in _filename_locks:
+                _filename_locks[filename] = anyio.Lock()
+            lock = _filename_locks[filename]
+
         async with lock:
             if (cd := _cache.get(filename)) is not None:
                 self._central_directory = cd

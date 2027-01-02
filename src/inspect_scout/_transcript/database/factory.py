@@ -15,6 +15,7 @@ def transcripts_view(
     *,
     index_query: Query | None = None,
     source_type: Literal["database", "eval_log"] | None = None,
+    shared: bool = True,
 ) -> TranscriptsView:
     """Open a read-only transcript database or eval log.
 
@@ -23,8 +24,8 @@ def transcripts_view(
         index_query: Filter Parquet rows when building an index from data
             files. An existing index is loaded in full before filtering.
             Also pass the query to select() for sources without an index filter.
-            An eval log view with a query keeps its index to itself.
         source_type: Source type, inferred from the location if omitted.
+        shared: Whether an eval log view may use the caches that views share.
     """
     from inspect_scout._scan import init_environment
     from inspect_scout._transcript.database.parquet import ParquetTranscriptsDB
@@ -36,7 +37,7 @@ def transcripts_view(
         case "database":
             return ParquetTranscriptsDB(location, read_only=True, query=index_query)
         case "eval_log":
-            return EvalLogTranscriptsView(location, shared=index_query is None)
+            return EvalLogTranscriptsView(location, shared=shared)
 
 
 def transcripts_db(location: str) -> TranscriptsDB:

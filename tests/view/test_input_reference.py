@@ -1,7 +1,6 @@
 """Standalone adapter failure handling for reference inputs."""
 
 import json
-import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,6 +16,7 @@ from inspect_ai.log import (
 from inspect_scout import Transcript, transcripts_db
 from inspect_scout._scanspec import ScanTranscripts
 from inspect_scout._transcript.database.factory import transcripts_view
+from inspect_scout._transcript.types import TranscriptContent
 from inspect_scout._view import _input_reference
 from inspect_scout._view._input_reference import (
     InputReferenceUnavailable,
@@ -98,19 +98,27 @@ async def test_missing_or_broken_log(tmp_path: Path, broken: bool, reason: str) 
 
 
 @pytest.mark.asyncio
-async def test_log_rewritten_after_it_was_indexed(tmp_path: Path) -> None:
-    path = tmp_path / LOG.name
+@pytest.mark.parametrize("remote", [False, True])
+async def test_rewritten_log(tmp_path: Path, remote: bool) -> None:
+    uri = f"memory://{tmp_path.name}/log.eval" if remote else str(tmp_path / "log.eval")
     log = await read_eval_log_async(str(LOG))
     assert log.samples
-    uuid = log.samples[0].uuid
-    log.samples[0].uuid = "earlier"
-    await write_eval_log_async(log, str(path))
-    async with transcripts_view(str(path)):
-        pass
-    shutil.copy(LOG, path)
+    sample = log.samples[0]
 
-    result = await _resolve(transcript_id=uuid, transcript_source_uri=str(path))
-    assert json.loads(result.input)["messages"]
+    async def rewrite(text: str) -> None:
+        sample.uuid = text
+        sample.messages[0].content = text
+        await write_eval_log_async(log, uri)
+
+    await rewrite("first")
+    async with transcripts_view(uri) as view:
+        infos = [info async for info in view.select()]
+        await view.read(infos[0], TranscriptContent(messages="all"))
+    await rewrite("a longer second")
+
+    result = await _resolve(transcript_id="a longer second", transcript_source_uri=uri)
+    message = json.loads(result.input)["messages"][0]
+    assert message["content"] == "a longer second"
 
 
 class _S3Error(Exception):
@@ -140,7 +148,7 @@ class _DatabaseError(duckdb.HTTPException):
 )
 async def test_source_read_failure(failure: Exception, reason: str) -> None:
     with (
-        patch.object(_input_reference, "resolve_input_reference", side_effect=failure),
+        patch.object(_input_reference, "_resolve_input_reference", side_effect=failure),
         pytest.raises(InputReferenceUnavailable) as error,
     ):
         await _resolve()

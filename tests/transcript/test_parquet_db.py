@@ -1,9 +1,14 @@
 """Tests for ParquetTranscriptDB implementation."""
 
+import contextlib
 import json
+import logging
+import shutil
 from pathlib import Path
-from typing import Any, AsyncIterator, Awaitable, Callable, Literal
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Literal
 
+import duckdb
+import psutil
 import pyarrow as pa
 import pytest
 import pytest_asyncio
@@ -17,6 +22,10 @@ from inspect_scout._transcript.database.parquet import (
     PARQUET_TRANSCRIPTS_GLOB,
     ParquetTranscriptsDB,
 )
+from inspect_scout._transcript.database.parquet import (
+    transcripts as transcripts_module,
+)
+from inspect_scout._transcript.database.parquet.page_reader import Cell
 from inspect_scout._transcript.database.parquet.types import INDEX_DIR
 from inspect_scout._transcript.database.reader import TranscriptsViewReader
 from inspect_scout._transcript.types import (
@@ -2436,3 +2445,192 @@ async def test_stream_external_messages_only(tmp_path: Path) -> None:
     result = await _consume_messages_events(content)
     assert result["messages"] == json.loads(messages)
     assert result["events"] == []
+
+
+# --- Page reader tests ---
+
+
+def _require_page_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail any content read that the page reader does not serve."""
+    page_reader_cells = transcripts_module._page_reader_cells
+
+    @contextlib.contextmanager
+    def checked(
+        path: str, transcript_id: str, row: int | None, columns: Iterable[str]
+    ) -> Iterator[dict[str, Cell | None] | None]:
+        with page_reader_cells(path, transcript_id, row, columns) as cells:
+            assert cells is not None, f"the page reader did not serve {path}"
+            yield cells
+
+    monkeypatch.setattr(transcripts_module, "_page_reader_cells", checked)
+
+
+def _disable_page_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send every content read to DuckDB."""
+
+    @contextlib.contextmanager
+    def unavailable(
+        path: str, transcript_id: str, row: int | None, columns: Iterable[str]
+    ) -> Iterator[dict[str, Cell | None] | None]:
+        yield None
+
+    monkeypatch.setattr(transcripts_module, "_page_reader_cells", unavailable)
+
+
+@pytest.mark.asyncio
+async def test_page_reader_serves_the_same_content_as_duckdb(
+    test_location: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """read(), its size check and the stream do not depend on the read path."""
+    from inspect_ai.event import timeline_build
+
+    large = create_sample_transcript(
+        id="large",
+        messages=[ChatMessageUser(content="héllo→世界😀 " + "x" * 3_000_000)],
+    )
+    with_pools = _transcript_with_repeated_inputs()
+    with_pools.timelines = [timeline_build(with_pools.events)]
+    db = ParquetTranscriptsDB(str(test_location))
+    await db.connect()
+    try:
+        # more than one row group, with the large and the pooled one in the first
+        await db.insert([large, with_pools, *create_test_transcripts(30)])
+        infos = [info async for info in db.select()]
+
+        async def read_everything() -> list[Any]:
+            results: list[Any] = []
+            for info in infos:
+                for content in (
+                    TranscriptContent(messages="all", events="all"),
+                    TranscriptContent(events="all", timeline="all"),
+                    TranscriptContent(),
+                ):
+                    transcript = await db.read(info, content, max_bytes=10**9)
+                    results.append(transcript.model_dump())
+                stream = await db.read_messages_events(info)
+                async with stream.data as chunks:
+                    data = b"".join([chunk async for chunk in chunks])
+                results.append((stream.uncompressed_size, data))
+            return results
+
+        _require_page_reader(monkeypatch)
+        through_page_reader = await read_everything()
+        _disable_page_reader(monkeypatch)
+        through_duckdb = await read_everything()
+    finally:
+        await db.disconnect()
+
+    assert len(infos) == 32
+    assert through_page_reader == through_duckdb
+
+
+@pytest.mark.asyncio
+async def test_unsupported_file_is_read_through_duckdb_with_one_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import pyarrow.parquet as pq
+
+    monkeypatch.setattr(transcripts_module, "_page_reader_fallback_warned", False)
+    messages = '[{"role":"user","content":"hello"}]'
+    pq.write_table(
+        pa.table({"transcript_id": ["one", "two"], "messages": [messages, messages]}),
+        tmp_path / "external.parquet",
+        compression="snappy",
+    )
+
+    with caplog.at_level(logging.WARNING):
+        async with ParquetTranscriptsDB(str(tmp_path), read_only=True) as db:
+            infos = [item async for item in db.select()]
+            transcripts = [
+                await db.read(info, TranscriptContent(messages="all")) for info in infos
+            ]
+
+    assert [len(transcript.messages) for transcript in transcripts] == [1, 1]
+    warnings = [r.getMessage() for r in caplog.records if "page reader" in r.message]
+    assert len(warnings) == 1
+    assert "codec SNAPPY" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_stream_survives_its_file_being_replaced(tmp_path: Path) -> None:
+    """The row is looked up before the view closes, the file read after it."""
+    import pyarrow.parquet as pq
+
+    def write(ids: list[str]) -> None:
+        messages = [f'[{{"role":"user","content":"{id}"}}]' for id in ids]
+        pq.write_table(
+            pa.table({"transcript_id": ids, "messages": messages}),
+            tmp_path / "external.parquet",
+            compression="zstd",
+        )
+
+    write(["first", "second"])
+    async with ParquetTranscriptsDB(str(tmp_path), read_only=True) as db:
+        [info, _] = [item async for item in db.select()]
+        content = await db.read_messages_events(info)
+    write(["second", "first"])
+
+    result = await _consume_messages_events(content)
+    assert result["messages"][0]["content"] == info.transcript_id
+
+
+@pytest.mark.asyncio
+async def test_content_column_in_another_case_is_read(tmp_path: Path) -> None:
+    import pyarrow.parquet as pq
+
+    messages = '[{"role":"user","content":"hello"}]'
+    pq.write_table(
+        pa.table({"transcript_id": ["one"], "Messages": [messages]}),
+        tmp_path / "external.parquet",
+        compression="zstd",
+    )
+    async with ParquetTranscriptsDB(str(tmp_path), read_only=True) as db:
+        [info] = [item async for item in db.select()]
+        transcript = await db.read(info, TranscriptContent(messages="all"))
+
+    assert len(transcript.messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_abandoned_stream_closes_its_file(test_location: Path) -> None:
+    async with ParquetTranscriptsDB(str(test_location)) as db:
+        await db.insert([create_sample_transcript()])
+        [info] = [item async for item in db.select()]
+        stream = await db.read_messages_events(info)
+        [parquet_file] = test_location.glob(PARQUET_TRANSCRIPTS_GLOB)
+
+        def is_open() -> bool:
+            return str(parquet_file) in {f.path for f in psutil.Process().open_files()}
+
+        async with stream.data as chunks:
+            await anext(aiter(chunks))
+            assert is_open()
+        assert not is_open()
+
+
+@pytest.mark.asyncio
+async def test_read_only_store_does_not_read_content_outside_it(
+    tmp_path: Path,
+) -> None:
+    """An index entry that names a file outside a read-only store is refused."""
+    store = tmp_path / "store"
+    store.mkdir()
+    async with ParquetTranscriptsDB(str(store)) as writable:
+        await writable.insert([create_sample_transcript()])
+    [parquet_file] = store.glob(PARQUET_TRANSCRIPTS_GLOB)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    shutil.copy(parquet_file, outside / parquet_file.name)
+
+    async with ParquetTranscriptsDB(str(store), read_only=True) as db:
+        [info] = [item async for item in db.select()]
+        assert db._conn is not None
+        db._conn.execute(
+            "UPDATE transcript_index SET filename = ?",
+            [f"../outside/{parquet_file.name}"],
+        )
+
+        with pytest.raises(duckdb.PermissionException):
+            await db.read(info, TranscriptContent(messages="all"))
+        with pytest.raises(duckdb.PermissionException):
+            await db.read_messages_events(info)

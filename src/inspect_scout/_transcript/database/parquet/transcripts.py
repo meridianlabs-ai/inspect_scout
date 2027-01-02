@@ -1,5 +1,6 @@
 """DuckDB/Parquet-backed transcript database implementation."""
 
+import contextlib
 import json
 import os
 import tempfile
@@ -8,7 +9,16 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from logging import getLogger
 from pathlib import Path
-from typing import Any, AsyncIterable, AsyncIterator, Iterable, cast
+from typing import (
+    Any,
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Iterable,
+    Iterator,
+    Mapping,
+    cast,
+)
 
 import duckdb
 import pandas as pd
@@ -70,6 +80,7 @@ from .index import (
     init_index_table,
 )
 from .migration import migrate_view
+from .page_reader import Cell, PageReaderUnsupportedError, ParquetContentReader
 from .types import INDEX_EXTENSION, IndexStorage
 
 logger = getLogger(__name__)
@@ -79,11 +90,96 @@ PARQUET_TRANSCRIPTS_GLOB = "*.parquet"
 CHUNK_SIZE = 64 * 1024  # 64KB chunks for streaming
 
 
-class _ParquetStreamContextManager:
-    """Streams messages/events JSON from parquet using its own DuckDB connection.
+_CONTENT_ORDER = ("messages", "events", "events_data", "timelines")
+"""CONTENT_COLUMNS, in the order they are streamed."""
 
-    Creates a fresh DuckDB connection on __aenter__ and closes it on __aexit__.
-    This allows the parent view to close before data is consumed.
+_page_reader_fallback_warned = False
+
+
+def _log_page_reader_fallback(path: str, ex: Exception) -> None:
+    """Record that a read went to DuckDB: once as a warning, then as a trace.
+
+    A reader that always falls back looks like one that works, only with
+    DuckDB's memory use.
+    """
+    global _page_reader_fallback_warned
+    message = f"Parquet page reader cannot read {path}, using DuckDB: {ex}"
+    if not _page_reader_fallback_warned:
+        _page_reader_fallback_warned = True
+        logger.warning(f"{message} (later occurrences are logged as traces)")
+    trace_message(logger, "Scout Parquet Page Reader", message)
+
+
+@contextlib.contextmanager
+def _page_reader_cells(
+    path: str, transcript_id: str, row: int | None, columns: Iterable[str]
+) -> Iterator[dict[str, Cell | None] | None]:
+    """Open a transcript's content cells through the page reader, for the block.
+
+    Yields None when the reader cannot serve the read (no row, or a file it
+    does not support); the caller then reads through DuckDB. Otherwise a cell
+    per column the file has, None for a NULL value.
+    """
+    cells: dict[str, Cell | None] | None = None
+    with contextlib.ExitStack() as stack:
+        if row is not None:
+            try:
+                reader = stack.enter_context(ParquetContentReader(path, row))
+                # The file can have been replaced since DuckDB found the row.
+                stored_id = reader.cells(["transcript_id"])["transcript_id"]
+                if stored_id is None or b"".join(stored_id.chunks) != (
+                    transcript_id.encode("utf-8")
+                ):
+                    raise PageReaderUnsupportedError(f"row {row} has another id")
+                cells = reader.cells(columns)
+            except Exception as ex:
+                _log_page_reader_fallback(path, ex)
+        yield cells
+
+
+def _text_cell(text: str | None) -> Cell | None:
+    """Wrap a value that DuckDB returned whole."""
+    if text is None:
+        return None
+    data = text.encode("utf-8")
+    return Cell(
+        len(data), (data[i : i + CHUNK_SIZE] for i in range(0, len(data), CHUNK_SIZE))
+    )
+
+
+def _content_json(
+    cells: Mapping[str, Cell | None], defaults: Mapping[str, bytes]
+) -> Iterator[bytes]:
+    """Stream content cells as one JSON object.
+
+    A column with no value, or an empty one, is written as its default, or
+    left out when it has none. `defaults` must cover `messages`.
+    """
+    separator = b"{"
+    for name in _CONTENT_ORDER:
+        cell = cells.get(name)
+        if not (cell and cell.size) and name not in defaults:
+            continue
+        yield separator + b'"' + name.encode() + b'": '
+        separator = b", "
+        if cell and cell.size:
+            yield from cell.chunks
+        else:
+            yield defaults[name]
+    yield b"}"
+
+
+async def _async_chunks(chunks: Iterator[bytes]) -> AsyncIterator[bytes]:
+    for chunk in chunks:
+        yield chunk
+
+
+class _ParquetStreamContextManager:
+    """Streams messages/events JSON from one parquet file.
+
+    Reads through the page reader, or through a DuckDB connection of its own
+    when the reader cannot serve the file. Neither uses the parent view, so
+    the view can close before data is consumed.
     """
 
     def __init__(
@@ -91,26 +187,24 @@ class _ParquetStreamContextManager:
         parquet_path: str,
         transcript_id: str,
         available: set[str],
+        row: int | None,
     ) -> None:
         self._available = available
         self._parquet_path = parquet_path
         self._transcript_id = transcript_id
+        self._row = row
         self._conn: duckdb.DuckDBPyConnection | None = None
 
     async def __aenter__(self) -> "_ParquetStreamContextManager":
-        # Create fresh connection for streaming
-        self._conn = duckdb.connect(":memory:")
-        if not self._parquet_path.startswith(("s3://", "hf://")):
-            restrict_external_access(self._conn, allowed_paths=[self._parquet_path])
         return self
 
     async def __aexit__(self, *_: object) -> None:
-        if self._conn:
-            self._conn.close()
-            self._conn = None
+        await self.aclose()
 
     async def aclose(self) -> None:
         """Explicitly close resources. Safe to call multiple times or after __aexit__."""
+        if hasattr(self, "_generator"):
+            await self._generator.aclose()
         if self._conn:
             self._conn.close()
             self._conn = None
@@ -128,59 +222,37 @@ class _ParquetStreamContextManager:
         except StopAsyncIteration:
             raise
 
-    async def _stream_chunks(self) -> AsyncIterator[bytes]:
-        """Stream JSON chunks from DuckDB query result."""
-        assert self._conn is not None
-
+    def _duckdb_cells(self) -> dict[str, Cell | None]:
+        self._conn = duckdb.connect(":memory:")
+        if not self._parquet_path.startswith(("s3://", "hf://")):
+            restrict_external_access(self._conn, allowed_paths=[self._parquet_path])
         columns = ", ".join(
             quote_identifier(name) if name in self._available else "NULL"
-            for name in ("messages", "events", "events_data", "timelines")
+            for name in _CONTENT_ORDER
         )
         result = fetch_one(
             self._conn,
             f"SELECT {columns} FROM read_parquet(?) WHERE transcript_id = ?",
             [escape_duckdb_glob(self._parquet_path), self._transcript_id],
         )
-        messages_json, events_json, events_data_json, timelines_json = result or (
-            None,
-            None,
-            None,
-            None,
-        )
+        return dict(zip(_CONTENT_ORDER, map(_text_cell, result or ()), strict=False))
 
-        yield b'{"messages": '
-        if messages_json:
-            messages_bytes = messages_json.encode("utf-8")
-            for i in range(0, len(messages_bytes), CHUNK_SIZE):
-                yield messages_bytes[i : i + CHUNK_SIZE]
-        else:
-            yield b"[]"
-
-        yield b', "events": '
-        if events_json:
-            events_bytes = events_json.encode("utf-8")
-            for i in range(0, len(events_bytes), CHUNK_SIZE):
-                yield events_bytes[i : i + CHUNK_SIZE]
-        else:
-            yield b"[]"
-
-        yield b', "events_data": '
-        if events_data_json:
-            ed_bytes = events_data_json.encode("utf-8")
-            for i in range(0, len(ed_bytes), CHUNK_SIZE):
-                yield ed_bytes[i : i + CHUNK_SIZE]
-        else:
-            yield b"null"
-
-        if timelines_json:
-            yield b', "timelines": '
-            timelines_bytes = timelines_json.encode("utf-8")
-            for i in range(0, len(timelines_bytes), CHUNK_SIZE):
-                yield timelines_bytes[i : i + CHUNK_SIZE]
-        else:
-            yield b', "timelines": []'
-
-        yield b"}"
+    async def _stream_chunks(self) -> AsyncGenerator[bytes, None]:
+        with _page_reader_cells(
+            self._parquet_path, self._transcript_id, self._row, _CONTENT_ORDER
+        ) as cells:
+            if cells is None:
+                cells = self._duckdb_cells()
+            for chunk in _content_json(
+                cells,
+                {
+                    "messages": b"[]",
+                    "events": b"[]",
+                    "events_data": b"null",
+                    "timelines": b"[]",
+                },
+            ):
+                yield chunk
 
 
 class ParquetTranscriptInfo(TranscriptInfo):
@@ -614,8 +686,31 @@ class ParquetTranscriptsDB(TranscriptsDB):
 
             return transcript_ids
 
-    def _get_content_size(self, full_path: str, transcript_id: str) -> int:
+    def _content_row(self, full_path: str, transcript_id: str) -> int | None:
+        """Find the transcript's row number in its file, for the page reader.
+
+        None when DuckDB finds no such row or cannot read the file; the DuckDB
+        read that follows then reports it.
+        """
+        assert self._conn is not None
+        try:
+            result = fetch_one(
+                self._conn,
+                "SELECT min(file_row_number)"
+                " FROM read_parquet(?, file_row_number=true) WHERE transcript_id = ?",
+                [escape_duckdb_glob(full_path), transcript_id],
+            )
+        except duckdb.Error:
+            return None
+        return result[0] if result else None
+
+    def _get_content_size(
+        self, full_path: str, transcript_id: str, row: int | None
+    ) -> int:
         """Count UTF-8 bytes across the transcript's stored content columns."""
+        with _page_reader_cells(full_path, transcript_id, row, _CONTENT_ORDER) as cells:
+            if cells is not None:
+                return sum(cell.size for cell in cells.values() if cell)
         assert self._conn is not None
         columns = CONTENT_COLUMNS.intersection(
             self._get_available_content_columns(full_path)
@@ -633,6 +728,49 @@ class ParquetTranscriptsDB(TranscriptsDB):
         )
         return result[0] if result else 0
 
+    def _duckdb_cells(
+        self, full_path: str, transcript_id: str, columns: list[str]
+    ) -> dict[str, Cell | None]:
+        """Read a transcript's content columns whole through DuckDB.
+
+        Returns:
+            A cell per column the file has; empty when it has none of them or
+            no row for the transcript.
+        """
+        assert self._conn is not None
+        # Try optimistic read first (fast path for files with all columns)
+        try:
+            sql = (
+                "SELECT "
+                + ", ".join(quote_identifier(column) for column in columns)
+                + " FROM read_parquet(?, union_by_name=true) "
+                "WHERE transcript_id = ?"
+            )
+            result = fetch_one(
+                self._conn, sql, [escape_duckdb_glob(full_path), transcript_id]
+            )
+            columns_read = columns  # All requested columns were available
+        except duckdb.BinderException:
+            # Column doesn't exist - check which ones are available (cached)
+            available = self._get_available_content_columns(full_path)
+            columns_read = [c for c in columns if c in available]
+
+            if not columns_read:
+                return {}
+
+            # Retry with only available columns
+            sql = (
+                "SELECT "
+                + ", ".join(quote_identifier(column) for column in columns_read)
+                + " FROM read_parquet(?, union_by_name=true) "
+                "WHERE transcript_id = ?"
+            )
+            result = fetch_one(
+                self._conn, sql, [escape_duckdb_glob(full_path), transcript_id]
+            )
+
+        return dict(zip(columns_read, map(_text_cell, result or ()), strict=False))
+
     @override
     async def read(
         self,
@@ -640,7 +778,7 @@ class ParquetTranscriptsDB(TranscriptsDB):
         content: TranscriptContent,
         max_bytes: int | None = None,
     ) -> Transcript:
-        """Load full transcript content using DuckDB.
+        """Load full transcript content.
 
         Args:
             t: TranscriptInfo identifying the transcript.
@@ -722,10 +860,14 @@ class ParquetTranscriptsDB(TranscriptsDB):
             relative_filename = filename_result[0]
             full_path = self._full_parquet_path(relative_filename)
 
+            row = self._content_row(full_path, t.transcript_id)
+
             # Check size limit before loading content
             if max_bytes is not None:
                 try:
-                    content_size = self._get_content_size(full_path, t.transcript_id)
+                    content_size = self._get_content_size(
+                        full_path, t.transcript_id, row
+                    )
                 except duckdb.PermissionException as ex:
                     # A stale index can name a file absent from the read-only listing.
                     if self._read_only and full_path not in self._allowed_parquet_paths:
@@ -739,111 +881,30 @@ class ParquetTranscriptsDB(TranscriptsDB):
             if not columns:
                 return transcript_no_content()
 
-            # Try optimistic read first (fast path for files with all columns)
-            try:
-                sql = (
-                    "SELECT "
-                    + ", ".join(quote_identifier(column) for column in columns)
-                    + " FROM read_parquet(?, union_by_name=true) "
-                    "WHERE transcript_id = ?"
-                )
-                result = fetch_one(
-                    self._conn, sql, [escape_duckdb_glob(full_path), t.transcript_id]
-                )
-                columns_read = columns  # All requested columns were available
-            except duckdb.BinderException:
-                # Column doesn't exist - check which ones are available (cached)
-                available = self._get_available_content_columns(full_path)
-                columns_read = [c for c in columns if c in available]
-
-                if not columns_read:
-                    # No content columns available - return empty content
+            with _page_reader_cells(full_path, t.transcript_id, row, columns) as cells:
+                if cells is None:
+                    cells = self._duckdb_cells(full_path, t.transcript_id, columns)
+                if not cells:
+                    # Transcript or content columns not found - use
+                    # model_construct to preserve LazyJSONDict
                     return transcript_no_content()
 
-                # Retry with only available columns
-                sql = (
-                    "SELECT "
-                    + ", ".join(quote_identifier(column) for column in columns_read)
-                    + " FROM read_parquet(?, union_by_name=true) "
-                    "WHERE transcript_id = ?"
+                # When timelines are requested, load all events so that
+                # stored timeline UUID references can be resolved (stored
+                # timelines may reference any event type, not just the
+                # filtered subset).
+                events_filter = (
+                    "all" if content.timeline is not None else content.events
                 )
-                result = fetch_one(
-                    self._conn, sql, [escape_duckdb_glob(full_path), t.transcript_id]
+                transcript = await load_filtered_transcript(
+                    _async_chunks(
+                        _content_json(cells, {"messages": b"[]", "events": b"[]"})
+                    ),
+                    t,
+                    content.messages,
+                    events_filter,
+                    metadata=content.metadata is not False,
                 )
-
-            if not result:
-                # Transcript not found - use model_construct to preserve LazyJSONDict
-                return transcript_no_content()
-
-            # Extract column values based on which columns were actually read
-            messages_json: str | None = None
-            events_json: str | None = None
-            timelines_json: str | None = None
-            events_data_json: str | None = None
-
-            col_idx = 0
-            if "messages" in columns_read:
-                messages_json = result[col_idx]
-                col_idx += 1
-            if "events" in columns_read:
-                events_json = result[col_idx]
-                col_idx += 1
-            if "timelines" in columns_read:
-                timelines_json = result[col_idx]
-                col_idx += 1
-            if "events_data" in columns_read:
-                events_data_json = result[col_idx]
-                col_idx += 1
-
-            # Stream combined JSON construction
-            async def stream_content_bytes() -> AsyncIterator[bytes]:
-                """Stream construction of combined JSON object."""
-                chunk_size = 64 * 1024
-
-                yield b'{"messages": '
-                if messages_json:
-                    messages_bytes = messages_json.encode("utf-8")
-                    for i in range(0, len(messages_bytes), chunk_size):
-                        yield messages_bytes[i : i + chunk_size]
-                else:
-                    yield b"[]"
-
-                yield b', "events": '
-                if events_json:
-                    events_bytes = events_json.encode("utf-8")
-                    for i in range(0, len(events_bytes), chunk_size):
-                        yield events_bytes[i : i + chunk_size]
-                else:
-                    yield b"[]"
-
-                # Streamed rather than expanded afterwards: pools must resolve
-                # before stored timelines bind to the events.
-                if events_data_json:
-                    yield b', "events_data": '
-                    events_data_bytes = events_data_json.encode("utf-8")
-                    for i in range(0, len(events_data_bytes), chunk_size):
-                        yield events_data_bytes[i : i + chunk_size]
-
-                if timelines_json:
-                    yield b', "timelines": '
-                    timelines_bytes = timelines_json.encode("utf-8")
-                    for i in range(0, len(timelines_bytes), chunk_size):
-                        yield timelines_bytes[i : i + chunk_size]
-
-                yield b"}"
-
-            # When timelines are requested, load all events so that
-            # stored timeline UUID references can be resolved (stored
-            # timelines may reference any event type, not just the
-            # filtered subset).
-            events_filter = "all" if content.timeline is not None else content.events
-            transcript = await load_filtered_transcript(
-                stream_content_bytes(),
-                t,
-                content.messages,
-                events_filter,
-                metadata=content.metadata is not False,
-            )
 
             # Fallback: if timelines were requested but not stored, build from events
             if (
@@ -899,13 +960,15 @@ class ParquetTranscriptsDB(TranscriptsDB):
         full_path = self._full_parquet_path(relative_filename)
 
         # Get size upfront for API limit checks (must happen now)
-        content_size = self._get_content_size(full_path, t.transcript_id)
+        row = self._content_row(full_path, t.transcript_id)
+        content_size = self._get_content_size(full_path, t.transcript_id, row)
 
         return TranscriptMessagesAndEvents(
             data=_ParquetStreamContextManager(
                 full_path,
                 t.transcript_id,
                 self._get_available_content_columns(full_path),
+                row,
             ),
             compression_method=None,
             uncompressed_size=content_size,

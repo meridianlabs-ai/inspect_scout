@@ -1,9 +1,9 @@
 """Page-level parquet reader for transcript content columns.
 
 Streams individual content cells (large JSON strings) out of parquet pages
-without materializing a cell, a page or a row group. Peak memory is the zstd
-window plus one read buffer, whatever the size of the cell or of its
-neighbours in the row group.
+without materializing a cell, a page or a row group. Peak memory for each open
+cell is the zstd window plus one read buffer, or up to eight on a remote store,
+whatever the size of the cell or of its neighbours in the row group.
 
 Supported shapes:
 
@@ -226,14 +226,24 @@ class _ChunkSource:
         return self._buf[rel : rel + size]
 
     def read_ahead(self, offset: int, size: int, count: int) -> list[bytes]:
-        """Read up to `count` pieces of FILE_READ_SIZE, at once on a remote store."""
+        """Read up to `count` pieces of FILE_READ_SIZE, at once on a remote store.
+
+        The pieces are adjacent, but may end early: continue after the last.
+        """
         end = min(offset + size, self.end)
         starts = range(offset, end, FILE_READ_SIZE)[:count]
         if len(starts) < 2 or self._fetch_range is None:
             return [self.read_at(offset, min(size, FILE_READ_SIZE))]
         ends = [min(start + FILE_READ_SIZE, end) for start in starts]
+        self._buf = b""
         with ThreadPoolExecutor(len(starts)) as pool:
-            return list(pool.map(self._fetch_range, starts, ends))
+            pieces = list(pool.map(self._fetch_range, starts, ends))
+        for i, (piece, start, stop) in enumerate(
+            zip(pieces, starts, ends, strict=True)
+        ):
+            if len(piece) != stop - start:
+                return pieces[: i + 1]
+        return pieces
 
 
 def _walk_pages(chunk: _ChunkSource) -> Iterator[_PageInfo]:

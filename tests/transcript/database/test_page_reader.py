@@ -223,13 +223,15 @@ def test_large_chunk_is_read_in_few_requests(
     assert len(sizes) <= 10
 
 
+@pytest.mark.parametrize("short_answers", [False, True])
 def test_remote_file_is_read_ahead_in_parallel(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, short_answers: bool
 ) -> None:
+    """A server may send less than the range it was asked for."""
     monkeypatch.setattr(page_reader, "FILE_READ_SIZE", 1000)
     path = str(tmp_path / "data.parquet")
     value = random.Random(0).randbytes(20_000).hex()
-    write_file(path, ["[]", value, "[]"], use_dictionary=True)
+    write_file(path, ["[]", value, "[]"], compression="none")
     data = Path(path).read_bytes()
     lock = threading.Lock()
     running = most = 0
@@ -243,7 +245,7 @@ def test_remote_file_is_read_ahead_in_parallel(
         time.sleep(0.01)
         with lock:
             running -= 1
-        return data[start:end]
+        return data[start : end - 57 if short_answers and start % 3 == 0 else end]
 
     with ParquetContentReader(path, 1) as reader:
         reader._fetch_range = fetch_range

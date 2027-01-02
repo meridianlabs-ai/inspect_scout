@@ -528,6 +528,31 @@ async def test_retry_that_records_nothing_keeps_the_failed_attempt(
 
 
 @pytest.mark.asyncio
+async def test_retry_error_without_a_row_keeps_the_failed_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its rows are kept, so the resume after takes them back out, and only once."""
+    machines = _Machines(tmp_path, monkeypatch)
+    a = await _start(machines, tmp_path)
+    location = await a.location()
+    failed = _report("f1", None)
+    partial = [_report("f1", Result(value=1)), failed]
+    await a.record(_transcript("f1"), SCANNER, partial, None)
+    await _record(a, "ok", 1)
+
+    resumed = await machines.resume("A", location)
+    assert failed.error is not None
+    await resumed.record_error(failed.error)
+    status = await FileRecorder.sync(location, complete=False)
+    assert _counts(status.summary) == dict(scans=2, results=2, unscored=0, errors=1)
+
+    resumed = await machines.resume("A", location)
+    await _record(resumed, "f1", 1)
+    status = await FileRecorder.sync(location, complete=True)
+    assert _counts(status.summary) == dict(scans=2, results=2, unscored=0, errors=0)
+
+
+@pytest.mark.asyncio
 async def test_resume_reads_values_only_from_row_groups_with_retries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

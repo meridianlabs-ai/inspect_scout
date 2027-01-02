@@ -304,6 +304,10 @@ class FileRecorder(ScanRecorder):
                 self._recorded[scanner].add(transcript.transcript_id)
 
     @override
+    async def record_error(self, error: Error) -> None:
+        await self._scan_buffer.record_error(error)
+
+    @override
     async def record_metrics(
         self,
         scanner: str,
@@ -843,7 +847,7 @@ class _Reconciled(NamedTuple):
     """Per scanner, transcripts whose winning results include no error."""
 
     errors: list[Error]
-    """Errors of the transcripts whose winning results include one."""
+    """Errors of the transcripts whose winning results include one, or with none."""
 
     errored_attempts: dict[tuple[str, str], AttemptCounts]
     """Per (transcript_id, scanner) of those, what its results count as."""
@@ -859,7 +863,8 @@ def _reconcile_with_synced(
     newer record) wins. A buffered error that lost to a synced success is
     removed, so compaction keeps that success. The outstanding errors are
     the buffer's for transcripts it holds, and the scan dir's for the
-    others.
+    others. An error recorded without results (`record_error`) stays
+    outstanding until its transcript has results, the buffer's copy winning.
     """
     buffered_errors = buffer.errors()
     synced_errors = _read_scan_errors(scan_dir)
@@ -907,6 +912,15 @@ def _reconcile_with_synced(
                 scan_dir, scanner, {t: errored_row_groups[t] for t in synced_only}
             ).items():
                 errored_attempts[transcript_id, scanner] = counts
+        with_row = buffered | synced_all
+        rowless = {
+            e.transcript_id: e
+            for e in (*synced_errors, *buffered_errors)
+            if e.scanner == scanner and e.transcript_id not in with_row
+        }
+        errors.extend(rowless.values())
+        for transcript_id in rowless:
+            errored_attempts[transcript_id, scanner] = AttemptCounts(errors=1)
     return _Reconciled(recorded, errors, errored_attempts)
 
 

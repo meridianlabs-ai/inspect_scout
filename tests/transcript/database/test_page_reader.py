@@ -1,6 +1,8 @@
 """Tests for the parquet page reader."""
 
 import random
+import threading
+import time
 import tracemalloc
 from pathlib import Path
 from typing import Any, Literal
@@ -219,6 +221,37 @@ def test_large_chunk_is_read_in_few_requests(
 
     assert read_cell(path, 24) == expected(values)[24]
     assert len(sizes) <= 10
+
+
+def test_remote_file_is_read_ahead_in_parallel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(page_reader, "FILE_READ_SIZE", 1000)
+    path = str(tmp_path / "data.parquet")
+    value = random.Random(0).randbytes(20_000).hex()
+    write_file(path, ["[]", value, "[]"], use_dictionary=True)
+    data = Path(path).read_bytes()
+    lock = threading.Lock()
+    running = most = 0
+
+    def fetch_range(start: int, end: int) -> bytes:
+        nonlocal running, most
+        assert end - start <= 1000
+        with lock:
+            running += 1
+            most = max(most, running)
+        time.sleep(0.01)
+        with lock:
+            running -= 1
+        return data[start:end]
+
+    with ParquetContentReader(path, 1) as reader:
+        reader._fetch_range = fetch_range
+        cell = reader.cells(["events"])["events"]
+        assert cell is not None
+        assert b"".join(cell.chunks) == value.encode()
+
+    assert 1 < most <= 8
 
 
 def test_row_beyond_the_file_raises(tmp_path: Path) -> None:

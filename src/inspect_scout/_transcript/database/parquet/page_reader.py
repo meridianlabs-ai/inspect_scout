@@ -20,7 +20,9 @@ from __future__ import annotations
 import itertools
 import os
 import struct
-from collections.abc import Iterable, Iterator
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import TracebackType
 from typing import IO, Any, NamedTuple, Protocol, cast
@@ -32,6 +34,8 @@ from inspect_ai._util.file import filesystem
 FILE_READ_SIZE = 4 * 1024 * 1024
 """Most compressed bytes fetched in one read. Column chunks up to this size are
 fetched whole; on a remote store every read is a request."""
+
+_MAX_PARALLEL_READS = 8
 
 STREAM_CHUNK_SIZE = 64 * 1024
 """Size of the decompressed pieces a cell is streamed in."""
@@ -188,30 +192,48 @@ def _parse_page_header(buf: bytes, header_offset: int) -> _PageInfo:
 class _ChunkSource:
     """Byte access within one column chunk.
 
-    Chunks at or below FILE_READ_SIZE are read whole in one
-    ranged read (matching DuckDB's I/O pattern on small chunks); larger chunks
-    are read with explicit per-range seeks so non-target pages are never
-    fetched.
+    Keeps the last range it read, which for a chunk of up to FILE_READ_SIZE is
+    the whole chunk. Of a larger chunk, only the ranges asked for are fetched.
     """
 
-    def __init__(self, fileobj: IO[bytes], start: int, total_compressed: int) -> None:
+    def __init__(
+        self,
+        fileobj: IO[bytes],
+        start: int,
+        total_compressed: int,
+        fetch_range: Callable[[int, int], bytes] | None = None,
+    ) -> None:
+        """`fetch_range(start, end)` reads from a remote file, in any thread."""
         self._fileobj = fileobj
+        self._fetch_range = fetch_range
         self.start = start
         self.end = start + total_compressed
-        self._buf: bytes | None = None
+        self._buf = b""
+        self._buf_start = start
         if total_compressed <= FILE_READ_SIZE:
-            fileobj.seek(start)
-            self._buf = fileobj.read(total_compressed)
+            self.read_at(start, total_compressed)
 
     def read_at(self, offset: int, size: int) -> bytes:
         size = min(size, self.end - offset)
         if size <= 0:
             return b""
-        if self._buf is not None:
-            rel = offset - self.start
-            return self._buf[rel : rel + size]
-        self._fileobj.seek(offset)
-        return self._fileobj.read(size)
+        rel = offset - self._buf_start
+        if rel < 0 or rel + size > len(self._buf):
+            self._fileobj.seek(offset)
+            self._buf = self._fileobj.read(size)
+            self._buf_start = offset
+            rel = 0
+        return self._buf[rel : rel + size]
+
+    def read_ahead(self, offset: int, size: int, count: int) -> list[bytes]:
+        """Read up to `count` pieces of FILE_READ_SIZE, at once on a remote store."""
+        end = min(offset + size, self.end)
+        starts = range(offset, end, FILE_READ_SIZE)[:count]
+        if len(starts) < 2 or self._fetch_range is None:
+            return [self.read_at(offset, min(size, FILE_READ_SIZE))]
+        ends = [min(start + FILE_READ_SIZE, end) for start in starts]
+        with ThreadPoolExecutor(len(starts)) as pool:
+            return list(pool.map(self._fetch_range, starts, ends))
 
 
 def _walk_pages(chunk: _ChunkSource) -> Iterator[_PageInfo]:
@@ -244,21 +266,29 @@ class _Readable(Protocol):
 class _RangeReader:
     """File-like `read` over one byte range of a column chunk.
 
-    Fetches up to FILE_READ_SIZE at a time and serves reads from that.
+    Fetches ahead, twice as much each time, so that a long read on a remote
+    store runs in parallel and a short one fetches little.
     """
 
     def __init__(self, chunk: _ChunkSource, offset: int, size: int) -> None:
         self._chunk = chunk
         self._offset = offset
         self._remaining = size
+        self._pieces: deque[bytes] = deque()
+        self._parallel = 1
         self._buf = b""
         self._pos = 0
 
     def read(self, size: int, /) -> bytes:
         if self._pos == len(self._buf):
-            self._buf = self._chunk.read_at(
-                self._offset, min(self._remaining, FILE_READ_SIZE)
-            )
+            if not self._pieces:
+                self._pieces.extend(
+                    self._chunk.read_ahead(
+                        self._offset, self._remaining, self._parallel
+                    )
+                )
+                self._parallel = min(self._parallel * 2, _MAX_PARALLEL_READS)
+            self._buf = self._pieces.popleft()
             self._pos = 0
             self._offset += len(self._buf)
             self._remaining -= len(self._buf)
@@ -407,6 +437,11 @@ class ParquetContentReader:
         # cache_type="none": fsspec readahead would turn each ~30-byte header
         # read into a multi-MB block fetch.
         self._file: IO[bytes] = fs.open(path, "rb", cache_type="none")
+        # The open file's own method, not fs.cat_ranges: on S3 it makes sure
+        # that every range comes from the same version of the object.
+        self._fetch_range: Callable[[int, int], bytes] | None = (
+            getattr(self._file, "_fetch_range", None) if fs.async_impl else None
+        )
         try:
             self._metadata = pq.read_metadata(self._file)
             # Keyed by path, not name: a nested leaf can share a top-level
@@ -489,6 +524,7 @@ class ParquetContentReader:
                 if offset
             ),
             chunk_meta.total_compressed_size,
+            self._fetch_range,
         )
         dictionary_page: _PageInfo | None = None
         rows_seen = 0

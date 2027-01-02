@@ -112,8 +112,8 @@ SignalHandler = Callable[[int, FrameType | None], Any] | int | None
 
 
 # How often the worker monitor looks again, and how long the collector must have
-# received nothing before a worker that exited counts as one without an error to
-# report (seconds).
+# waited for items, in total, before a worker that exited counts as one without an
+# error to report (seconds).
 _MONITOR_INTERVAL = 1.0
 _WORKER_ERROR_TIMEOUT = 5.0
 
@@ -292,9 +292,15 @@ def multi_process_strategy(
             monitor_scope = anyio.CancelScope()
 
             # When the collector began waiting for its next item (None while
-            # it handles one)
+            # it handles one), and how long it waited for the ones before
             collector_waiting_since: float | None = None
+            collector_waited = 0.0
             items_received = 0
+
+            def _collector_waited() -> float:
+                if collector_waiting_since is None:
+                    return collector_waited
+                return collector_waited + time.monotonic() - collector_waiting_since
 
             async def _producer() -> None:
                 """Producer task that feeds work items into the queue."""
@@ -311,7 +317,8 @@ def multi_process_strategy(
 
             async def _upstream_collector() -> None:
                 """Collector task that receives results and metrics."""
-                nonlocal workers_ready_count, collector_waiting_since, items_received
+                nonlocal workers_ready_count, items_received
+                nonlocal collector_waiting_since, collector_waited
 
                 items_processed = 0
                 workers_finished = 0
@@ -320,6 +327,7 @@ def multi_process_strategy(
                     # Thread sleeps in kernel until data arrives or shutdown sentinel injected
                     collector_waiting_since = time.monotonic()
                     item = await upstream_reader.get()
+                    collector_waited = _collector_waited()
                     collector_waiting_since = None
                     items_received += 1
 
@@ -409,7 +417,7 @@ def multi_process_strategy(
                 with monitor_scope:
                     running = dict(enumerate(processes))
                     exit_error: WorkerProcessExitError | None = None
-                    exited_at = 0.0
+                    waited_at_exit = 0.0
                     received_at_exit = 0
                     while running or exit_error:
                         ready: Sequence[object] = await run_sync_on_thread(
@@ -430,23 +438,17 @@ def multi_process_strategy(
                                 raise error
                             if exit_error is None:
                                 exit_error = error
-                                exited_at = time.monotonic()
+                                waited_at_exit = _collector_waited()
                                 received_at_exit = items_received
                         if exit_error is None:
                             continue
                         # A worker that exits with a code may have sent a more
                         # informative WorkerError, which the collector raises.
-                        # That is ruled out once the collector has emptied the
-                        # queue, or read as many items as it holds (and the one
-                        # the reader had taken out).
-                        waiting_since = collector_waiting_since
-                        queue_emptied = (
-                            waiting_since is not None
-                            and time.monotonic() - max(waiting_since, exited_at)
-                            > _WORKER_ERROR_TIMEOUT
-                        )
+                        # That is ruled out once the collector has had to wait
+                        # for items, or has read as many as the queue holds (and
+                        # the one the reader had taken out).
                         if (
-                            queue_emptied
+                            _collector_waited() - waited_at_exit > _WORKER_ERROR_TIMEOUT
                             or items_received - received_at_exit
                             > UPSTREAM_QUEUE_MAXSIZE
                         ):

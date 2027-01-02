@@ -25,6 +25,7 @@ from inspect_ai.event._sample_init import SampleInitEvent
 from inspect_ai.event._sample_limit import SampleLimitEvent
 from inspect_ai.event._sandbox import SandboxEvent
 from inspect_ai.event._score import ScoreEvent
+from inspect_ai.event._score_edit import ScoreEditEvent
 from inspect_ai.event._sentinel import SentinelEvent
 from inspect_ai.event._span import SpanBeginEvent, SpanEndEvent
 from inspect_ai.event._state import StateEvent
@@ -62,6 +63,7 @@ TYPE_TO_EVENT_FILTER: dict[type[Any], str] = {
     SentinelEvent: "sentinel",
     InputEvent: "input",
     ScoreEvent: "score",
+    ScoreEditEvent: "score_edit",
     ErrorEvent: "error",
     LoggerEvent: "logger",
     InfoEvent: "info",
@@ -403,6 +405,7 @@ def _get_event_types_from_filter(
         "branch": BranchEvent,
         "input": InputEvent,
         "score": ScoreEvent,
+        "score_edit": ScoreEditEvent,
         "error": ErrorEvent,
         "logger": LoggerEvent,
         "info": InfoEvent,

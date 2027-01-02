@@ -1397,31 +1397,21 @@ async def test_message_numbering_with_transform() -> None:
 
 @pytest.mark.asyncio
 async def test_message_numbering_transform_is_not_given_event_entries() -> None:
-    given: list[list[str]] = []
+    given: list[str] = []
 
-    async def keep_only_assistant(messages: list[ChatMessage]) -> list[ChatMessage]:
-        given.append([m.text for m in messages])
-        return [m for m in messages if m.role == "assistant"]
+    async def record(messages: list[ChatMessage]) -> list[ChatMessage]:
+        given.extend(m.text for m in messages)
+        return messages
 
     messages_as_str_fn, _ = message_numbering(
-        preprocessor=MessagesPreprocessor(transform=keep_only_assistant)
+        preprocessor=MessagesPreprocessor(transform=record)
     )
-    result = await messages_as_str_fn(
-        [
-            ChatMessageUser(content="User 1"),
-            ChatMessageAssistant(content="Assistant 1"),
-            EventEntry(id="event1", content="SCORE (match): value=C\n"),
-        ]
-    )
-    alone = await messages_as_str_fn(
-        [EventEntry(id="event2", content="SCORE (match): value=I\n")]
-    )
+    message = await messages_as_str_fn([ChatMessageUser(content="User 1")])
+    entry = await messages_as_str_fn([EventEntry(id="event1", content="SCORE\n")])
 
-    assert given == [["User 1", "Assistant 1"]]
-    assert "[M1] ASSISTANT:\nAssistant 1\n" in result
-    assert "User 1" not in result
-    assert result.endswith("[E1] SCORE (match): value=C\n")
-    assert alone == "[E2] SCORE (match): value=I\n"
+    assert given == ["User 1"]
+    assert message == "[M1] USER:\nUser 1\n"
+    assert entry == "[E1] SCORE\n"
 
 
 @pytest.mark.asyncio

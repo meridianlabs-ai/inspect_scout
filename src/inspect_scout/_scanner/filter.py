@@ -124,6 +124,7 @@ def validate_events_filter(
         "branch",
         "input",
         "score",
+        "score_edit",
         "error",
         "logger",
         "info",

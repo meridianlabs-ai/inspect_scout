@@ -155,7 +155,7 @@ def _approval_event_as_str(event: Event) -> str | None:
 
 
 def _score_event_as_str(event: Event) -> str | None:
-    """Format ScoreEvent with scorer, value, target, answer and explanation."""
+    """Format ScoreEvent with scorer, value, target, answer, explanation and reason."""
     if not isinstance(event, ScoreEvent):
         return None
     score = event.score
@@ -172,6 +172,8 @@ def _score_event_as_str(event: Event) -> str | None:
         parts.append(f"Answer: {score.answer}")
     if score.explanation:
         parts.append(f"Explanation: {score.explanation}")
+    if score.reason:
+        parts.append(f"Reason: {score.reason}")
     return "\n".join(parts) + "\n"
 
 

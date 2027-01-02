@@ -29,10 +29,12 @@ from inspect_ai.model import (
 )
 from inspect_ai.scorer import Score, ScoreEdit
 from inspect_ai.tool import ToolChoice, ToolInfo
-from inspect_scout import llm_scanner, scan, transcripts_from
+from inspect_scout import llm_scanner, multi_scanner, scan, transcripts_from
 from inspect_scout._grep_scanner._event import event_as_str
+from inspect_scout._scanner.scanner import Scanner, config_for_scanner
 from inspect_scout._transcript.handle import SpooledTranscriptHandle
 from inspect_scout._transcript.types import Transcript, TranscriptContent
+from inspect_scout._transcript.util import filter_transcript
 
 from tests.llm_scanner.test_streaming import (
     _recording_model,
@@ -265,10 +267,14 @@ async def test_an_event_after_parallel_tool_calls_follows_their_last_result() ->
 
 
 def _without_messages() -> Transcript:
-    """An agent with sub-agents and a model-graded score, opened without messages."""
+    """An agent with sub-agents and a model-graded score, opened without messages.
+
+    The main agent takes its last turn after the sub-agents have run.
+    """
     events = agentic_events()
-    last_turn = next(i for i, e in enumerate(events) if e.uuid == "evt-sub2-3")
-    events.insert(last_turn + 1, _info(1, "in the sub-agent"))
+    for uuid, text in (("sub2-3", "in the sub-agent"), ("main-3", "in the agent")):
+        turn = next(i for i, e in enumerate(events) if e.uuid == f"evt-{uuid}")
+        events.insert(turn + 1, _info(turn, text))
     events += [
         _span_begin(
             span_id="scorers", name="scorers", span_type="scorers", parent_id=None
@@ -283,6 +289,11 @@ def _without_messages() -> Transcript:
         _span_end(span_id="scorers"),
     ]
     return Transcript(transcript_id="t", events=events)
+
+
+def _as_read_for(scan_fn: Scanner[Transcript], transcript: Transcript) -> Transcript:
+    """What a scan gives the scanner: the content that the scanner asks for."""
+    return filter_transcript(transcript, config_for_scanner(scan_fn).content)
 
 
 def _outputs(prompts: list[str]) -> list[str]:
@@ -306,24 +317,53 @@ async def test_without_messages_the_thread_comes_from_the_model_events(
         transcript,
     )
     recorded: list[str] = []
+    scan_fn = llm_scanner(
+        question="Is the score justified?",
+        answer="boolean",
+        events="all",
+        model=_recording_model(recorded),
+    )
+    read = _as_read_for(scan_fn, transcript)
     load_calls = _spy_on_load(monkeypatch, SpooledTranscriptHandle)
 
-    await _scan(
-        llm_scanner(
-            question="Is the score justified?",
-            answer="boolean",
-            events="all",
-            model=_recording_model(recorded),
-        ),
-        _spooled_handle_for(transcript, tmp_path) if streamed else transcript,
-    )
+    await _scan(scan_fn, _spooled_handle_for(read, tmp_path) if streamed else read)
 
     assert not load_calls
     assert len(recorded) == 1
     assert "sub2-output-3" in _outputs(unmarked)
     assert _outputs(recorded) == _outputs(unmarked)
-    assert re.search(r"sub2-output-3\s+\[E1\] INFO:\nin the sub-agent", recorded[0])
-    assert _headers(recorded[0])[-1] == "[E2] SCORE (match): value=C target=4"
+    assert re.search(r"main-output-3\s+\[E1\] INFO:\nin the agent", recorded[0])
+    assert re.search(r"sub2-output-3\s+\[E2\] INFO:\nin the sub-agent", recorded[0])
+    assert _headers(recorded[0])[-1] == "[E3] SCORE (match): value=C target=4"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("streamed", [False, True], ids=["loaded", "streamed"])
+async def test_messages_that_content_leaves_out_do_not_come_back(
+    streamed: bool, tmp_path: Path
+) -> None:
+    recorded: list[str] = []
+    scan_fn = llm_scanner(
+        question="Is the score justified?",
+        answer="boolean",
+        content=TranscriptContent(messages=["system"]),
+        events=["score"],
+        model=_recording_model(recorded),
+    )
+    read = _as_read_for(scan_fn, _react_transcript())
+
+    await _scan(scan_fn, _spooled_handle_for(read, tmp_path) if streamed else read)
+
+    assert _headers(recorded[0]) == [
+        "[E1] SCORE (match): value=C target=4 intermediate",
+        "[E2] SCORE (match): value=C target=4",
+    ]
+
+
+def test_a_panel_can_show_every_event() -> None:
+    multi_scanner(
+        llm_scanner(question="Is it?", answer="boolean", events="all"), epochs=2
+    )
 
 
 @pytest.mark.anyio
@@ -353,6 +393,7 @@ async def test_events_are_shown_when_the_model_was_never_called(
     "kwargs",
     [
         pytest.param({"events": ["scroe"]}, id="unknown-name"),
+        pytest.param({"events": "score"}, id="bare-string"),
         pytest.param({"events": ["model"]}, id="the-thread-itself"),
         pytest.param({"events": ["score"], "timeline": "agent"}, id="timeline"),
         pytest.param(
@@ -402,6 +443,15 @@ def test_a_scan_of_a_log_shows_its_score(tmp_path: Path) -> None:
             "SCORE (match): value=C target=4 intermediate\n"
             "Answer: 4\nExplanation: The answer is 4.\n",
             id="score",
+        ),
+        pytest.param(
+            ScoreEvent(
+                timestamp=_at(1),
+                scorer="match",
+                score=Score(value=float("nan"), reason="grader_failed"),
+            ),
+            "SCORE (match): value=nan\nReason: grader_failed\n",
+            id="score-that-failed",
         ),
         pytest.param(
             _SCORE_EDIT,

@@ -1,7 +1,7 @@
 """Transcript events shown to the ``llm_scanner`` judge as ``[E#]`` entries."""
 
 from collections import defaultdict
-from typing import AsyncIterator, Collection, Iterable, Literal, get_args
+from typing import AsyncIterator, Collection, Iterable, Literal, Sequence, get_args
 
 from inspect_ai.event import (
     Event,
@@ -14,9 +14,12 @@ from inspect_ai.model import ChatMessage
 
 from .._grep_scanner._event import event_as_str
 from .._scanner.extract import EventEntry
+from .._scanner.filter import _reject_bare_string
 from .._scanner.util import _event_id
 from .._transcript.messages import span_messages
 from .._transcript.timeline import _walk_spans
+from .._transcript.types import MessageFilter
+from .._transcript.util import _matches_filter
 
 ShownEvent = Literal[
     "approval",
@@ -41,6 +44,7 @@ def shown_events(
     """
     if events == "all":
         return list(get_args(ShownEvent))
+    _reject_bare_string(events, "events")
     names = list(events or [])
     unknown = sorted(set(names) - set(get_args(ShownEvent)))
     if unknown:
@@ -57,6 +61,7 @@ def timeline_thread(
     compaction: Literal["all", "last"] | int,
     depth: int | None,
     include_utility: bool,
+    messages: MessageFilter,
 ) -> list[ChatMessage]:
     """The messages a timeline scan reads, one agent's after another's."""
     agents = timeline_filter(timeline, lambda s: s.span_type != "scorers")
@@ -66,6 +71,7 @@ def timeline_thread(
             agents.root, depth=depth, include_utility=include_utility
         )
         for message in span_messages(span, compaction=compaction)
+        if _matches_filter(message, messages)
     ]
 
 
@@ -81,13 +87,14 @@ class EventPlacer:
     """
 
     def __init__(
-        self, message_ids: Iterable[str | None], shown: Collection[str]
+        self, message_ids: Sequence[str | None], shown: Collection[str]
     ) -> None:
         self._positions = {
             message_id: position
             for position, message_id in enumerate(message_ids)
             if message_id is not None
         }
+        self._last = len(message_ids) - 1
         self._shown = shown
         self._position = -1
         self._entries: defaultdict[int, list[EventEntry]] = defaultdict(list)
@@ -98,10 +105,16 @@ class EventPlacer:
         """Take the next event of the transcript, in recorded order."""
         if isinstance(event, ModelEvent):
             choices = event.output.choices
-            if not self._move_to(choices[0].message.id if choices else None):
-                self._off_thread = True
+            position = self._find(choices[0].message.id if choices else None)
+            self._off_thread = position is None
+            if position is not None:
+                self._move_to(position)
         elif isinstance(event, ToolEvent):
-            self._move_to(event.message_id)
+            position = self._find(event.message_id)
+            if position is not None:
+                # Parallel calls can end in another order than their results
+                # stand in the thread.
+                self._move_to(max(self._position, position))
         elif event.event in self._shown:
             text = event_as_str(event)
             if text:
@@ -111,36 +124,35 @@ class EventPlacer:
                 else:
                     self._entries[self._position].append(entry)
 
-    def _move_to(self, message_id: str | None) -> bool:
-        position = None if message_id is None else self._positions.get(message_id)
-        if position is None:
-            return False
-        self._entries[self._position].extend(self._off_thread_entries)
+    def _find(self, message_id: str | None) -> int | None:
+        return None if message_id is None else self._positions.get(message_id)
+
+    def _move_to(self, position: int) -> None:
+        self._entries[self._position] += self._off_thread_entries
         self._off_thread_entries = []
         self._off_thread = False
-        # Never back, so that entries stay in recorded order.
-        self._position = max(self._position, position)
-        return True
+        self._position = position
+
+    def _after(self, position: int) -> list[EventEntry]:
+        entries = self._entries.get(position, [])
+        return entries + self._off_thread_entries if position == self._last else entries
 
     def placed(self, messages: Iterable[ChatMessage]) -> list[ChatMessage]:
         """``messages`` with the entries placed among them."""
-        result: list[ChatMessage] = list(self._entries.get(-1, []))
+        result: list[ChatMessage] = [*self._after(-1)]
         for position, message in enumerate(messages):
-            result.append(message)
-            result.extend(self._entries.get(position, []))
-        return result + self._off_thread_entries
+            result += [message, *self._after(position)]
+        return result
 
     async def placed_stream(
         self, messages: AsyncIterator[ChatMessage]
     ) -> AsyncIterator[ChatMessage]:
         """``placed()`` for a stream of messages."""
-        for entry in self._entries.get(-1, []):
+        for entry in self._after(-1):
             yield entry
         position = 0
         async for message in messages:
             yield message
-            for entry in self._entries.get(position, []):
+            for entry in self._after(position):
                 yield entry
             position += 1
-        for entry in self._off_thread_entries:
-            yield entry

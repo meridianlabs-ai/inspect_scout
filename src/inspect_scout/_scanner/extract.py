@@ -42,8 +42,8 @@ MIN_NONCE_LENGTH = 8
 class EventEntry(ChatMessageUser):
     """A rendered event placed in a message list.
 
-    ``message_numbering()`` renders it as an ``[E#]`` entry that references the
-    event whose id it carries, instead of as a message.
+    Given one on its own, ``message_numbering()`` renders an ``[E#]`` entry that
+    references the event whose id it carries, instead of a message.
     """
 
 
@@ -326,28 +326,17 @@ def message_numbering(
     reverse_map: dict[str, str] = {}
 
     async def _messages_as_str(messages: list[ChatMessage]) -> str:
+        if len(messages) == 1 and isinstance(messages[0], EventEntry):
+            event_counter[0] += 1
+            ordinal = f"E{event_counter[0]}"
+            id_map[ordinal] = _message_id(messages[0])
+            return f"[{ordinal}]{_marker_nonce(nonce)} {messages[0].text}"
+
         if preprocessor is not None and preprocessor.transform is not None:
-            # A transform is written for messages, so it is given no event
-            # entries; they go back where they were.
-            entries = [
-                (index, message)
-                for index, message in enumerate(messages)
-                if isinstance(message, EventEntry)
-            ]
-            real = [m for m in messages if not isinstance(m, EventEntry)]
-            if real:
-                messages = list(await preprocessor.transform(real))
-                for index, entry in entries:
-                    messages.insert(min(index, len(messages)), entry)
+            messages = await preprocessor.transform(messages)
 
         items: list[str] = []
         for message in messages:
-            if isinstance(message, EventEntry):
-                event_counter[0] += 1
-                ordinal = f"E{event_counter[0]}"
-                id_map[ordinal] = _message_id(message)
-                items.append(f"[{ordinal}]{_marker_nonce(nonce)} {message.text}")
-                continue
             content = message_as_str(message, preprocessor, nonce=nonce)
             if content is not None:
                 counter[0] += 1

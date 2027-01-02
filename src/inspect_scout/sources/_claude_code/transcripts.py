@@ -123,25 +123,26 @@ async def claude_code(
             # Already handled as part of a merged slug group
             continue
 
-        if slug is not None and len(slug_groups.get(slug, [])) > 1:
-            # Multi-file slug group — merge and mark as processed
+        if slug is not None:
             processed_slugs.add(slug)
-            async for transcript in _merge_slug_group(slug_groups[slug], slug):
-                apply_edit_ids(transcript.events)
-                yield transcript
-                count += 1
-                if limit and count >= limit:
-                    return
+
+        if slug is not None and len(slug_groups.get(slug, [])) > 1:
+            transcripts = _merge_slug_group(slug_groups[slug], slug)
         else:
-            # Single file (no slug or only one file for this slug)
-            if slug is not None:
-                processed_slugs.add(slug)
-            async for transcript in _process_session_file(f):
-                apply_edit_ids(transcript.events)
-                yield transcript
-                count += 1
-                if limit and count >= limit:
-                    return
+            transcripts = _process_session_file(f)
+
+        async for transcript in transcripts:
+            apply_edit_ids(transcript.events)
+            # Replace the importer's clock after merging sessions and splitting
+            # on /clear so each output transcript has its own time origin.
+            if transcript.events:
+                start = min(event.timestamp for event in transcript.events)
+                for event in transcript.events:
+                    event.working_start = (event.timestamp - start).total_seconds()
+            yield transcript
+            count += 1
+            if limit and count >= limit:
+                return
 
 
 def _backfill_slug_groups(

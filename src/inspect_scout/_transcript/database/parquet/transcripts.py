@@ -4,12 +4,12 @@ import json
 import os
 import tempfile
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from logging import getLogger
 from pathlib import Path
 from typing import Any, AsyncIterable, AsyncIterator, Iterable, cast
 
-import anyio
 import duckdb
 import pandas as pd
 import pyarrow as pa
@@ -46,7 +46,7 @@ from ...._util.duckdb import (
     restrict_external_access,
     to_arrow_table,
 )
-from ...json.load_filtered import load_bounded_transcript, load_filtered_transcript
+from ...json.load_filtered import load_filtered_transcript
 from ...transcripts import (
     Transcripts,
     TranscriptsReader,
@@ -427,14 +427,12 @@ class ParquetTranscriptsDB(TranscriptsDB):
         assert self._conn is not None
         query = query or Query()
 
-        # Merge order_by from init query if not in runtime query
+        # Without a runtime order, keep the order of the init query. The un-indexed
+        # `transcripts` view does not preserve the row order of transcript_index.
         effective_query = query
-        if not query.order_by and self._query and self._query.order_by:
-            effective_query = Query(
-                where=query.where,
-                limit=query.limit,
-                shuffle=query.shuffle,
-                order_by=self._query.order_by,
+        if self._query and not query.order_by and query.shuffle_seed is None:
+            effective_query = replace(
+                query, shuffle=self._query.shuffle, order_by=self._query.order_by
             )
 
         # Build SQL suffix using Query
@@ -726,7 +724,13 @@ class ParquetTranscriptsDB(TranscriptsDB):
 
             # Check size limit before loading content
             if max_bytes is not None:
-                content_size = self._get_content_size(full_path, t.transcript_id)
+                try:
+                    content_size = self._get_content_size(full_path, t.transcript_id)
+                except duckdb.PermissionException as ex:
+                    # A stale index can name a file absent from the read-only listing.
+                    if self._read_only and full_path not in self._allowed_parquet_paths:
+                        raise FileNotFoundError(full_path) from ex
+                    raise
                 if content_size > max_bytes:
                     raise TranscriptTooLargeError(
                         t.transcript_id, content_size, max_bytes
@@ -827,12 +831,6 @@ class ParquetTranscriptsDB(TranscriptsDB):
                         yield timelines_bytes[i : i + chunk_size]
 
                 yield b"}"
-
-            if max_bytes is not None:
-                payload = b"".join([chunk async for chunk in stream_content_bytes()])
-                return await anyio.to_thread.run_sync(
-                    load_bounded_transcript, payload, t, content
-                )
 
             # When timelines are requested, load all events so that
             # stored timeline UUID references can be resolved (stored
@@ -1575,7 +1573,9 @@ class ParquetTranscriptsDB(TranscriptsDB):
 
         # Apply pre-filter query if provided (rare case)
         if self._query and (
-            self._query.where or self._query.shuffle or self._query.limit
+            self._query.where
+            or self._query.shuffle_seed is not None
+            or self._query.limit
         ):
             self._apply_query_filter_to_tables()
 
@@ -1858,7 +1858,11 @@ class ParquetTranscriptsDB(TranscriptsDB):
         def build_view_sql(exclude_clause: str, missing_clause: str) -> str:
             if self._snapshot or (
                 self._query
-                and (self._query.where or self._query.shuffle or self._query.limit)
+                and (
+                    self._query.where
+                    or self._query.shuffle_seed is not None
+                    or self._query.limit
+                )
             ):
                 # VIEW joins with pre-filtered index table
                 return f"""

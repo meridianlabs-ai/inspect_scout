@@ -419,17 +419,25 @@ def _create_cases_with_labels(
     """Create ValidationCase objects with multiple label_* columns for resultset validation."""
     cases = []
     for _, row in df.iterrows():
-        # Build dict from label_* columns, stripping the "label_" prefix
-        labels_dict = {}
+        labels = {}
         for col in label_cols:
-            key = col[6:]  # Remove "label_" prefix
-            labels_dict[key] = row[col]
+            value = row[col]
+            if pd.api.types.is_scalar(value) and pd.isna(value):
+                continue
+            labels[col[6:]] = value
+
+        if not labels:
+            continue
 
         case = ValidationCase(
             id=row["id"],
-            labels=labels_dict,
+            labels=labels,
             predicate=_get_predicate_value(row, df),
             split=_get_split_value(row, df),
         )
         cases.append(case)
+
+    skipped = len(df) - len(cases)
+    if skipped:
+        logger.debug(f"Skipped {skipped} validation rows without labels.")
     return cases

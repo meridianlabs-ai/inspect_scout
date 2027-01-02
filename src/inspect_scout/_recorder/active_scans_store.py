@@ -164,7 +164,8 @@ def active_scans_store() -> Generator[ActiveScansStore, None, None]:
                 summary = Summary.model_validate(
                     existing.get("summary", {"complete": False})
                 )
-                # _report takes transcript but doesn't use it - pass dummy cast
+                # _report only uses transcript for a resumed scan's retries,
+                # which this summary doesn't track - pass dummy cast
                 summary._report(None, scanner, results, None)  # type: ignore[arg-type]
                 existing.update(
                     {

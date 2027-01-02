@@ -20,8 +20,9 @@ def transcripts_view(
 
     Args:
         location: Database directory or eval logs path.
-        index_query: Limit the Parquet index at connect time. Also pass the
-            query to select() for sources without an index filter.
+        index_query: Filter Parquet rows when building an index from data
+            files. An existing index is loaded in full before filtering.
+            Also pass the query to select() for sources without an index filter.
         source_type: Source type, inferred from the location if omitted.
     """
     from inspect_scout._scan import init_environment

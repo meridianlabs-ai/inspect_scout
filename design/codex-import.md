@@ -2,10 +2,9 @@
 
 > **Status**: implemented. The parsing library lives in inspect_swe
 > (`_codex_cli/_events/rollout_models.py`, `rollout_extraction.py`,
-> `rollout.py` — branch `claude/codex-rollout-events`); the scout source is
-> `sources/_codex/` with tests in `tests/sources/codex_source/`. Landing on
-> main requires an inspect-swe release + pin bump (the scout source imports
-> from `inspect_swe._codex_cli._events`). Sections 1–3 are the research as
+> `rollout.py`, from inspect-swe 0.3.6 on); the scout source is
+> `sources/_codex/` with tests in `tests/sources/codex_source/`. The scout
+> source imports from `inspect_swe._codex_cli._events`. Sections 1–3 are the research as
 > of August 2026, and section 1 describes the Claude Code importer as it
 > was then. Section 6 records the decisions, including the ones made after
 > the proposal. The legacy-history fixtures were cross-validated against
@@ -14,7 +13,8 @@
 > that codex 0.171 to 0.177 wrote and the codex 0.177.3 source. Notable deltas from the plan below:
 > `thread_rolled_back` carries `num_turns` (user turns to drop), so rollback
 > replay tracks user-turn start indices; hosted `web_search_call` items have
-> no output item and emit self-contained tool spans; `token_count` events
+> no output item and are server tool use in the response's content, with
+> no tool event; `token_count` events
 > arrive after the response, so usage is attached to the just-flushed
 > ModelEvent. Current codex writes every thread in `paginated` mode, which
 > the proposal treated as the exception. Decision 14 in section 6 says how
@@ -452,20 +452,23 @@ Decisions made after the proposal:
    A review imported alone is stored again, inside its parent, when a later
    import selects both. The alternatives lose the first case too: a stored
    transcript is never rewritten, whatever identity the review has.
-10. **Messages come from root-scoped events, not `timeline.root`.** This
-    differs from the Claude Code source. `timeline_build` can classify a
-    post-compaction model call as a utility agent when its refreshed system
-    prompt differs from the first one, and that inferred span is not a
-    thread boundary. Spawned children carry an explicit `span_id` and stay
-    excluded.
+10. **Messages come from root-scoped events, not `timeline.root`.** These
+    include the tool events of the root thread's calls, which are in spans of
+    their own. This differs from the Claude Code source. `timeline_build` can
+    classify a post-compaction model call as a utility agent when its
+    refreshed system prompt differs from the first one, and that inferred
+    span is not a thread boundary. Spawned children carry an explicit
+    `span_id` and stay excluded.
 11. **Injected context becomes system messages.** Codex writes
     `<user_instructions>`, `<environment_context>` and similar blocks with
     `role: user`. They convert to system messages, so the log keeps them and
     a transcript's user messages are what the user said.
 12. **Ids come from the rollout.** A message takes its rollout item's id and
     a model event takes its response's first item's id; a file without item
-    ids gets the thread id plus the item's position. `messages_from` names
-    the model calls behind `Transcript.messages`, as in the other sources.
+    ids gets the thread id plus the item's position. A tool event's
+    `message_id` is the id of the message with its output. `messages_from`
+    names the model calls behind `Transcript.messages`, as in the other
+    sources.
 13. **inspect_swe owns the line format, scout owns the disk layout.** Format
     rules that scout first carried (the sub-agent source taxonomy, cutting
     a parent's history at an ordinal, recognizing a `session_meta` line) now
@@ -546,6 +549,28 @@ Decisions made after the proposal:
     codex's own `thread_token_usage`, including a thread with three
     compactions.
 
+The system prompt is `session_meta.base_instructions`. For a model that
+takes its tools incrementally, codex also writes it as a developer message
+of kind `model.base_instructions` (on by default from codex 0.164), and
+that message is the first system message of the model calls that hold it.
+A model call whose input has no such message starts with the text from
+`session_meta`, under an id that changes with each compaction. When
+`session_meta` has no `base_instructions.text` either, as in the oldest
+sessions, the model calls have no system prompt.
+
+A hosted `web_search_call` has no output item. It is server tool use
+(`ContentToolUse`) in its response's content, with no `ToolEvent`.
+
+A response that kept no item the importer reads and still has a usage
+record is a model call with that usage and no output message. One a user
+message cut off is such a response, and so is one made only of the unread
+items below. This holds for a paginated thread, where usage comes from
+usage records. In a legacy thread, where usage comes from `token_count`
+events, such a response has no model event and its tokens are missing
+from the total.
+
+These three behaviors need inspect-swe 0.3.7.
+
 Not read yet:
 
 - `additional_tools` items (the tool definitions sent to the model), so
@@ -558,20 +583,7 @@ Not read yet:
   it, through every generation of a fork of a fork. A child loaded for its
   parent's transcript does not.
 - `tool_search_call`, `tool_search_output` and `image_generation_call`
-  items. A response made only of them has no model event, so its tokens
-  are missing from the total. The same holds for a response that was cut
-  short before its first item and still has a usage record. No local
-  rollout has either.
-- `session_meta.base_instructions`, the system prompt. Current codex also
-  writes it as a thread's first developer message (kind
-  `model.base_instructions`) for a model that takes its tools
-  incrementally, and that message is the first system message of every
-  model call here, as it is in a live run through the agent bridge. Every
-  local thread that calls a model has it. A thread without that message
-  has its system prompt in `session_meta` only, and its model calls do not
-  show it.
-- A hosted `web_search_call` is a tool call with no tool message after it,
-  and its response's stop reason is `tool_calls`.
+  items. No local rollout has one.
 - A tool call left unanswered when codex exited, in a thread resumed
   later. Its `aborted` answer comes at the end of the thread and not
   before the resumed request. After an interrupt the answer comes where
@@ -610,8 +622,8 @@ Not read yet:
 - A message recorded after the thread's last model response: a prompt
   whose turn ended in an error or an interrupt before the model answered,
   or a review's result in a thread that made no later call.
-  `Transcript.messages` is the input and output of the last model call,
-  so it ends before them. The events keep them.
+  `Transcript.messages` ends with the last model call and the results of
+  its tool calls, so it has none of them. The events keep them.
 - Tool outputs as the model saw them. Codex cuts an output that is longer
   than the limit its line records before it sends it, and the rollout
   keeps the full text. `ModelEvent.input` has the full text. No local

@@ -127,6 +127,24 @@ class TestCodeEndpoint:
         assert "model = 'gpt-4'" in data["filter"]
         assert "total_tokens < 100" in data["filter"]
 
+    @pytest.mark.parametrize("operator", ["BETWEEN", "NOT BETWEEN"])
+    def test_code_between_operator(self, client: TestClient, operator: str) -> None:
+        """BETWEEN / NOT BETWEEN with JSON list bounds preserves the bounds."""
+        response = client.post(
+            "/code",
+            json={
+                "is_compound": False,
+                "left": "score",
+                "operator": operator,
+                "right": [0.2, 0.8],
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+
+        assert data["filter"] == f"score {operator} 0.2 AND 0.8"
+
     def test_code_condition_list_single(self, client: TestClient) -> None:
         """Single-item list returns just that condition."""
         response = client.post(

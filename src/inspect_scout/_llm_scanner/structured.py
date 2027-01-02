@@ -346,6 +346,9 @@ def structured_result(
         # otherwise use the whole object
         else:
             value = obj.model_dump(exclude=exclude_from_metadata)
+            # An empty dict counts as negative, but a listed item is a finding
+            if result_set and not value:
+                value = True
 
         # call value_to_float if provided
         if value_to_float is not None:

@@ -141,6 +141,7 @@ class MockAsyncFilesystem:
     ) -> AsyncIterator[FileInfo]:
         # Return list of files for directory listings
         if path.rstrip("/") == "s3://bucket/dir":
+            yield create_file_info("s3://bucket/dir/archive.eval", "directory")
             yield create_file_info("s3://bucket/dir/log1.json", "file", "etag_1")
             yield create_file_info("s3://bucket/dir/log2.json", "file", "etag_2")
 

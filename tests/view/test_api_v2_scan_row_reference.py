@@ -2,7 +2,6 @@
 
 import base64
 import shutil
-import threading
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -10,22 +9,17 @@ from pathlib import Path
 from typing import Any, Literal
 
 import anyio
-import httpx
-import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from inspect_ai._util._async import tg_collect
 from inspect_ai.log import read_eval_log_sample_summaries_async
 from inspect_ai.model import ChatMessageUser
 from inspect_scout import Result, Scanner, scan, scanner
 from inspect_scout._scanspec import ScanTranscripts
 from inspect_scout._transcript.database.factory import transcripts_db
-from inspect_scout._transcript.eval_log import EvalLogTranscriptsView
 from inspect_scout._transcript.factory import transcripts_from
-from inspect_scout._transcript.json import load_filtered
 from inspect_scout._transcript.types import Transcript
 from inspect_scout._view import _input_reference
 from inspect_scout._view._api_v2 import v2_api_app
@@ -234,8 +228,10 @@ def test_standalone_source_limit(
     assert body["scan_events"] is not None
 
 
-async def _database_row(tmp_path: Path) -> ScanRow:
-    sample = (await read_eval_log_sample_summaries_async(str(LOGS)))[0]
+@pytest.mark.asyncio
+async def test_standalone_database_source(tmp_path: Path) -> None:
+    log = Path(shutil.copy(LOGS, tmp_path))
+    sample = (await read_eval_log_sample_summaries_async(str(log)))[0]
     assert sample.uuid is not None
     location = tmp_path / "database"
     async with transcripts_db(str(location)) as db:
@@ -243,71 +239,18 @@ async def _database_row(tmp_path: Path) -> ScanRow:
             [
                 Transcript(
                     transcript_id=sample.uuid,
-                    source_uri=str(LOGS),
+                    source_uri=str(log),
                     messages=[ChatMessageUser(content="from the database")],
                 )
             ]
         )
 
-    return await anyio.to_thread.run_sync(
+    row = await anyio.to_thread.run_sync(
         _scan, tmp_path / "scans", "reference", location
     )
-
-
-@pytest.mark.asyncio
-async def test_standalone_database_source(tmp_path: Path) -> None:
-    row = await _database_row(tmp_path)
-    # A log next to the database must not override the recorded source type.
-    shutil.copy(LOGS, tmp_path / "database")
     client = TestClient(v2_api_app(input_reference_resolver=resolve_standalone_input))
+
+    # A log next to the database must not override the recorded source type.
+    log.rename(location / log.name)
     body = _get(client, row.url())
     assert body["input"]["messages"][0]["content"] == "from the database"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["eval_index", "eval_parse", "parquet_parse"])
-async def test_another_request_can_finish_during_lookup(
-    tmp_path: Path,
-    reference_row: ScanRow,
-    phase: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Hold indexing or parsing until another request returns on the same loop."""
-    row = await _database_row(tmp_path) if phase == "parquet_parse" else reference_row
-    EvalLogTranscriptsView.clear_cache()
-    started = threading.Event()
-    resume = threading.Event()
-    target, method = (
-        (pd.DataFrame, "to_sql")
-        if phase == "eval_index"
-        else (load_filtered, "message_item_coroutine")
-    )
-    operation = getattr(target, method)
-
-    def slow_lookup(*args: Any, **kwargs: Any) -> Any:
-        started.set()
-        if not resume.wait(timeout=10):
-            raise TimeoutError("second request could not make progress")
-        return operation(*args, **kwargs)
-
-    monkeypatch.setattr(target, method, slow_lookup)
-    app = v2_api_app(input_reference_resolver=resolve_standalone_input)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
-    ) as client:
-
-        async def read_input() -> None:
-            response = await client.get(row.url())
-            body = response.json()
-            assert body["input"] is not None, body.get("input_error")
-            assert body["input"]["messages"]
-
-        async def read_uuid() -> None:
-            try:
-                assert await anyio.to_thread.run_sync(started.wait, 10)
-                response = await client.get(row.url(["uuid"]))
-                assert response.json() == {"uuid": row.uuid}
-            finally:
-                resume.set()
-
-        await tg_collect([read_input, read_uuid])

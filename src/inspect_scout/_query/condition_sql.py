@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import functools
 import threading
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 from .condition import Condition, LogicalOperator, Operator
@@ -226,17 +227,6 @@ def _build_condition_sql(
             and isinstance(condition.left, str)
             and "." in condition.left
         ):
-
-            def _duck_cast(col: str, val: Any) -> str:
-                # DuckDB casting for type-safe comparisons
-                if isinstance(val, bool):
-                    return f"({col})::BOOLEAN"
-                if isinstance(val, int) and not isinstance(val, bool):
-                    return f"({col})::BIGINT"
-                if isinstance(val, float):
-                    return f"({col})::DOUBLE"
-                return col
-
             # Apply casting for non-text operators
             skip_ops_duck = {
                 Operator.LIKE,
@@ -248,14 +238,7 @@ def _build_condition_sql(
             }
 
             if condition.operator not in skip_ops_duck:
-                hint = None
-                if condition.operator in (Operator.BETWEEN, Operator.NOT_BETWEEN):
-                    hint = next((x for x in condition.params if x is not None), None)
-                elif condition.operator in (Operator.IN, Operator.NOT_IN):
-                    hint = next((x for x in condition.params if x is not None), None)
-                else:
-                    hint = condition.params[0] if condition.params else None
-                column = _duck_cast(column, hint)
+                column = _duck_cast(column, condition.params)
 
         # Ensure DuckDB text operators receive VARCHAR for LIKE operations
         if (
@@ -348,6 +331,24 @@ def _build_condition_sql(
             return f"{column} {condition.operator.value} {placeholder}", list(
                 condition.params
             )
+
+
+def _duck_cast(col: str, params: Sequence[Any]) -> str:
+    """Cast a DuckDB JSON text value to the type of the values it is compared with."""
+    values = [v for v in params if v is not None]
+    if not values:
+        return col
+    if isinstance(values[0], bool):
+        return f"({col})::BOOLEAN"
+    if isinstance(values[0], (int, float)):
+        # The stored value may be a decimal, which BIGINT would round. DOUBLE is
+        # exact for integers below 2**53, so only larger ones need BIGINT.
+        numbers = [v for v in values if isinstance(v, (int, float))]
+        needs_bigint = all(isinstance(v, int) for v in numbers) and any(
+            abs(v) >= 2**53 for v in numbers
+        )
+        return f"({col})::{'BIGINT' if needs_bigint else 'DOUBLE'}"
+    return col
 
 
 def _esc_single(s: str) -> str:
@@ -603,18 +604,13 @@ def _build_filter_sql(condition: Condition) -> str:
             if len(sql_parts) == 1:
                 return sql_parts[0]
             return f"({' AND '.join(sql_parts)})"
-        elif condition.operator == Operator.BETWEEN:
-            if isinstance(condition.right, tuple) and len(condition.right) >= 2:
-                low = format_sql_value(condition.right[0])
-                high = format_sql_value(condition.right[1])
-                return f"{column} BETWEEN {low} AND {high}"
-            return f"{column} BETWEEN NULL AND NULL"
-        elif condition.operator == Operator.NOT_BETWEEN:
-            if isinstance(condition.right, tuple) and len(condition.right) >= 2:
-                low = format_sql_value(condition.right[0])
-                high = format_sql_value(condition.right[1])
-                return f"{column} NOT BETWEEN {low} AND {high}"
-            return f"{column} NOT BETWEEN NULL AND NULL"
+        elif condition.operator in (Operator.BETWEEN, Operator.NOT_BETWEEN):
+            bounds = condition.params
+            if len(bounds) == 2:
+                low = format_sql_value(bounds[0])
+                high = format_sql_value(bounds[1])
+                return f"{column} {condition.operator.value} {low} AND {high}"
+            return f"{column} {condition.operator.value} NULL AND NULL"
         elif condition.operator == Operator.LIKE:
             return f"{column} LIKE {format_sql_value(condition.right)}"
         elif condition.operator == Operator.NOT_LIKE:

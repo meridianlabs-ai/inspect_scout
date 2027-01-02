@@ -471,14 +471,13 @@ def test_resolve_round_trips_what_the_scanner_saw(tmp_path: Path) -> None:
         )
         .fetchall()
     )
-    row = dict(zip(columns, values, strict=True))
+    resolved = resolve_input_reference(dict(zip(columns, values, strict=True)))
+
     (saw,) = seen
     assert saw.messages and saw.events
-    for limit in (None, 8 * 1024 * 1024):
-        resolved = resolve_input_reference(row, max_bytes=limit)
-        assert resolved.messages == saw.messages
-        assert resolved.events == saw.events
-        assert resolved.timelines == saw.timelines
+    assert resolved.messages == saw.messages
+    assert resolved.events == saw.events
+    assert resolved.timelines == saw.timelines
 
 
 @scanner(name="message_count", messages="all")
@@ -810,8 +809,7 @@ async def test_cold_reference_read(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_capped_reference_uses_transcript_database(tmp_path: Path) -> None:
     from inspect_ai.model import ChatMessageUser
-    from inspect_scout._transcript.database.factory import transcripts_db
-    from inspect_scout._transcript.types import TranscriptTooLargeError
+    from inspect_scout import TranscriptTooLargeError, transcripts_db
     from inspect_scout.aio import resolve_input_reference_async
 
     location = str(tmp_path / "transcripts")
@@ -841,7 +839,7 @@ async def test_capped_reference_external_parquet(tmp_path: Path) -> None:
     """An external database can have only messages and no event columns."""
     import pyarrow as pa
     import pyarrow.parquet as pq
-    from inspect_scout._transcript.types import TranscriptTooLargeError
+    from inspect_scout import TranscriptTooLargeError
     from inspect_scout.aio import resolve_input_reference_async
 
     messages = '[{"role":"user","content":"こんにちは"}]'

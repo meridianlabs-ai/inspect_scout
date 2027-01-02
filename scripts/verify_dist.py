@@ -4,7 +4,7 @@
 Usage:
     python3 -I scripts/verify_dist.py <version> [--dist-dir dist]
 
-Run by the verify job and the publish job of .github/workflows/publish.yaml
+Run by the verify job and the publish job of .github/workflows/release.yaml
 on the downloaded files. Stdlib only, so the publish job installs nothing.
 """
 

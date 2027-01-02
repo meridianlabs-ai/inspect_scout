@@ -510,8 +510,8 @@ class _PathRewriter:
         columns = []
         for field, column in zip(batch.schema, batch.columns, strict=True):
             fn = rewrite.get(field.name)
-            if fn is not None and (
-                pa.types.is_string(field.type) or pa.types.is_large_string(field.type)
+            if fn is not None and isinstance(
+                column, (pa.StringArray, pa.LargeStringArray)
             ):
                 column = pa.array(
                     [None if v is None else fn(v) for v in column.to_pylist()],
@@ -1008,9 +1008,9 @@ def _write_scanner(
     ) as reader:
         for batch in reader:
             part = batch if remaining is None else batch.slice(0, remaining)
-            values = {c: part.column(c).to_pylist() for c in detail_columns}
+            values = part.to_pydict()
             storage = values.get("input_storage")
-            for i, uuid in enumerate(part.column("uuid").to_pylist()):
+            for i, uuid in enumerate(values["uuid"]):
                 if uuid is None:
                     continue
                 detail = {

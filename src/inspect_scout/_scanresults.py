@@ -1,11 +1,9 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from functools import partial
 from logging import getLogger
 from typing import Any, Literal
 
-import anyio
 import pandas as pd
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.json import to_json_str_safe
@@ -26,7 +24,6 @@ from ._transcript.database.factory import transcripts_view
 from ._transcript.json.reducer import (
     ATTACHMENT_PREFIX,
     ATTACHMENT_PREFIX_LEN,
-    ATTACHMENT_REF_LEN,
 )
 from ._transcript.types import Transcript, TranscriptContent
 from ._transcript.util import filter_transcript
@@ -85,7 +82,21 @@ async def resolve_input_reference_async(
     max_bytes: int | None = None,
     source_type: Literal["database", "eval_log"] | None = None,
 ) -> Transcript:
-    """Asynchronous version of `resolve_input_reference()`."""
+    """Resolve a reference row against the current contents of its source.
+
+    Args:
+        row: Scan result with the transcript ID and optional `input_content`
+            filters. Without filters, read the full transcript.
+        transcripts: Override `transcript_source_uri`. For database scans pass
+            the database location, since the URI names the original log.
+        max_bytes: Limit the stored content before filtering. For .eval logs
+            this is the uncompressed sample size.
+        source_type: Source type, inferred from the location if omitted.
+
+    Raises:
+        ValueError: If the reference is invalid or the transcript is missing.
+        TranscriptTooLargeError: If the source exceeds `max_bytes`.
+    """
     if _cell(row, "input_storage") != "reference":
         raise ValueError("row is not a reference (input_storage != 'reference')")
     source_uri = transcripts or _cell(row, "transcript_source_uri")
@@ -94,22 +105,19 @@ async def resolve_input_reference_async(
     transcript_id = _cell(row, "transcript_id")
     content = _reference_content(_cell(row, "input_content"))
     query = Query(where=[Column("transcript_id") == transcript_id])
-    view = await anyio.to_thread.run_sync(
-        partial(
-            transcripts_view,
-            str(source_uri),
-            index_query=query,
-            source_type=source_type,
-        )
-    )
-    transcript = await view.read_one(transcript_id, content, max_bytes)
-    if transcript is None:
-        raise _InputReferenceNotFound(
-            f"transcript {transcript_id} not found in {source_uri} "
-            "(the source may have been replaced)"
-        )
-    # A read can return more than the scanner requested, such as stored timelines.
-    return await anyio.to_thread.run_sync(filter_transcript, transcript, content)
+    async with transcripts_view(
+        str(source_uri), index_query=query, source_type=source_type
+    ) as view:
+        # Exhaust the index so it closes in this task, before the view.
+        infos = [info async for info in view.select(query)]
+        if not infos:
+            raise _InputReferenceNotFound(
+                f"transcript {transcript_id} not found in {source_uri} "
+                "(the source may have been replaced)"
+            )
+        transcript = await view.read(infos[0], content, max_bytes=max_bytes)
+        # The source may include stored timelines the scanner did not see.
+        return filter_transcript(transcript, content)
 
 
 def _reference_content(content_json: str | None) -> TranscriptContent:
@@ -628,7 +636,7 @@ def _expand_events_in_df(df: pd.DataFrame) -> pd.DataFrame:
 def _input_data_attachments(input_data_json: str) -> dict[str, str]:
     """The `attachments` lookup table carried inside an `input_data` value.
 
-    The pooled-passthrough record path leaves `attachment://<hash>` refs in
+    The pooled-passthrough record path leaves `attachment://<id>` refs in
     `input` and ships their contents here. `expand_events` reads only
     `messages`/`calls`, so the refs have to be resolved separately or every
     value inspect_ai chose to externalize (any text over 100 chars) reaches
@@ -656,7 +664,7 @@ def _resolve_attachment_refs(value: Any, attachments: dict[str, str]) -> Any:
     if not attachments:
         return value
     if isinstance(value, str):
-        if len(value) != ATTACHMENT_REF_LEN or not value.startswith(ATTACHMENT_PREFIX):
+        if not value.startswith(ATTACHMENT_PREFIX):
             return value
         return attachments.get(value[ATTACHMENT_PREFIX_LEN:], value)
     if isinstance(value, dict):

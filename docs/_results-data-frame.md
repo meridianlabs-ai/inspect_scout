@@ -129,15 +129,15 @@ from inspect_scout import resolve_input_reference
 transcript = resolve_input_reference(row)
 ```
 
-In async code, use `resolve_input_reference_async()` from `inspect_scout.aio`. Neither function imposes a size limit by default. Pass `max_bytes` to set a source limit. A row that is not a reference raises a `ValueError`. For a remote `.eval` file, passing `max_bytes` makes Scout read the relevant ranges in place. By default, Scout copies the entire remote log to a temporary directory and removes the copy when the process exits. Set `SCOUT_DISABLE_REMOTE_FILE_CACHE=1` to read in place even without a size limit.
+In async code, use `resolve_input_reference_async()` from `inspect_scout.aio`. Neither function imposes a size limit by default. Pass `max_bytes` to set a source limit. A row that is not a reference raises a `ValueError`. A remote log is first copied whole to a local temporary directory, as a scan copies it, and the copy is removed when the process exits; set `SCOUT_DISABLE_REMOTE_FILE_CACHE=1` to read the log in place.
 
 If the scan read a transcript database, `transcript_source_uri` is each transcript's original source (e.g. the `.eval` it was imported from) rather than the database. Pass the database location instead with `resolve_input_reference(row, transcripts="<database location>")`.
 
-When you open a result in `scout view`, Scout uses the scanner's filters to read the input from the recorded `.eval` log or from the transcript database named in the scan. Only open trusted scans this way. Scout reads these locations with the viewer server's filesystem credentials.
+When you open a result in `scout view`, Scout uses the scanner's filters to read the input from the recorded `.eval` log or from the transcript database named in the scan. If the scan recorded a relative database path, start `scout view` from the directory where you ran the scan. Only open trusted scans this way. Scout reads these locations with the viewer server's filesystem credentials.
 
 The standalone viewer checks the 8 MiB limit **before** applying the scanner's filters. It checks the whole uncompressed sample in an `.eval` log or the transcript's stored content in a database. For example, a messages-only scanner cannot show the input from a 40 MiB sample even if the messages alone would fit.
 
-For a remote `.eval` log, the standalone viewer reads the sample index, ZIP directory and requested sample using range reads. The limit covers the sample. Reading the index and ZIP directory can transfer additional data. For transcript databases, a slow query can still delay other viewer requests.
+For remote `.eval` logs, Scout's file cache can download the entire log before checking the sample size. The limit applies to the uncompressed sample. Reading and parsing a large input can temporarily delay other viewer requests.
 
 A test sample containing many short messages used about 235 MiB of additional memory at that limit. Actual memory use depends on the content, including how much data is shared between events. If the source is missing, too large or unsupported (including a JSON log), the result stays visible with an explanation in place of the input.
 

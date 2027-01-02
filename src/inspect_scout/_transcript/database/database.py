@@ -7,7 +7,7 @@ from typing_extensions import Self
 
 from inspect_scout._transcript.transcripts import Transcripts
 
-from ..._query import Column, Query
+from ..._query import Query
 from ..._query.condition import Condition, ScalarValue
 from ..handle import MaterializedTranscriptHandle, TranscriptHandle
 from ..types import (
@@ -82,16 +82,6 @@ class TranscriptsView(abc.ABC):
         """
         ...
 
-    async def read_one(
-        self, transcript_id: str, content: TranscriptContent, max_bytes: int | None
-    ) -> Transcript | None:
-        """Look up a transcript on a fresh view, closing it before returning."""
-        query = Query(where=[Column("transcript_id") == transcript_id])
-        async with self:
-            # Exhaust the index so it closes here, in the task that opened it.
-            infos = [info async for info in self.select(query)]
-            return await self.read(infos[0], content, max_bytes) if infos else None
-
     @abc.abstractmethod
     async def read(
         self,
@@ -141,7 +131,7 @@ class TranscriptsView(abc.ABC):
 
         Note: The JSON may contain an 'attachments' dict at the top level.
         Strings within 'messages' and 'events' may contain references like
-        'attachment://<32-char-hex-id>' that must be resolved by looking up
+        'attachment://<id>' that must be resolved by looking up
         the ID in the 'attachments' dict.
 
         Args:

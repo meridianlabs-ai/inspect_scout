@@ -145,3 +145,48 @@ def test_resume_nonfinite_metrics(
         marker.touch()
         resumed = scan_resume(initial.location, display="none")
     assert resumed.complete and not resumed.errors
+
+
+@scanner(name="resume_dimensions", messages="all", metrics=[{"*": [mean()]}])
+def resume_dimensions(marker: str) -> Scanner[Transcript]:
+    async def run(transcript: Transcript) -> list[Result]:
+        retained = transcript.transcript_id == FIRST_ID
+        if not retained and not Path(marker).exists():
+            raise RuntimeError("Transient scanner failure")
+        return [
+            Result(label="deception", value=int(retained)),
+            Result(label="misconfiguration", value=int(not retained)),
+        ]
+
+    return run
+
+
+@pytest.mark.parametrize("fresh_buffer", [False, True])
+def test_resume_resultset_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_buffer: bool
+) -> None:
+    monkeypatch.setenv("SCOUT_SCANBUFFER_DIR", str(tmp_path / "buffer"))
+    marker = tmp_path / "recovered"
+    with temp_active_scans_store():
+        initial = scan(
+            scanners=[resume_dimensions(str(marker))],
+            transcripts=transcripts_from(LOGS_DIR),
+            scans=str(tmp_path / "interrupted"),
+            limit=2,
+            max_processes=1,
+            display="none",
+        )
+        assert not initial.complete and len(initial.errors) == 1
+        first = initial.summary.scanners["resume_dimensions"].metrics
+        assert first is not None
+        assert first["deception"] == {"mean": 1.0}
+        assert first["misconfiguration"] == {"mean": 0.0}
+        if fresh_buffer:
+            monkeypatch.setenv("SCOUT_SCANBUFFER_DIR", str(tmp_path / "fresh"))
+        marker.touch()
+        resumed = scan_resume(initial.location, display="none")
+    assert resumed.complete and not resumed.errors
+    metrics = resumed.summary.scanners["resume_dimensions"].metrics
+    assert metrics is not None
+    assert metrics["deception"] == {"mean": 0.5}
+    assert metrics["misconfiguration"] == {"mean": 0.5}

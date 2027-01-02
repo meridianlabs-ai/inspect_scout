@@ -2,6 +2,7 @@ import json
 import os
 import traceback
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from functools import partial
 from logging import getLogger
@@ -62,7 +63,12 @@ from typing_extensions import Unpack
 
 from inspect_scout._concurrency._mp_common import set_log_level
 from inspect_scout._project import read_project
-from inspect_scout._scanjob import merge_project_into_scanjob, project_model_roles
+from inspect_scout._scanjob import (
+    copy_scanjob,
+    entries_by_scanner,
+    merge_project_into_scanjob,
+    project_model_roles,
+)
 from inspect_scout._scanner.metrics import metrics_accumulators
 from inspect_scout._transcript.local_files_cache import (
     cleanup_task_files_cache,
@@ -145,6 +151,22 @@ if TYPE_CHECKING:
     from inspect_ai.log._transcript import Transcript as InspectTranscript
 
 logger = getLogger(__name__)
+
+# Tracks a ScanJob whose project merge was already performed by the CLI for the
+# current `scan()` call, so `scan_async()` skips a duplicate merge.
+_premerged_scanjob: ContextVar[ScanJob | None] = ContextVar(
+    "_premerged_scanjob", default=None
+)
+
+
+@contextmanager
+def _project_already_merged(scanjob: ScanJob) -> Iterator[None]:
+    """Scope a pre-merged `ScanJob` to one CLI `scan()` call."""
+    token = _premerged_scanjob.set(scanjob)
+    try:
+        yield
+    finally:
+        _premerged_scanjob.reset(token)
 
 
 def scan(
@@ -317,23 +339,25 @@ async def scan_async(
         show_results_warning()
         scans = results_deprecated
 
-    # resolve scanjob
+    # resolve scanjob (copy caller-owned ScanJob so per-call merges and
+    # overrides do not mutate it across calls)
+    premerged = isinstance(scanners, ScanJob) and _premerged_scanjob.get() is scanners
     if isinstance(scanners, ScanJob):
-        scanjob = scanners
+        scanjob = copy_scanjob(scanners)
     elif isinstance(scanners, ScanJobConfig):
         scanjob = ScanJob.from_config(scanners)
     else:
         scanjob = ScanJob(scanners=scanners)
 
-    if worklist is not None:
-        scanjob._worklist = await _resolve_worklist(worklist)
-
     # Apply project defaults and merging (handles transcripts, results, model,
     # worklist union, scanners union, validation union, tags union, metadata union,
     # generate_config merge)
-    merge_project_into_scanjob(project, scanjob)
+    if not premerged:
+        merge_project_into_scanjob(project, scanjob, model=model)
 
     # Apply function parameter overrides on top of merged values
+    if worklist is not None:
+        scanjob._worklist = await _resolve_worklist(worklist)
     if transcripts:
         scanjob._transcripts = transcripts
     if scanjob._transcripts is None:
@@ -380,7 +404,9 @@ async def scan_async(
 
     # derive max_connections if not specified
     if scanjob._generate_config.max_connections is None:
-        scanjob._generate_config.max_connections = scanjob._max_transcripts
+        scanjob._generate_config = scanjob._generate_config.model_copy(
+            update={"max_connections": scanjob._max_transcripts}
+        )
 
     # initialize runtime context; the effective roles are local to this call
     with scan_model_context(
@@ -693,8 +719,10 @@ async def _scan_async_inner(
                             skipped[name].append(transcript_id)
                     total_scans += 1
             for name, transcript_ids in skipped.items():
-                async for value in recorder.recorded_values(name, transcript_ids):
-                    metrics_accum[name].add_result(value)
+                async for value, value_type in recorder.recorded_values(
+                    name, transcript_ids
+                ):
+                    metrics_accum[name].add_result(value, value_type)
 
             # override total scans if there is a worklist
             if scan.worklist is not None:
@@ -861,7 +889,9 @@ async def _scan_async_inner(
                     if scanner in metrics_accum:
                         for result in results:
                             if result.result is not None:
-                                metrics_accum[scanner].add_result(result.result.value)
+                                metrics_accum[scanner].add_result(
+                                    result.result.value, result.result.type
+                                )
                         return metrics_accum[scanner].compute_metrics_throttled()
                     else:
                         return None
@@ -1154,7 +1184,8 @@ def _transcripts_for_scan_options(scan: ScanContext) -> Transcripts:
         transcripts = transcripts.limit(scan.spec.options.limit)
     shuffle = scan.spec.options.shuffle
     if shuffle is not None:
-        transcripts = transcripts.shuffle(int(shuffle))
+        # keep False as is: int(False) would shuffle with seed 0
+        transcripts = transcripts.shuffle(shuffle if shuffle is False else int(shuffle))
     return transcripts
 
 
@@ -1734,6 +1765,7 @@ def _resolve_validation(
         return {next(iter(scanjob.scanners)): validation}
     else:
         # dict/Mapping - validate keys and convert any string values
+        validation = entries_by_scanner(validation, scanjob._given_names)
         for s in validation.keys():
             if s not in scanjob.scanners:
                 raise ValueError(

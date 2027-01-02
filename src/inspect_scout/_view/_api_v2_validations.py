@@ -15,7 +15,7 @@ from starlette.status import (
 )
 from upath import UPath
 
-from .._validation.file_scanner import scan_validation_files
+from .._validation.file_scanner import is_validation_file, scan_validation_files
 from .._validation.predicates import PredicateType
 from .._validation.types import ValidationCase
 from .._validation.writer import ValidationFileWriter, _unflatten_columns
@@ -124,11 +124,7 @@ def create_validation_router(
         uri: str = PathParam(description="Validation file URI (base64url-encoded)"),
     ) -> list[dict[str, Any]]:
         """Get all cases from a validation file."""
-        file_uri = decode_base64url(uri)
-        file_path = _uri_to_path(file_uri)
-
-        # Validate path is within project directory
-        _validate_path_within_project(file_path, project_dir)
+        file_path = _existing_validation_file(uri, project_dir)
 
         try:
             writer = ValidationFileWriter(file_path)
@@ -151,17 +147,7 @@ def create_validation_router(
         uri: str = PathParam(description="Validation file URI (base64url-encoded)"),
     ) -> None:
         """Delete a validation file."""
-        file_uri = decode_base64url(uri)
-        file_path = _uri_to_path(file_uri)
-
-        # Validate path is within project directory
-        _validate_path_within_project(file_path, project_dir)
-
-        if not file_path.exists():
-            raise HTTPException(
-                status_code=HTTP_404_NOT_FOUND,
-                detail="Validation file not found",
-            )
+        file_path = _existing_validation_file(uri, project_dir)
 
         send2trash(str(file_path))
 
@@ -176,17 +162,7 @@ def create_validation_router(
         uri: str = PathParam(description="Validation file URI (base64url-encoded)"),
     ) -> str:
         """Rename a validation file."""
-        file_uri = decode_base64url(uri)
-        file_path = _uri_to_path(file_uri)
-
-        # Validate path is within project directory
-        _validate_path_within_project(file_path, project_dir)
-
-        if not file_path.exists():
-            raise HTTPException(
-                status_code=HTTP_404_NOT_FOUND,
-                detail="Validation file not found",
-            )
+        file_path = _existing_validation_file(uri, project_dir)
 
         # Validate new name
         new_name = body.name.strip()
@@ -238,12 +214,8 @@ def create_validation_router(
         case_id: str = PathParam(description="Case ID (base64url-encoded)"),
     ) -> dict[str, Any]:
         """Get a specific case by ID."""
-        file_uri = decode_base64url(uri)
-        file_path = _uri_to_path(file_uri)
+        file_path = _existing_validation_file(uri, project_dir)
         decoded_case_id = _decode_case_id(case_id)
-
-        # Validate path is within project directory
-        _validate_path_within_project(file_path, project_dir)
 
         try:
             writer = ValidationFileWriter(file_path)
@@ -276,12 +248,8 @@ def create_validation_router(
         case_id: str = PathParam(description="Case ID (base64url-encoded)"),
     ) -> dict[str, Any]:
         """Create or update a case."""
-        file_uri = decode_base64url(uri)
-        file_path = _uri_to_path(file_uri)
+        file_path = _existing_validation_file(uri, project_dir)
         decoded_case_id = _decode_case_id(case_id)
-
-        # Validate path is within project directory
-        _validate_path_within_project(file_path, project_dir)
 
         _validate_target_or_labels(body.target, body.labels, "")
 
@@ -324,12 +292,8 @@ def create_validation_router(
         case_id: str = PathParam(description="Case ID (base64url-encoded)"),
     ) -> None:
         """Delete a case from a validation file."""
-        file_uri = decode_base64url(uri)
-        file_path = _uri_to_path(file_uri)
+        file_path = _existing_validation_file(uri, project_dir)
         decoded_case_id = _decode_case_id(case_id)
-
-        # Validate path is within project directory
-        _validate_path_within_project(file_path, project_dir)
 
         try:
             writer = ValidationFileWriter(file_path)
@@ -358,7 +322,7 @@ def _validate_target_or_labels(
     labels: Mapping[str, JsonValue] | None,
     context: str,
 ) -> None:
-    """Validate that exactly one of target or labels is provided.
+    """Validate that exactly one of target or non-empty labels is provided.
 
     Args:
         target: The target value.
@@ -368,11 +332,16 @@ def _validate_target_or_labels(
     Raises:
         HTTPException with 400 status if validation fails.
     """
+    prefix = f"{context}: " if context else ""
     if (target is None) == (labels is None):
-        prefix = f"{context}: " if context else ""
         raise HTTPException(
             status_code=HTTP_400_BAD_REQUEST,
             detail=f"{prefix}must specify exactly one of 'target' or 'labels'",
+        )
+    if labels is not None and not labels:
+        raise HTTPException(
+            status_code=HTTP_400_BAD_REQUEST,
+            detail=f"{prefix}empty dictionaries are not supported for 'labels'",
         )
 
 
@@ -411,6 +380,32 @@ def _validate_path_within_project(path: Path, project_dir: Path) -> None:
             status_code=HTTP_400_BAD_REQUEST,
             detail="Path must be within project directory",
         ) from None
+
+
+def _existing_validation_file(encoded_uri: str, project_dir: Path) -> Path:
+    """Decode a validation file URI and check that it names a validation set.
+
+    Raises HTTPException with 400 status if the file is outside the project or is
+    not a validation set, and 404 if it does not exist.
+    """
+    file_path = _uri_to_path(decode_base64url(encoded_uri))
+    _validate_path_within_project(file_path, project_dir)
+
+    if not file_path.exists():
+        raise HTTPException(
+            status_code=HTTP_404_NOT_FOUND,
+            detail="Validation file not found",
+        )
+
+    # The viewer creates empty sets and can delete every labeled case from a set.
+    # The writer resolves symlinks, so check the format of the resolved file.
+    if not is_validation_file(file_path.resolve(), allow_unlabeled=True):
+        raise HTTPException(
+            status_code=HTTP_400_BAD_REQUEST,
+            detail="File is not a validation set",
+        )
+
+    return file_path
 
 
 def _uri_to_path(uri: str) -> Path:
